@@ -16,4 +16,5 @@ docs
 /web/node_modules
 /docs-site
 /ops-hub
+/deploy
 !THIRD-PARTY-LICENSES.md

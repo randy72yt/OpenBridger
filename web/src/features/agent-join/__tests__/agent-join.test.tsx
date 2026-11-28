@@ -28,9 +28,14 @@ import { render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ThemeProvider } from '@/context/theme-provider'
+import {
+  getAffiliateCode,
+  saveAffiliateCode,
+} from '@/features/auth/lib/storage'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { AgentJoinPage } from '../index'
+import { agentApplicationFormSchema } from '../lib/schema'
 
 vi.mock('@/hooks/use-notifications', () => ({
   useNotifications: () => ({
@@ -132,5 +137,87 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
     expect(qrImg).toHaveAttribute('src', qrDataUrl)
 
     client.clear()
+  })
+
+  it('renders both zero-cost referral track and ¥98/¥198 branded partner site track', async () => {
+    const { client } = renderAgentJoinWithStatus({
+      agent_program: {
+        enabled: true,
+        subdomain_base: 'partner.openbridger.com',
+        renewal_monthly_cny: 29,
+        rebate_ratio: 0.12,
+        min_withdrawal_cny: 50,
+        plans: [
+          {
+            code: 'pilot_98',
+            price_cny: 98,
+            hosted_months: 3,
+            discount_ratio: 0.85,
+            group_name: 'agent_pilot',
+          },
+          {
+            code: 'pro_198',
+            price_cny: 198,
+            hosted_months: 6,
+            discount_ratio: 0.8,
+            group_name: 'agent_pro',
+          },
+        ],
+      },
+    })
+
+    expect(
+      await screen.findByText('agentJoin.tracks.referral.title')
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('agentJoin.tracks.site.title')
+    ).toBeInTheDocument()
+    expect(screen.getByText('¥98')).toBeInTheDocument()
+    expect(screen.getByText('¥198')).toBeInTheDocument()
+
+    client.clear()
+  })
+
+  it('rejects SVG logo URLs and invalid subdomains in client schema while accepting HTTPS PNG', () => {
+    const baseValid = {
+      plan_code: 'pilot_98' as const,
+      site_name: '星火科研 AI',
+      subdomain_slug: 'sparklab',
+      logo_url: 'https://cdn.openbridger.com/logo.png',
+      contact_wechat: 'spark_wx',
+      contact_email: '',
+      promotion_channel: '课题组与校园群发卡推广',
+      agreed_terms: true,
+    }
+    expect(agentApplicationFormSchema.safeParse(baseValid).success).toBe(true)
+    expect(
+      agentApplicationFormSchema.safeParse({
+        ...baseValid,
+        logo_url: 'https://evil.example.com/payload.svg',
+      }).success
+    ).toBe(false)
+    expect(
+      agentApplicationFormSchema.safeParse({
+        ...baseValid,
+        subdomain_slug: '-bad--slug-',
+      }).success
+    ).toBe(false)
+    expect(
+      agentApplicationFormSchema.safeParse({
+        ...baseValid,
+        agreed_terms: false,
+      }).success
+    ).toBe(false)
+  })
+
+  it('persists affiliate code with 30-day TTL and drops expired attribution', () => {
+    saveAffiliateCode('campus88')
+    expect(getAffiliateCode()).toBe('campus88')
+
+    localStorage.setItem(
+      'aff',
+      JSON.stringify({ code: 'expired01', expiresAt: Date.now() - 1000 })
+    )
+    expect(getAffiliateCode()).toBe('')
   })
 })

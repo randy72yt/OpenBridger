@@ -82,9 +82,11 @@ type OpsSnapshotData struct {
 	StartTime               int64                        `json:"start_time"`
 	UptimeSeconds           int64                        `json:"uptime_seconds"`
 	DBHealthy               bool                         `json:"db_healthy"`
-	PricingControlEnabled   bool                         `json:"pricing_control_enabled"`
-	PendingPricingProposals int64                        `json:"pending_pricing_proposals"`
-	Currency                OpsCurrencyRates             `json:"currency"`
+	PricingControlEnabled    bool                         `json:"pricing_control_enabled"`
+	PendingPricingProposals  int64                        `json:"pending_pricing_proposals"`
+	PendingAgentApplications int64                        `json:"pending_agent_applications"`
+	PendingAffWithdrawals    int64                        `json:"pending_aff_withdrawals"`
+	Currency                 OpsCurrencyRates             `json:"currency"`
 	Today                   OpsPeriodKPI                 `json:"today"`
 	Last7d                  OpsPeriodKPI                 `json:"last_7d"`
 	DailyTrend7d            []OpsDailyTrendPoint         `json:"daily_trend_7d"`
@@ -318,6 +320,18 @@ func computeOpsSnapshot(now time.Time, tzOffsetMin int) (OpsSnapshotData, error)
 			Where("status = ?", model.PricingProposalPending).
 			Count(&pendingProposals).Error
 	}
+	var pendingAgentApps int64
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.AgentApplication{}) {
+		_ = model.DB.Model(&model.AgentApplication{}).
+			Where("status = ?", model.AgentApplicationPendingReview).
+			Count(&pendingAgentApps).Error
+	}
+	var pendingWithdrawals int64
+	if model.DB != nil && model.DB.Migrator().HasTable(&model.AffWithdrawal{}) {
+		_ = model.DB.Model(&model.AffWithdrawal{}).
+			Where("status = ?", model.AffWithdrawalStatusPending).
+			Count(&pendingWithdrawals).Error
+	}
 
 	modelsPerf, perfErr := buildAdminPerfSummary(24)
 	if perfErr != nil {
@@ -333,13 +347,15 @@ func computeOpsSnapshot(now time.Time, tzOffsetMin int) (OpsSnapshotData, error)
 	}
 
 	return OpsSnapshotData{
-		GeneratedAt:             nowUnix,
-		Version:                 common.Version,
-		StartTime:               common.StartTime,
-		UptimeSeconds:           uptime,
-		DBHealthy:               model.PingDB() == nil,
-		PricingControlEnabled:   service.PricingControlEnabled(),
-		PendingPricingProposals: pendingProposals,
+		GeneratedAt:              nowUnix,
+		Version:                  common.Version,
+		StartTime:                common.StartTime,
+		UptimeSeconds:            uptime,
+		DBHealthy:                model.PingDB() == nil,
+		PricingControlEnabled:    service.PricingControlEnabled(),
+		PendingPricingProposals:  pendingProposals,
+		PendingAgentApplications: pendingAgentApps,
+		PendingAffWithdrawals:    pendingWithdrawals,
 		Currency: OpsCurrencyRates{
 			DisplayCurrency: "CNY",
 			USDExchangeRate: usdExchangeRate,

@@ -1,0 +1,10 @@
+# /etc/caddy/Caddyfile 示例（用于独立代理宿主机 ob-agent-host-1）
+# 配合 Cloudflare DNS 泛解析 *.partner.openbridger.com -> 代理宿主机 IP
+# 若启用 Cloudflare 橙云代理，建议为该域名配置 Cloudflare Origin Certificate；
+# 若使用灰云或 Cloudflare DNS-01 插件，Caddy 会自动签发并续期 TLS 证书。
+
+{
+  admin off
+}
+
+import /srv/ob-agents/caddy/*.caddy

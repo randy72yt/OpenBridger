@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import {
   ArrowUpRight,
   BarChart3,
@@ -29,7 +31,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
-import type { ComponentType } from 'react'
+import { useState, type ComponentType } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { IconWeChat } from '@/assets/brand-icons/icon-wechat'
@@ -47,6 +49,13 @@ import {
   isQrImageSource,
   resolvePlatformContact,
 } from '@/lib/platform-contact'
+import { useAuthStore } from '@/stores/auth-store'
+
+import { getSelfAgentApplication } from './api'
+import { ApplicationDialog } from './components/application-dialog'
+import { ApplicationStatusCard } from './components/application-status-card'
+import { DualTrackSection } from './components/dual-track-section'
+import { resolveAgentProgramSummary } from './lib/schema'
 
 interface AdvantageItem {
   id: string
@@ -125,18 +134,58 @@ const ONBOARDING_STEPS: readonly StepItem[] = [
 
 export function AgentJoinPage() {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const { systemName } = useSystemConfig()
   const { status } = useStatus()
+  const currentUser = useAuthStore((s) => s.auth.user)
+  const isAuthenticated = Boolean(currentUser)
+  const [dialogOpen, setDialogOpen] = useState(false)
+
   const displaySiteName = systemName || DEFAULT_SYSTEM_NAME
   const contact = resolvePlatformContact(status)
   const hasQrCode = contact.wechatQrCode.length > 0
   const isQrImage = isQrImageSource(contact.wechatQrCode)
+  const program = resolveAgentProgramSummary(
+    status as Record<string, unknown> | undefined
+  )
+
+  const selfAppQuery = useQuery({
+    queryKey: ['agent-application-self'],
+    queryFn: getSelfAgentApplication,
+    enabled: isAuthenticated,
+    retry: false,
+  })
+  const existingApp = selfAppQuery.data?.data?.application ?? null
 
   const scrollToSection = (sectionId: string) => {
     const el = document.querySelector(`#${sectionId}`)
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' })
     }
+  }
+
+  const handleStartTrackA = () => {
+    if (isAuthenticated) {
+      void navigate({ to: '/wallet' })
+      return
+    }
+    void navigate({ to: '/sign-up' })
+  }
+
+  const handleOpenApplication = () => {
+    if (!isAuthenticated) {
+      void navigate({ to: '/sign-in' })
+      return
+    }
+    if (
+      existingApp &&
+      existingApp.status !== 'pending_review' &&
+      existingApp.status !== 'rejected'
+    ) {
+      scrollToSection('my-agent-application')
+      return
+    }
+    setDialogOpen(true)
   }
 
   return (
@@ -188,7 +237,7 @@ export function AgentJoinPage() {
             <Button
               size='lg'
               className='ob-btn-primary group h-11 rounded-full px-7 text-sm font-semibold'
-              onClick={() => scrollToSection('partner-contact')}
+              onClick={handleOpenApplication}
             >
               {t('agentJoin.hero.ctaPrimary')}
               <ArrowUpRight className='ml-1.5 size-4 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5' />
@@ -198,12 +247,32 @@ export function AgentJoinPage() {
               variant='outline'
               size='lg'
               className='ob-btn-secondary h-11 rounded-full px-6 text-sm font-semibold'
-              onClick={() => scrollToSection('partner-advantages')}
+              onClick={() => scrollToSection('partner-tracks')}
             >
               {t('agentJoin.hero.ctaSecondary')}
             </Button>
           </div>
         </section>
+
+        {existingApp ? (
+          <ApplicationStatusCard
+            application={existingApp}
+            program={program}
+            contactWeChatId={contact.wechatId}
+            onEditResubmit={() => setDialogOpen(true)}
+            onRefresh={() => {
+              void selfAppQuery.refetch()
+            }}
+          />
+        ) : null}
+
+        <DualTrackSection
+          program={program}
+          isAuthenticated={isAuthenticated}
+          hasExistingApplication={Boolean(existingApp)}
+          onStartTrackA={handleStartTrackA}
+          onOpenApplication={handleOpenApplication}
+        />
 
         {/* 2. Six Core Advantages Section */}
         <section
@@ -431,6 +500,13 @@ export function AgentJoinPage() {
             </Card>
           </ScrollReveal>
         </section>
+
+        <ApplicationDialog
+          open={dialogOpen}
+          onOpenChange={setDialogOpen}
+          program={program}
+          existing={existingApp}
+        />
       </PageTransition>
     </PublicLayout>
   )

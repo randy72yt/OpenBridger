@@ -30,6 +30,7 @@ import {
   ServerCog,
   Settings,
   ShieldCheck,
+  Store,
   Ticket,
   TrendingUp,
   User,
@@ -41,6 +42,7 @@ import { useTranslation } from 'react-i18next'
 import { IconOpenAI } from '@/assets/brand-icons/icon-openai'
 
 import type { SidebarData } from '@/components/layout/types'
+import { useStatus } from '@/hooks/use-status'
 import { ROLE } from '@/lib/roles'
 
 /**
@@ -51,6 +53,10 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(): SidebarData {
   const { t } = useTranslation()
+  const { status } = useStatus()
+  const isAgentSiteMode = Boolean(
+    (status as Record<string, unknown> | undefined)?.agent_site_mode
+  )
 
   return {
     navGroups: [
@@ -139,6 +145,7 @@ export function useSidebarData(): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+            requiredRole: isAgentSiteMode ? ROLE.SUPER_ADMIN : undefined,
           },
           {
             title: t('Models'),
@@ -160,6 +167,16 @@ export function useSidebarData(): SidebarData {
             url: '/subscriptions',
             icon: CreditCard,
           },
+          ...(!isAgentSiteMode
+            ? [
+                {
+                  title: t('Partner Program'),
+                  url: '/agent-admin',
+                  icon: Store,
+                  requiredRole: ROLE.SUPER_ADMIN,
+                },
+              ]
+            : []),
           {
             title: t('System Info'),
             url: '/system-info',

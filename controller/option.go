@@ -35,6 +35,30 @@ var completionRatioMetaOptionKeys = []string{
 	"AudioCompletionRatio",
 }
 
+var agentSiteOwnerAllowedOptionKeys = map[string]bool{
+	"SystemName":                            true,
+	"Logo":                                  true,
+	"Notice":                                true,
+	"About":                                 true,
+	"HomePageContent":                       true,
+	"contact.email":                         true,
+	"contact.wechat_id":                     true,
+	"contact.wechat_qrcode":                 true,
+	"console_setting.announcements":         true,
+	"console_setting.announcements_enabled": true,
+	"console_setting.faq":                   true,
+	"console_setting.faq_enabled":           true,
+	"console_setting.api_info":              true,
+	"console_setting.api_info_enabled":      true,
+	"GroupRatio":                            true,
+	"UserUsableGroups":                      true,
+	"DefaultUseAutoGroup":                   true,
+	"QuotaForNewUser":                       true,
+	"QuotaDisplayType":                      true,
+	"RegisterEnabled":                       true,
+	"PasswordRegisterEnabled":               true,
+}
+
 func isPaymentComplianceOptionKey(key string) bool {
 	return strings.HasPrefix(key, "payment_setting.compliance_")
 }
@@ -82,11 +106,15 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 }
 
 func GetOptions(c *gin.Context) {
+	restrictedAgentOwner := system_setting.IsAgentSiteMode() && c.GetInt("role") < common.RoleRootUser
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" {
+			continue
+		}
+		if restrictedAgentOwner && !agentSiteOwnerAllowedOptionKeys[k] {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -107,23 +135,25 @@ func GetOptions(c *gin.Context) {
 		}
 	}
 	common.OptionMapRWMutex.Unlock()
-	// Display the same effective expressions used by pricing and settlement,
-	// including built-in defaults absent from persisted administrator options.
-	for key, values := range map[string]map[string]string{
-		"billing_setting.billing_mode": billing_setting.GetBillingModeCopy(),
-		"billing_setting.billing_expr": billing_setting.GetBillingExprCopy(),
-	} {
-		encoded, err := common.Marshal(values)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
-			return
+	if !restrictedAgentOwner {
+		// Display the same effective expressions used by pricing and settlement,
+		// including built-in defaults absent from persisted administrator options.
+		for key, values := range map[string]map[string]string{
+			"billing_setting.billing_mode": billing_setting.GetBillingModeCopy(),
+			"billing_setting.billing_expr": billing_setting.GetBillingExprCopy(),
+		} {
+			encoded, err := common.Marshal(values)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+				return
+			}
+			options = append(options, &model.Option{Key: key, Value: string(encoded)})
 		}
-		options = append(options, &model.Option{Key: key, Value: string(encoded)})
+		options = append(options, &model.Option{
+			Key:   "CompletionRatioMeta",
+			Value: buildCompletionRatioMetaValue(optionValues),
+		})
 	}
-	options = append(options, &model.Option{
-		Key:   "CompletionRatioMeta",
-		Value: buildCompletionRatioMetaValue(optionValues),
-	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -155,6 +185,22 @@ func UpdateOption(c *gin.Context) {
 		option.Value = common.Interface2String(option.Value.(int))
 	default:
 		option.Value = fmt.Sprintf("%v", option.Value)
+	}
+	if system_setting.IsAgentSiteMode() && c.GetInt("role") < common.RoleRootUser {
+		if !agentSiteOwnerAllowedOptionKeys[option.Key] {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "AGENT_SITE_OPTION_FORBIDDEN",
+				"message": "托管合作子站仅开放品牌信息、公告与零售分组倍率配置",
+			})
+			return
+		}
+		if option.Key == "Logo" {
+			if err := system_setting.ValidateSafeImageLogoURL(option.Value.(string)); err != nil {
+				common.ApiErrorMsg(c, err.Error())
+				return
+			}
+		}
 	}
 	if model.IsModelPricingOption(option.Key) {
 		if err := model.RejectLegacySellPriceWrite(); err != nil {
@@ -191,6 +237,12 @@ func UpdateOption(c *gin.Context) {
 	}
 	if strings.HasPrefix(option.Key, "landing.") {
 		if err := system_setting.ValidateLandingOption(option.Key, option.Value.(string)); err != nil {
+			common.ApiErrorMsg(c, err.Error())
+			return
+		}
+	}
+	if strings.HasPrefix(option.Key, "agent.") {
+		if err := system_setting.ValidateAgentProgramOption(option.Key, option.Value.(string)); err != nil {
 			common.ApiErrorMsg(c, err.Error())
 			return
 		}
