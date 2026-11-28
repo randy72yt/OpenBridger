@@ -6501,6 +6501,27 @@
     "Zero retention": "零數據保留",
     "Zhipu": "智譜",
     "Zhipu V4": "智譜 V4",
-    "Zoom": "縮放"
+    "Zoom": "縮放",
+    "Model fallback price preview": "模型主備報價預覽",
+    "Base scenario in USD per million tokens, before sales group or plan discounts. Estimates do not authorize fallback.": "以下是基礎場景的美元／百萬 Token 價格，不含銷售分組或套裝折扣。估算結果不授權切換。",
+    "No channel configured": "未設定渠道",
+    "Routing not verified": "路由未驗證",
+    "Full billing rules not verified": "完整計費規則未驗證",
+    "Pricing policy disabled": "定價策略已停用",
+    "Channel unavailable": "渠道無法使用",
+    "Comparable selling price unavailable": "缺少可比的售價",
+    "No current offer": "沒有有效報價",
+    "Settlement cost not verified": "結算成本未核實",
+    "Below margin floor in this scenario": "此場景低於毛利底線",
+    "Loading preview…": "正在載入預覽…",
+    "Pricing preview unavailable": "暫時無法取得價格預覽",
+    "Billing metric": "計費維度",
+    "Current selling price": "目前售價",
+    "Calibrated estimate": "歷史帳單校準估算",
+    "Offer-based estimate": "依報價估算",
+    "Select a model": "選擇模型",
+    "Minimum margin": "最低毛利率",
+    "Cache read": "快取讀取",
+    "Adjusted estimate": "按調整倍率估算"
   }
 }

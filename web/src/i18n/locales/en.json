@@ -6501,6 +6501,27 @@
     "Zero retention": "Zero retention",
     "Zhipu": "Zhipu",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Model fallback price preview": "Model fallback price preview",
+    "Base scenario in USD per million tokens, before sales group or plan discounts. Estimates do not authorize fallback.": "Base scenario in USD per million tokens, before sales group or plan discounts. Estimates do not authorize fallback.",
+    "No channel configured": "No channel configured",
+    "Routing not verified": "Routing not verified",
+    "Full billing rules not verified": "Full billing rules not verified",
+    "Pricing policy disabled": "Pricing policy disabled",
+    "Channel unavailable": "Channel unavailable",
+    "Comparable selling price unavailable": "Comparable selling price unavailable",
+    "No current offer": "No current offer",
+    "Settlement cost not verified": "Settlement cost not verified",
+    "Below margin floor in this scenario": "Below margin floor in this scenario",
+    "Loading preview…": "Loading preview…",
+    "Pricing preview unavailable": "Pricing preview unavailable",
+    "Billing metric": "Billing metric",
+    "Current selling price": "Current selling price",
+    "Calibrated estimate": "Calibrated estimate",
+    "Offer-based estimate": "Offer-based estimate",
+    "Select a model": "Select a model",
+    "Minimum margin": "Minimum margin",
+    "Cache read": "Cache read",
+    "Adjusted estimate": "Adjusted estimate"
   }
 }

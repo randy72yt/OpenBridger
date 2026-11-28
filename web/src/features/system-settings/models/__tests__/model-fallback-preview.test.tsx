@@ -1,0 +1,100 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import { describe, expect, it, vi } from 'vitest'
+
+import { api } from '@/lib/api'
+
+import { ModelFallbackPreviewCard } from '../model-fallback-preview'
+
+vi.mock('@/lib/api', () => ({ api: { get: vi.fn() } }))
+
+describe('model fallback price preview', () => {
+  it('loads only on selection and shows costs, missing values, and blockers', async () => {
+    vi.mocked(api.get).mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          sell_tier: 'standard',
+          minimum_margin_bps: 1000,
+          sell: [{ metric: 'input', usd: 2 }],
+          primary: {
+            channel_id: 1,
+            name: 'primary',
+            settlement_group: 'standard',
+            source: 'calibration',
+            costs: [{ metric: 'input', usd: 1, margin_bps: 5000 }],
+            blockers: ['routing_unverified'],
+          },
+          backup: {
+            channel_id: 2,
+            name: 'backup',
+            settlement_group: 'secondary',
+            source: 'policy',
+            costs: [{ metric: 'input', usd: 3, margin_bps: -5000 }],
+            blockers: ['below_margin_floor', 'incomplete_billing_dimensions'],
+          },
+        },
+      },
+    })
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <ModelFallbackPreviewCard
+          policies={[
+            {
+              public_model: 'luna',
+              service_tier: 'default',
+              primary_channel_id: 1,
+              backup_channel_id: 2,
+              minimum_margin_bps: 1000,
+              target_margin_bps: 3000,
+              overhead_bps: 0,
+              fallback_probability_bps: 0,
+              auto_publish_change_bps: 0,
+              price_locked: false,
+              enabled: true,
+            },
+          ]}
+        />
+      </QueryClientProvider>
+    )
+    expect(api.get).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByRole('combobox'), {
+      target: { value: 'luna' },
+    })
+    expect(
+      await screen.findByText('Below margin floor in this scenario')
+    ).toBeInTheDocument()
+    expect(api.get).toHaveBeenCalledWith(
+      '/api/pricing-control/fallback-preview',
+      { params: { model: 'luna' } }
+    )
+    expect(
+      within(screen.getByRole('table')).getByText('(-50%)')
+    ).toBeInTheDocument()
+    expect(
+      within(screen.getByRole('row', { name: /Cache read/ })).getAllByText('—')
+    ).toHaveLength(3)
+  })
+})

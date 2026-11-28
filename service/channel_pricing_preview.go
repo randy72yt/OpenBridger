@@ -1,11 +1,17 @@
 package service
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // ChannelPricingInput is a normalized, read-only input for exactly one channel.
@@ -149,4 +155,196 @@ func previewChannelModelRates(quote ChannelModelQuote, retainedBPS decimal.Decim
 		rates = append(rates, rate)
 	}
 	return rates, ""
+}
+
+// ModelFallbackPreview is a comparison of the saved primary/backup policy, not
+// a routing decision. Legacy upstream offers are estimates for only part of
+// the bill and cannot qualify a route for automatic fallback.
+type ModelFallbackPreview struct {
+	Model            string                `json:"model"`
+	PolicyEnabled    bool                  `json:"policy_enabled"`
+	MinimumMarginBPS int                   `json:"minimum_margin_bps"`
+	SellTier         string                `json:"sell_tier"`
+	Sell             []FallbackPriceMetric `json:"sell"`
+	Primary          FallbackChannelView   `json:"primary"`
+	Backup           FallbackChannelView   `json:"backup"`
+}
+
+type FallbackPriceMetric struct {
+	Metric    string   `json:"metric"`
+	USD       *float64 `json:"usd"`
+	MarginBPS *float64 `json:"margin_bps,omitempty"`
+}
+
+type FallbackChannelView struct {
+	ChannelID       int                   `json:"channel_id"`
+	Name            string                `json:"name"`
+	Enabled         bool                  `json:"enabled"`
+	SettlementGroup string                `json:"settlement_group"`
+	Source          string                `json:"source"`
+	ExpiresAt       int64                 `json:"expires_at"`
+	Costs           []FallbackPriceMetric `json:"costs"`
+	Blockers        []string              `json:"blockers"`
+}
+
+func GetModelFallbackPreview(name string) (ModelFallbackPreview, error) {
+	view := ModelFallbackPreview{Model: name}
+	var policy model.ModelPricePolicy
+	err := model.DB.Where("public_model = ? AND service_tier = ?", name, "default").First(&policy).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return view, ErrFallbackPolicyMissing
+	}
+	if err != nil {
+		return view, err
+	}
+	global, err := model.GlobalPricePolicy()
+	if err != nil {
+		return view, err
+	}
+	policy.ApplyGlobalDefaults(global)
+	view.PolicyEnabled, view.MinimumMarginBPS = policy.Enabled, policy.MinimumMarginBPS
+
+	prices, err := model.GetModelPricingSnapshot([]string{name})
+	if err != nil {
+		return view, err
+	}
+	if len(prices.Entries) > 0 {
+		view.SellTier, view.Sell = fallbackBaseSellPrices(prices.Entries[0].Effective)
+	}
+	now := common.GetTimestamp()
+	for _, binding := range []struct {
+		id  int
+		out *FallbackChannelView
+	}{{policy.PrimaryChannelID, &view.Primary}, {policy.BackupChannelID, &view.Backup}} {
+		out := binding.out
+		out.ChannelID = binding.id
+		if binding.id <= 0 {
+			out.Blockers = []string{"not_configured"}
+			continue
+		}
+		var channel model.Channel
+		err := model.DB.Select("id", "name", "status").First(&channel, binding.id).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return view, err
+		}
+		out.Name, out.Enabled = channel.Name, channel.Status == common.ChannelStatusEnabled
+		out.Blockers = []string{"routing_unverified", "incomplete_billing_dimensions"}
+		if !policy.Enabled {
+			out.Blockers = append(out.Blockers, "policy_disabled")
+		}
+		if !out.Enabled {
+			out.Blockers = append(out.Blockers, "channel_disabled")
+		}
+		if len(view.Sell) == 0 {
+			out.Blockers = append(out.Blockers, "sell_price_unavailable")
+		}
+		offer, err := currentOffer(name, binding.id, now)
+		if errors.Is(err, ErrPricingOfferMissing) {
+			out.Blockers = append(out.Blockers, "no_current_quote")
+			continue
+		}
+		if err != nil {
+			return view, err
+		}
+		out.ExpiresAt = offer.ExpiresAt
+		calibration, err := model.FindUpstreamCostCalibration(offer.ChannelID, offer.PublicModel)
+		if err != nil {
+			return view, err
+		}
+		var calibrations map[string]model.UpstreamCostCalibration
+		if calibration != nil && calibration.UpstreamModel == offer.UpstreamModel {
+			calibrations = map[string]model.UpstreamCostCalibration{
+				model.UpstreamCostCalibrationKey(offer.ChannelID, offer.PublicModel): *calibration,
+			}
+		}
+		scale, source, ok := costMultiplierForOffer(offer, calibrations, now)
+		if !ok || offer.Currency != "USD" {
+			out.Blockers = append(out.Blockers, "settlement_cost_unverified")
+			continue
+		}
+		out.Source, out.SettlementGroup = source, offer.UpstreamGroup
+		if source == "calibration" {
+			if calibration.Source == model.PricingCalibrationSourceUpstreamLog {
+				out.SettlementGroup = calibration.ObservedGroup
+			} else {
+				out.SettlementGroup = ""
+				out.Source = "adjusted"
+			}
+		}
+		if out.Source != "calibration" || out.SettlementGroup == "" {
+			out.Blockers = append(out.Blockers, "settlement_cost_unverified")
+		}
+		for _, metric := range []struct {
+			name string
+			cost float64
+		}{{"input", offer.InputCost}, {"output", offer.OutputCost}, {"cache_read", offer.CacheReadCost}} {
+			raw := metric.cost * scale
+			point := FallbackPriceMetric{Metric: metric.name}
+			// The legacy schema cannot distinguish unreported zero from free.
+			if raw > 0 && validPriceNumber(raw) {
+				point.USD = &raw
+				for _, sell := range view.Sell {
+					if sell.Metric == point.Metric && sell.USD != nil && *sell.USD > 0 {
+						bps := math.Floor((1 - raw / *sell.USD) * 10_000)
+						if !math.IsInf(bps, 0) && !math.IsNaN(bps) {
+							point.MarginBPS = &bps
+						}
+					}
+				}
+			}
+			out.Costs = append(out.Costs, point)
+		}
+		for _, point := range out.Costs {
+			if point.MarginBPS != nil && *point.MarginBPS < float64(policy.MinimumMarginBPS) {
+				out.Blockers = append(out.Blockers, "below_margin_floor")
+				break
+			}
+		}
+	}
+	return view, nil
+}
+
+var ErrFallbackPolicyMissing = errors.New("no default pricing policy is configured for this model")
+
+// Evaluate only the base token scenario, before any OpenBridger group or plan
+// adjustment. Complex or unsupported cases must not be turned into a quote.
+func fallbackBaseSellPrices(values model.PricingValues) (string, []FallbackPriceMetric) {
+	if _, fixed := values["ModelPrice"]; fixed {
+		return "", nil
+	}
+	if values["billing_setting.billing_mode"] != "tiered_expr" {
+		ratio, ratioOK := values["ModelRatio"].(float64)
+		output, outputOK := values["CompletionRatio"].(float64)
+		if !ratioOK || !outputOK || !validPriceNumber(2*ratio) || !validPriceNumber(2*ratio*output) {
+			return "", nil
+		}
+		input, completion := 2*ratio, 2*ratio*output
+		rates := []FallbackPriceMetric{{Metric: "input", USD: &input}, {Metric: "output", USD: &completion}}
+		if cache, ok := values["CacheRatio"].(float64); ok && validPriceNumber(input*cache) {
+			read := input * cache
+			rates = append(rates, FallbackPriceMetric{Metric: "cache_read", USD: &read})
+		}
+		return "ratio", rates
+	}
+	expr, _ := values["billing_setting.billing_expr"].(string)
+	if expr == "" {
+		return "", nil
+	}
+	base, trace, err := billingexpr.RunExpr(expr, billingexpr.TokenParams{Len: 1})
+	if err != nil || base != 0 {
+		return "", nil
+	}
+	var result []FallbackPriceMetric
+	for _, point := range []struct {
+		name string
+		args billingexpr.TokenParams
+	}{{"input", billingexpr.TokenParams{P: 1, Len: 1}},
+		{"output", billingexpr.TokenParams{C: 1, Len: 1}},
+		{"cache_read", billingexpr.TokenParams{CR: 1, Len: 1}}} {
+		rate, next, err := billingexpr.RunExpr(expr, point.args)
+		if err == nil && trace.MatchedTier == next.MatchedTier && rate > 0 && validPriceNumber(rate) {
+			result = append(result, FallbackPriceMetric{Metric: point.name, USD: &rate})
+		}
+	}
+	return trace.MatchedTier, result
 }

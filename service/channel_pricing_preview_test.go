@@ -3,6 +3,9 @@ package service
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -75,4 +78,73 @@ func TestChannelPricingPreviewBlocksUnverifiedOrIncompleteQuotes(t *testing.T) {
 			require.Empty(t, preview.Models[0].Rates)
 		})
 	}
+}
+
+func TestModelFallbackPreviewUsesCurrentRetailAndIndependentChannelCosts(t *testing.T) {
+	truncate(t)
+	const name = "fallback-preview-fixture"
+	now := common.GetTimestamp()
+	for _, channel := range []model.Channel{
+		{Id: 51, Name: "primary", Status: common.ChannelStatusEnabled, Key: "fixture-key"},
+		{Id: 52, Name: "backup", Status: common.ChannelStatusEnabled, Key: "fixture-key"},
+	} {
+		require.NoError(t, model.DB.Create(&channel).Error)
+	}
+	require.NoError(t, model.UpsertModelPricePolicy(&model.ModelPricePolicy{
+		PublicModel: name, ServiceTier: "default", Enabled: true,
+		PrimaryChannelID: 51, BackupChannelID: 52, MinimumMarginBPS: 1000,
+	}))
+	quoteFactor := 0.5
+	require.NoError(t, ValidateAndImportPricingOffers([]model.UpstreamModelOffer{
+		{ChannelID: 51, PublicModel: name, UpstreamModel: "primary-luna", InputCost: 2, OutputCost: 8,
+			CacheReadCost: 0.1, UpstreamGroupRatio: &quoteFactor, Currency: "USD", Enabled: true,
+			CollectedAt: now, ExpiresAt: now + 1200, SourceType: "api"},
+		{ChannelID: 52, PublicModel: name, UpstreamModel: "backup-luna", InputCost: 6, OutputCost: 16,
+			UpstreamGroupRatio: &quoteFactor, Currency: "USD", Enabled: true,
+			CollectedAt: now, ExpiresAt: now + 1200, SourceType: "api"},
+	}))
+	base, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{
+		ModelName: name, ExpectedVersion: base.Entries[0].Version, Pricing: model.PricingValues{
+			"billing_setting.billing_mode": "tiered_expr",
+			"billing_setting.billing_expr": `len <= 100 ? tier("standard", p * 2 + c * 10 + cr * 0.2) : tier("long", p * 4 + c * 20 + cr * 0.4)`,
+		},
+	}}))
+	before, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+
+	view, err := GetModelFallbackPreview(name)
+	require.NoError(t, err)
+	require.Equal(t, "standard", view.SellTier)
+	require.Equal(t, 2.0, *view.Sell[0].USD)
+	require.Equal(t, 1.0, *view.Primary.Costs[0].USD)
+	require.InDelta(t, 5000, *view.Primary.Costs[0].MarginBPS, 1)
+	require.Equal(t, 3.0, *view.Backup.Costs[0].USD)
+	require.Nil(t, view.Backup.Costs[2].USD, "unknown cache cost must not become zero")
+	require.Contains(t, view.Primary.Blockers, "incomplete_billing_dimensions")
+	require.Contains(t, view.Backup.Blockers, "below_margin_floor")
+	require.Contains(t, view.Backup.Blockers, "routing_unverified")
+	after, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	require.Equal(t, before.Entries, after.Entries)
+
+	cal := model.UpstreamCostCalibration{
+		ChannelID: 52, PublicModel: name, UpstreamModel: "previous-alias", EffectiveRatio: 0.1,
+		ObservedGroup: "old-group", Source: model.PricingCalibrationSourceUpstreamLog, WindowEnd: now, Applied: true,
+	}
+	require.NoError(t, model.UpsertUpstreamCostCalibration(&cal))
+	view, err = GetModelFallbackPreview(name)
+	require.NoError(t, err)
+	require.Equal(t, "policy", view.Backup.Source, "a changed upstream model invalidates calibration")
+	require.Equal(t, 3.0, *view.Backup.Costs[0].USD)
+
+	cal.UpstreamModel = "backup-luna"
+	cal.Source = model.PricingCalibrationSourceManual
+	require.NoError(t, model.UpsertUpstreamCostCalibration(&cal))
+	view, err = GetModelFallbackPreview(name)
+	require.NoError(t, err)
+	require.Equal(t, "adjusted", view.Backup.Source, "manual factors are not provider settlement evidence")
+	require.Empty(t, view.Backup.SettlementGroup)
+	require.Contains(t, view.Backup.Blockers, "settlement_cost_unverified")
 }

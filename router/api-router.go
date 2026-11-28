@@ -251,6 +251,7 @@ func SetApiRouter(router *gin.Engine) {
 		pricingControlRoute.Use(middleware.RootAuth())
 		{
 			pricingControlRoute.GET("/offers", controller.GetPricingOffers)
+			pricingControlRoute.GET("/fallback-preview", controller.GetModelFallbackPreview)
 			pricingControlRoute.POST("/offers/import", controller.ImportPricingOffers)
 			pricingControlRoute.POST("/offers/sync", controller.SyncPricingOffers)
 			pricingControlRoute.GET("/sync-runs", controller.GetPricingSyncRuns)

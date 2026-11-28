@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -64,6 +66,24 @@ func GetPricingOffers(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, page)
+}
+
+func GetModelFallbackPreview(c *gin.Context) {
+	name := strings.TrimSpace(c.Query("model"))
+	if name == "" || len(name) > 191 || name == model.GlobalPricePolicyModel {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "a public model is required"})
+		return
+	}
+	preview, err := service.GetModelFallbackPreview(name)
+	if errors.Is(err, service.ErrFallbackPolicyMissing) {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, preview)
 }
 
 func UpsertPricingPolicy(c *gin.Context) {
