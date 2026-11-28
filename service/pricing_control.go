@@ -170,12 +170,13 @@ func priceChangeBPS(current, proposed float64) *int {
 }
 
 var (
-	ErrPricingOfferInvalid  = errors.New("invalid upstream pricing offer")
-	ErrPricingPolicyInvalid = errors.New("invalid pricing policy")
-	ErrPricingProposalState = errors.New("invalid pricing proposal state")
-	ErrPricingOfferMissing  = errors.New("required upstream pricing offer is missing or expired")
-	ErrPricingCostInvalid   = errors.New("upstream pricing offer has no positive effective cost")
-	ErrPricingProposalStale = errors.New("pricing proposal is stale; refresh offers and recalculate")
+	ErrPricingOfferInvalid       = errors.New("invalid upstream pricing offer")
+	ErrPricingPolicyInvalid      = errors.New("invalid pricing policy")
+	ErrPricingProposalState      = errors.New("invalid pricing proposal state")
+	ErrPricingOfferMissing       = errors.New("required upstream pricing offer is missing or expired")
+	ErrPricingCostInvalid        = errors.New("upstream pricing offer has no positive effective cost")
+	ErrPricingProposalStale      = errors.New("pricing proposal is stale; refresh offers and recalculate")
+	ErrPricingProposalIncomplete = errors.New("proposal only contains input/output prices; publishing would replace existing cache, tier, or non-token pricing rules; keep the live price until a complete rule is available")
 )
 
 func ValidateAndImportPricingOffers(offers []model.UpstreamModelOffer) error {
@@ -677,27 +678,54 @@ func VerifyMissingOffers(ctx context.Context) *MissingOfferVerification {
 }
 
 func PublishPricingProposal(id int64) error {
-	var proposal model.ModelPriceProposal
-	if err := model.DB.Where("id = ? AND status = ?", id, model.PricingProposalApproved).First(&proposal).Error; err != nil {
-		return ErrPricingProposalState
-	}
-	if proposal.ServiceTier != "default" {
-		return errors.New("only the default service tier can publish a global model price")
-	}
-	change := pricingChangeForProposal(&proposal)
-	if err := model.UpdateModelPricing([]model.ModelPricingChange{change}); err != nil {
-		return err
-	}
-	result := model.DB.Model(&model.ModelPriceProposal{}).
-		Where("id = ? AND status = ?", id, model.PricingProposalApproved).
-		Updates(map[string]any{"status": model.PricingProposalPublished, "published_at": common.GetTimestamp(), "updated_at": common.GetTimestamp()})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return ErrPricingProposalState
-	}
-	return nil
+	return model.MutateModelPricing(func(tx *gorm.DB, values map[string]map[string]any) error {
+		proposal, err := model.LoadModelPriceProposalForUpdate(tx, id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrPricingProposalState
+		}
+		if err != nil {
+			return err
+		}
+		if proposal.Status != model.PricingProposalApproved {
+			return ErrPricingProposalState
+		}
+		if proposal.ServiceTier != "default" {
+			return errors.New("only the default service tier can publish a global model price")
+		}
+
+		effective := model.EffectiveModelPricing(values, proposal.PublicModel)
+		if _, fixedPrice := effective["ModelPrice"]; fixedPrice {
+			return ErrPricingProposalIncomplete
+		}
+		for _, key := range autoPublishBlockedPricingKeys {
+			if _, exists := effective[key]; exists {
+				return ErrPricingProposalIncomplete
+			}
+		}
+		tier := "base"
+		if expression, _ := effective["billing_setting.billing_expr"].(string); strings.TrimSpace(expression) != "" {
+			match := singleTokenPriceTierExpr.FindStringSubmatch(strings.TrimSpace(expression))
+			if match == nil {
+				return ErrPricingProposalIncomplete
+			}
+			tier = match[1]
+		}
+		if err := model.ApplyModelPricingChange(values, pricingChangeForProposal(&proposal, tier)); err != nil {
+			return err
+		}
+
+		now := common.GetTimestamp()
+		result := tx.Model(&model.ModelPriceProposal{}).
+			Where("id = ? AND status = ?", id, model.PricingProposalApproved).
+			Updates(map[string]any{"status": model.PricingProposalPublished, "published_at": now, "updated_at": now})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return ErrPricingProposalState
+		}
+		return nil
+	})
 }
 
 // PricingRisks lists every enabled policy whose effective procurement cost
@@ -837,16 +865,19 @@ func formatPricingValue(value float64) string {
 	return strconv.FormatFloat(roundPricingValue(value), 'f', -1, 64)
 }
 
-func pricingChangeForProposal(proposal *model.ModelPriceProposal) model.ModelPricingChange {
-	expression := fmt.Sprintf("tier(\"base\", p * %s + c * %s)", formatPricingValue(proposal.ProposedInputPrice), formatPricingValue(proposal.ProposedOutputPrice))
+func pricingChangeForProposal(proposal *model.ModelPriceProposal, tier string) model.ModelPricingChange {
+	expression := fmt.Sprintf("tier(%q, p * %s + c * %s)", tier, formatPricingValue(proposal.ProposedInputPrice), formatPricingValue(proposal.ProposedOutputPrice))
 	return model.ModelPricingChange{
 		ModelName: proposal.PublicModel, ExpectedVersion: proposal.PricingVersion,
 		Pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": expression},
 	}
 }
 
-// simpleBaseTierExpr matches the expression PublishPricingProposal writes.
-// Anything with cache, tools, or extra tiers stays on manual review.
+// A manual input/output-only proposal can retain the name of a simple tier,
+// but cannot infer rates for any other dimension or conditional branch.
+var singleTokenPriceTierExpr = regexp.MustCompile(`^tier\(\s*"([A-Za-z0-9_-]+)"\s*,\s*p\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\+\s*c\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\)$`)
+
+// Auto-publish only replaces its own canonical base tier.
 var simpleBaseTierExpr = regexp.MustCompile(`^tier\("base",\s*p\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\+\s*c\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\)$`)
 
 var autoPublishBlockedPricingKeys = []string{
@@ -1061,7 +1092,7 @@ func autoPublishProposal(id int64, operator *model.User) (*model.ModelPricePropo
 		if err := model.RejectOtherApprovedPriceProposals(tx, proposal.PublicModel, proposal.ID); err != nil {
 			return err
 		}
-		change := pricingChangeForProposal(&proposal)
+		change := pricingChangeForProposal(&proposal, "base")
 		if err := model.ApplyModelPricingChange(values, change); err != nil {
 			if errors.Is(err, model.ErrModelPricingConflict) {
 				skip.Reason = "stale_version"

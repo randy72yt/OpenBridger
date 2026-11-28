@@ -147,6 +147,94 @@ func TestPricingControlImportRecalculateAndPublish(t *testing.T) {
 	assert.False(t, reviews[0].PricingChanged)
 }
 
+func TestPricingManualPublishPreservesLiveRules(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pricing model.PricingValues
+		want    string
+	}{
+		{
+			name: "cache and context tiers",
+			pricing: model.PricingValues{
+				"billing_setting.billing_mode": "tiered_expr",
+				"billing_setting.billing_expr": `(len <= 272000 ? tier("standard", p * 0.12 + c * 0.72 + cr * 0.012 + cc * 0.15) : tier("long_context", p * 0.24 + c * 1.08 + cr * 0.024 + cc * 0.3)) * (param("service_tier") == "fast" ? 2 : 1)`,
+			},
+		},
+		{
+			name: "legacy cache ratio",
+			pricing: model.PricingValues{
+				"ModelRatio": 1.0, "CacheRatio": 0.1, "CreateCacheRatio": 1.25,
+			},
+		},
+		{
+			name:    "fixed price",
+			pricing: model.PricingValues{"ModelPrice": 0.25},
+		},
+		{
+			name: "ordinary named tier",
+			pricing: model.PricingValues{
+				"billing_setting.billing_mode": "tiered_expr",
+				"billing_setting.billing_expr": `tier("standard", p * 1 + c * 2)`,
+			},
+			want: `tier("standard", p * 3 + c * 4)`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const name = "manual-price-publish-fixture"
+			initial, err := model.GetModelPricingSnapshot([]string{name})
+			require.NoError(t, err)
+			require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{
+				ModelName: name, ExpectedVersion: initial.Entries[0].Version, Pricing: tc.pricing,
+			}}))
+			before, err := model.GetModelPricingSnapshot([]string{name})
+			require.NoError(t, err)
+			proposal := model.ModelPriceProposal{
+				PublicModel: name, ServiceTier: "default", ProposedInputPrice: 3, ProposedOutputPrice: 4,
+				Status: model.PricingProposalApproved, PricingVersion: before.Entries[0].Version,
+			}
+			require.NoError(t, model.DB.Create(&proposal).Error)
+
+			publishErr := PublishPricingProposal(proposal.ID)
+			after, err := model.GetModelPricingSnapshot([]string{name})
+			require.NoError(t, err)
+			var stored model.ModelPriceProposal
+			require.NoError(t, model.DB.First(&stored, proposal.ID).Error)
+			if tc.want == "" {
+				assert.ErrorIs(t, publishErr, ErrPricingProposalIncomplete)
+				assert.Equal(t, before.Entries[0], after.Entries[0])
+				assert.Equal(t, model.PricingProposalApproved, stored.Status)
+				assert.Zero(t, stored.PublishedAt)
+				return
+			}
+			require.NoError(t, publishErr)
+			assert.Equal(t, tc.want, after.Entries[0].Effective["billing_setting.billing_expr"])
+			assert.Equal(t, model.PricingProposalPublished, stored.Status)
+		})
+	}
+}
+
+func TestPricingManualPublishRollsBackWhenStatusWriteFails(t *testing.T) {
+	truncate(t)
+	const name = "manual-price-publish-rollback-fixture"
+	before, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	proposal := model.ModelPriceProposal{
+		PublicModel: name, ServiceTier: "default", ProposedInputPrice: 3, ProposedOutputPrice: 4,
+		Status: model.PricingProposalApproved, PricingVersion: before.Entries[0].Version,
+	}
+	require.NoError(t, model.DB.Create(&proposal).Error)
+	installFailUpdateTrigger(t, "model_price_proposals", int(proposal.ID))
+
+	require.ErrorContains(t, PublishPricingProposal(proposal.ID), "forced update failure")
+	after, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	assert.Equal(t, before.Entries[0], after.Entries[0])
+	require.NoError(t, model.DB.First(&proposal, proposal.ID).Error)
+	assert.Equal(t, model.PricingProposalApproved, proposal.Status)
+	assert.Zero(t, proposal.PublishedAt)
+}
+
 func TestPricingControlStableTierAndMissingOfferRisk(t *testing.T) {
 	truncate(t)
 	now := common.GetTimestamp()
