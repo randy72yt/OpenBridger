@@ -173,6 +173,38 @@ jobs:
         run: |
           mkdir -p web/dist
           touch web/dist/index.html
+      - name: Check out the released pricing schema
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: v0.1.5
+          path: .local-tests/pricing-release
+          persist-credentials: false
+
+      - name: Verify fresh and upgraded pricing databases across two restarts
+        env:
+          MYSQL_PWD: qapass
+          PGPASSWORD: qapass
+        run: |
+          set -euo pipefail
+          export PRICING_TEST_TMP="$(mktemp -d)"
+          source_file="$GITHUB_WORKSPACE/.github/pricing-migration/main.go"
+          (cd .local-tests/pricing-release && go build -o "$PRICING_TEST_TMP/seed" "$source_file")
+          go build -o "$PRICING_TEST_TMP/check" "$source_file"
+          for scenario in upgrade fresh; do
+            for scope in main log; do
+              db="ob_pricing_${scenario}_${scope}"
+              mysql --protocol=TCP -h 127.0.0.1 -u root -e "CREATE DATABASE $db CHARACTER SET utf8mb4"
+              createdb -h 127.0.0.1 -U postgres "$db"
+            done
+            for engine in sqlite mysql postgres; do
+              if [[ "$scenario" == upgrade ]]; then
+                "$PRICING_TEST_TMP/seed" "$engine" upgrade seed
+              fi
+              "$PRICING_TEST_TMP/check" "$engine" "$scenario" verify
+              "$PRICING_TEST_TMP/check" "$engine" "$scenario" verify
+            done
+          done
+
       - name: Run pricing database matrix
         run: go test ./service -run '^TestQAPricingDatabaseMatrix$' -count=1 -v
 
