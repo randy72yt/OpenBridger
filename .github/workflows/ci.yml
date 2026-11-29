@@ -176,6 +176,12 @@ jobs:
       - name: Run pricing database matrix
         run: go test ./service -run '^TestQAPricingDatabaseMatrix$' -count=1 -v
 
+      - name: Check referral balance transfers on MySQL and PostgreSQL
+        env:
+          TEST_AFF_TRANSFER_POSTGRES: '1'
+          TEST_POSTGRES_DSN: postgres://postgres:qapass@127.0.0.1:5432/qaprice?sslmode=disable
+        run: go test ./controller -run '^TestTransferAffQuota' -count=1 -v
+
       # 核心模块（数据层 + 业务层）在 MySQL/PostgreSQL 上的全量回归。
       # -p 1 串行：多个测试包共享同一个数据库，包级并行会互相污染数据。
       - name: Run core module tests on MySQL
