@@ -159,6 +159,7 @@ type ModelPriceProposal struct {
 	PublicModel         string  `json:"public_model" gorm:"type:varchar(191);index"`
 	ServiceTier         string  `json:"service_tier" gorm:"type:varchar(32);index"`
 	PolicyID            int64   `json:"policy_id" gorm:"index"`
+	CostBasisDigest     string  `json:"cost_basis_digest" gorm:"type:char(64)"`
 	ExpectedInputCost   float64 `json:"expected_input_cost" gorm:"type:decimal(20,8);not null"`
 	ExpectedOutputCost  float64 `json:"expected_output_cost" gorm:"type:decimal(20,8);not null"`
 	ProposedInputPrice  float64 `json:"proposed_input_price" gorm:"type:decimal(20,8);not null"`
@@ -743,14 +744,18 @@ func UpsertUpstreamCostCalibration(cal *UpstreamCostCalibration) error {
 		cal.CreatedAt = now
 	}
 	cal.UpdatedAt = now
-	return DB.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "channel_id"}, {Name: "public_model"}},
-		DoUpdates: clause.AssignmentColumns([]string{
-			"upstream_model", "effective_ratio", "policy_ratio", "observed_group",
-			"source", "samples", "billed_usd", "theory_usd", "dispersion_pct",
-			"confidence", "window_start", "window_end", "applied", "reason", "updated_at",
-		}),
-	}).Create(cal).Error
+	columns := []string{"upstream_model", "effective_ratio", "policy_ratio", "observed_group", "source", "samples", "billed_usd", "theory_usd", "dispersion_pct", "confidence", "window_start", "window_end", "applied", "reason", "updated_at"}
+	key := []clause.Column{{Name: "channel_id"}, {Name: "public_model"}}
+	if cal.Source == PricingCalibrationSourceManual {
+		return DB.Clauses(clause.OnConflict{Columns: key, DoUpdates: clause.AssignmentColumns(columns)}).Create(cal).Error
+	}
+	// The conditional update protects a concurrent manual pin on all three dialects.
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{Columns: key, DoNothing: true}).Create(cal).Error; err != nil {
+			return err
+		}
+		return tx.Model(&UpstreamCostCalibration{}).Where("channel_id = ? AND public_model = ? AND (source IS NULL OR source <> ?)", cal.ChannelID, cal.PublicModel, PricingCalibrationSourceManual).Select(columns).Updates(cal).Error
+	})
 }
 
 func ListUpstreamCostCalibrations() ([]UpstreamCostCalibration, error) {

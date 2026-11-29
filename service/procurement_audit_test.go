@@ -1,0 +1,281 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync/atomic"
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
+	const channelID = 91031
+	const modelName = "audit-luna"
+	const key = "synthetic-test-key"
+	catalog := `{"success":true,"group_ratio":{"low":0.23,"expensive":1.1,"unavailable":9},"data":[{"model_name":"audit-luna","quota_type":0,"billing_mode":"tiered_expr","billing_expr":"len<=10000?tier(\"standard\",p*0.2+c*1.2+cr*0.02):tier(\"long\",p*0.4+c*1.8+cr*0.04)","enable_groups":["low","expensive","unavailable"]}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "GET", r.Method)
+		switch r.URL.Path {
+		case "/api/pricing":
+			_, _ = w.Write([]byte(catalog))
+		case "/api/log/token":
+			_, _ = w.Write([]byte(`{"success":true,"data":[{"id":1,"request_id":"ob-provider-test","created_at":100,"group":"low","model_name":"audit-luna","prompt_tokens":4389,"completion_tokens":7,"cache_read_tokens":4224,"quota":12.123456789123456789},{"id":2,"model_name":"audit-luna"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	base := server.URL
+	channel := &model.Channel{Id: channelID, Key: key, BaseURL: &base, Models: modelName, Status: common.ChannelStatusEnabled}
+	require.NoError(t, model.DB.Create(channel).Error)
+	offers, _, err := fetchPricingOffersForChannel(context.Background(), channel)
+	require.NoError(t, err)
+	require.NoError(t, ValidateAndImportPricingOffers(offers))
+	_, err = currentOffer(modelName, channelID, common.GetTimestamp())
+	require.ErrorIs(t, err, ErrPricingCostInvalid)
+	keyRef := supplierKeyRef(key)
+	view, err := ReadSupplierCatalog(channelID, keyRef, modelName)
+	require.NoError(t, err)
+	assert.Equal(t, "settlement_groups_unverified", view.Status)
+	scope := SupplierScopeReview{ChannelID: channelID, KeyRef: keyRef, UpstreamModel: modelName, CatalogDigest: view.Digest, Evidence: "test account group list", ExpiresAt: common.GetTimestamp() + 3600,
+		Groups: []SupplierGroupTerm{{Group: "low", Basis: "group_ratio"}, {Group: "expensive", Basis: "group_ratio"}}}
+	require.NoError(t, ReviewSupplierScope(scope, 1))
+	view, err = ReadSupplierCatalog(channelID, keyRef, modelName)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		p, c, cr int
+		want     string
+	}{{18, 5, 0, "0.00001056"}, {4389, 7, 4224, "0.000138468"}, {10001, 0, 0, "0.00440044"}} {
+		usage := &dto.Usage{PromptTokens: tc.p, CompletionTokens: tc.c}
+		usage.PromptTokensDetails.CachedTokens = tc.cr
+		est := EstimateSupplierText(view, usage, false, &billingexpr.RequestInput{})
+		require.NotNil(t, est.USD)
+		assert.Equal(t, tc.want, est.USD.String())
+		assert.Equal(t, "expensive", est.CostGroup)
+	}
+	effective, err := currentOffer(modelName, channelID, common.GetTimestamp())
+	require.NoError(t, err)
+	assert.Equal(t, 1.1, *effective.UpstreamGroupRatio)
+	client, err := newUpstreamUsageLogClient(context.Background(), channel)
+	require.NoError(t, err)
+	raw, _, err := client.fetchPageOnce(1, 0, 0, "")
+	require.NoError(t, err)
+	require.NoError(t, storeSupplierUsage(channelID, raw))
+	require.NoError(t, storeSupplierUsage(channelID, raw))
+	logs, err := ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	assert.Equal(t, "unmatched", logs[0].Match)
+	assert.Equal(t, "12.123456789123456789", logs[0].Line.SupplierQuota)
+	missing, err := unmatchedSupplierLines(context.Background(), channelID, keyRef, 1, 200)
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, missing)
+	other := model.NewLogOther()
+	other.SetAdmin("supplier_key_ref", keyRef)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: channelID, ModelName: modelName, Type: model.LogTypeConsume, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-id", Quota: 38}).Error)
+	logs, err = ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	assert.Equal(t, "request_id", logs[0].Match)
+	require.NotNil(t, logs[0].OBQuota)
+	assert.Equal(t, 38, *logs[0].OBQuota)
+	missing, err = unmatchedSupplierLines(context.Background(), channelID, keyRef, 1, 200)
+	require.NoError(t, err)
+	assert.Zero(t, missing)
+	logs, err = ReconcileSupplierCharges(channelID, keyRef, 2)
+	require.NoError(t, err)
+	assert.Empty(t, logs)
+	// Repeat the proven path against an isolated second supplier with the same
+	// model. Only the drill changes which candidate is selected.
+	second := *channel
+	second.Id++
+	second.Key = "second-test-key"
+	require.NoError(t, model.DB.Create(&second).Error)
+	_, _, err = fetchPricingOffersForChannel(context.Background(), &second)
+	require.NoError(t, err)
+	secondRef := supplierKeyRef(second.Key)
+	secondView, err := ReadSupplierCatalog(second.Id, secondRef, modelName)
+	require.NoError(t, err)
+	proof := scope
+	proof.ChannelID = second.Id
+	proof.KeyRef = secondRef
+	proof.CatalogDigest = secondView.Digest
+	require.NoError(t, ReviewSupplierScope(proof, 1))
+	rows2 := append([]upstreamUsageLogRecord(nil), raw...)
+	rows2[0].KeyRef = secondRef
+	require.NoError(t, storeSupplierUsage(second.Id, rows2[:1]))
+	other.SetAdmin("supplier_key_ref", secondRef)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: second.Id, Type: model.LogTypeConsume, ModelName: modelName, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-second", Quota: 38}).Error)
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+	for _, id := range []int{channelID, second.Id} {
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: id, Model: modelName, Group: "default", Enabled: true}).Error)
+	}
+	require.NoError(t, ValidateAndUpsertPricePolicy(qaPolicy(modelName, "default", channelID, second.Id, 3500, 2000, 0, 0)))
+	retail, err := model.GetModelPricingSnapshot([]string{modelName})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: modelName, ExpectedVersion: retail.Entries[0].Version, Pricing: model.PricingValues{"billing_setting.billing_mode": "tiered_expr", "billing_setting.billing_expr": `tier("standard", p * 1.2 + c * 7.2 + cr * 0.12)`}}}))
+	candidate := DrillCandidate{ChannelID: channelID, KeyRef: keyRef, UpstreamModel: modelName, ModelVersion: "same-test-version", CapabilityEvidence: "fixture stream test", Capabilities: []string{"stream", "cache_read"}, InvoiceLineID: 1}
+	backup := candidate
+	backup.ChannelID = second.Id
+	backup.KeyRef = secondRef
+	revenue := decimal.RequireFromString("0.0005")
+	drill := ModelFailoverDrill{PublicModel: modelName, ModelVersion: candidate.ModelVersion, SalesGroup: "default", UserGroup: "default", Funding: "wallet", RequiredCapabilities: candidate.Capabilities, Usage: dto.Usage{PromptTokens: 4389, CompletionTokens: 7}, NetRevenueUSD: &revenue, RevenueEvidence: "fixture net receipt", Candidates: []DrillCandidate{candidate, backup}, FailedChannels: []int{channelID}}
+	drill.Usage.PromptTokensDetails.CachedTokens = 4224
+	drilled, err := PreviewFailoverDrill(drill)
+	require.NoError(t, err)
+	assert.Equal(t, second.Id, drilled.SelectedChannel)
+	drill.OutputStarted = true
+	stopped, err := PreviewFailoverDrill(drill)
+	require.NoError(t, err)
+	assert.Zero(t, stopped.SelectedChannel)
+	assert.Equal(t, drilled.Quota, stopped.Quota)
+	drill.OutputStarted = false
+	small := decimal.RequireFromString("0.00001")
+	drill.NetRevenueUSD = &small
+	noRoute, err := PreviewFailoverDrill(drill)
+	require.NoError(t, err)
+	assert.Zero(t, noRoute.SelectedChannel)
+	assert.Equal(t, "below_margin_floor", noRoute.Candidates[1].Blocker)
+	scope.Groups = nil
+	require.NoError(t, ReviewSupplierScope(scope, 1))
+	_, err = currentOffer(modelName, channelID, common.GetTimestamp())
+	require.ErrorIs(t, err, ErrPricingCostInvalid)
+}
+
+func TestWholeRequestUsesOneEligibleGroup(t *testing.T) {
+	d := decimal.NewFromInt
+	q := ChannelModelQuote{PublicModel: "m", UpstreamModel: "up", GroupsVerified: true, Dimensions: []ChannelQuoteDimension{{ID: "i", Metric: "input", Unit: "per_million_tokens"}, {ID: "o", Metric: "output", Unit: "per_million_tokens"}},
+		Units: map[string]decimal.Decimal{"i": d(2), "o": d(1)}, SettlementGroups: []ChannelSettlementQuote{
+			{Group: "a", MultiplierIncluded: true, Costs: map[string]decimal.Decimal{"i": d(9), "o": d(1)}},
+			{Group: "b", MultiplierIncluded: true, Costs: map[string]decimal.Decimal{"i": d(1), "o": d(10)}}}}
+	input := ChannelPricingInput{ChannelID: 1, Currency: "USD", Models: []ChannelModelQuote{q}}
+	result, err := PreviewChannelPricing(input)
+	require.NoError(t, err)
+	require.NotNil(t, result.Models[0].RequestCost)
+	assert.Equal(t, "19", result.Models[0].RequestCost.String())
+	assert.Equal(t, "a", result.Models[0].RequestCostGroup)
+	delete(q.Units, "o")
+	result, err = PreviewChannelPricing(input)
+	require.NoError(t, err)
+	assert.Nil(t, result.Models[0].RequestCost)
+	assert.NotEmpty(t, result.Models[0].BlockedReason)
+}
+
+func TestChangedProcurementTermsBlockApprovedPublish(t *testing.T) {
+	truncate(t)
+	const name = "approved-price-stale-upstream"
+	p := approvedManualFixture(t, name)
+	require.NoError(t, model.DB.Model(&model.UpstreamModelOffer{}).Where("public_model = ?", name).Update("input_cost", 500).Error)
+	require.ErrorIs(t, PublishPricingProposal(p.ID), ErrPricingProposalStale)
+	var persisted model.ModelPriceProposal
+	require.NoError(t, model.DB.First(&persisted, p.ID).Error)
+	assert.Equal(t, model.PricingProposalApproved, persisted.Status)
+}
+
+func TestSupplierLedgerReplayAndIncompletePages(t *testing.T) {
+	const chID = 93341
+	now := common.GetTimestamp()
+	var mode atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/log/token", r.URL.Path)
+		page, _ := strconv.Atoi(r.URL.Query().Get("p"))
+		switch {
+		case mode.Load() == 1:
+			fmt.Fprint(w, `{"success":false}`)
+		case mode.Load() == 2:
+			fmt.Fprint(w, `{"success":true,"data":{}}`)
+		case page == 1 || mode.Load() == 3:
+			fmt.Fprintf(w, `{"success":true,"data":{"items":[{"id":77,"created_at":%d,"model_name":"ledger-model","quota":0.000000123456789123}]}}`, now-5)
+		default:
+			fmt.Fprint(w, `{"success":true,"data":{"items":[]}}`)
+		}
+	}))
+	defer server.Close()
+	ch := model.Channel{Id: chID, Key: "ledger-fixture", BaseURL: &server.URL}
+	key := supplierKeyRef(ch.Key)
+	for _, m := range []int32{1, 2, 3} {
+		mode.Store(m)
+		ran, err := collectSupplierLedger(context.Background(), &ch, now)
+		require.Error(t, err)
+		require.False(t, ran)
+		var n int64
+		require.NoError(t, model.DB.Model(&model.SupplierLedgerCursor{}).Where("channel_id = ?", chID).Count(&n).Error)
+		require.Zero(t, n)
+	}
+	mode.Store(0)
+	ran, err := collectSupplierLedger(context.Background(), &ch, now)
+	require.NoError(t, err)
+	require.True(t, ran)
+	ran, err = collectSupplierLedger(context.Background(), &ch, now+300)
+	require.NoError(t, err)
+	require.False(t, ran)
+	require.NoError(t, model.AdvanceSupplierLedgerCursor(context.Background(), chID, key, now-100))
+	var cursor model.SupplierLedgerCursor
+	require.NoError(t, model.DB.Where("channel_id = ? AND key_ref = ?", chID, key).First(&cursor).Error)
+	require.Equal(t, now, cursor.Through)
+	lines, err := ReconcileSupplierCharges(chID, key, 77)
+	require.NoError(t, err)
+	require.Len(t, lines, 1)
+	assert.Equal(t, "0.000000123456789123", lines[0].Line.SupplierQuota)
+	assert.Nil(t, lines[0].Line.CacheReadTokens)
+}
+
+func TestSyncOnlyPreviewsDespiteLegacyAutoPublishSetting(t *testing.T) {
+	truncate(t)
+	t.Setenv("PRICING_AUTO_PUBLISH", "true")
+	name := "review-only-sync"
+	qaSeedOffers(t, qaOffer(1, name, 1, 2))
+	require.NoError(t, ValidateAndUpsertPricePolicy(qaPolicy(name, "default", 1, 0, 3500, 2000, 0, 0)))
+	before, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	var result PricingOfferSyncResult
+	require.NoError(t, CompletePricingOfferSync(context.Background(), &result))
+	require.Equal(t, 1, result.CreatedProposals)
+	after, err := model.GetModelPricingSnapshot([]string{name})
+	require.NoError(t, err)
+	assert.Equal(t, before.Entries[0].Version, after.Entries[0].Version)
+	var proposal model.ModelPriceProposal
+	require.NoError(t, model.DB.Where("public_model = ?", name).First(&proposal).Error)
+	assert.Equal(t, model.PricingProposalPending, proposal.Status)
+}
+
+func TestFixedSupplierQuoteKeepsItsUnitAndCurrency(t *testing.T) {
+	view := CatalogObservation{Status: "verified", VerifiedGroups: []SupplierGroupTerm{{Group: "retail", Basis: "included"}}, Prices: []upstreamPriceItem{{QuotaType: 1, ModelPrice: 0.25, Currency: "USD"}}, GroupRatio: map[string]float64{"retail": 2}}
+	result := EstimateSupplierText(view, nil, false, nil)
+	require.NotNil(t, result.USD)
+	assert.Equal(t, "0.25", result.USD.String())
+	view.Currency = "CNY"
+	blocked := EstimateSupplierText(view, nil, false, nil)
+	assert.Nil(t, blocked.USD)
+	assert.Equal(t, "currency_requires_conversion", blocked.Status)
+}
+
+func TestMultiKeyCatalogObservesEveryEnabledCredential(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		fmt.Fprint(w, `{"success":true,"data":[]}`)
+	}))
+	defer server.Close()
+	channel := model.Channel{Id: 94211, Key: "a\nb\nc", BaseURL: &server.URL}
+	channel.ChannelInfo.IsMultiKey = true
+	channel.ChannelInfo.MultiKeyStatusList = map[int]int{1: common.ChannelStatusManuallyDisabled}
+	offers, _, err := fetchPricingOffersForChannel(context.Background(), &channel)
+	require.NoError(t, err)
+	assert.Empty(t, offers)
+	assert.Equal(t, []string{"Bearer a", "Bearer c"}, seen)
+	var n int64
+	require.NoError(t, model.DB.Model(&model.SupplierCatalog{}).Where("channel_id = ?", channel.Id).Count(&n).Error)
+	assert.EqualValues(t, 2, n)
+}

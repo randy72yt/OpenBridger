@@ -39,17 +39,27 @@ func TestPricingCalibrationTheoryUsesOfferUnitPrices(t *testing.T) {
 	assert.Equal(t, "codex-plus", samples[0].Group)
 }
 
-func TestPricingCalibrationCacheFallsBackToInputPrice(t *testing.T) {
-	// A provider that publishes no cache price still bills cache reads. Using the
-	// input price keeps the theoretical side from understating cost, which would
-	// otherwise push the factor up.
-	offers := map[string]model.UpstreamModelOffer{
-		"gpt-x": {PublicModel: "public-x", InputCost: 2, OutputCost: 12, CacheReadCost: 0},
+func TestPricingCalibrationSkipsUnpricedAndInconsistentCacheUsage(t *testing.T) {
+	offers := map[string]model.UpstreamModelOffer{"m": {PublicModel: "m", InputCost: 2, OutputCost: 12}}
+	rows := []upstreamUsageLogRecord{
+		{ModelName: "m", Quota: 100, PromptTokens: 1000, CacheReadTokens: 500},
+		{ModelName: "m", Quota: 100, PromptTokens: 1000, CacheReadTokens: 1001},
 	}
-	records := []upstreamUsageLogRecord{{ModelName: "gpt-x", Quota: 100, PromptTokens: 1000, CacheReadTokens: 1000}}
-	samples, _ := buildCalibrationSamples(records, offers, 500000)
-	require.Len(t, samples, 1)
-	assert.InDelta(t, 1000*2.0/1e6, samples[0].TheoryUSD, 1e-12)
+	samples, skipped := buildCalibrationSamples(rows, offers, 500000)
+	assert.Empty(t, samples)
+	assert.Equal(t, len(rows), skipped)
+}
+
+func TestPricingCalibrationRejectsMinorityAndMissingGroups(t *testing.T) {
+	for _, group := range []string{"premium", ""} {
+		samples := identicalSamples("m", 0.23, 20)
+		samples[0].Group = group
+		samples[0].BilledUSD = 1.1
+		result := aggregateCalibration(samples, 3, 15)
+		require.Len(t, result, 1)
+		assert.False(t, result[0].Applied)
+		assert.Empty(t, result[0].Group)
+	}
 }
 
 func TestPricingCalibrationSkipsUnusableRows(t *testing.T) {

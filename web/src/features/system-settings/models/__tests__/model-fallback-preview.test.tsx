@@ -28,32 +28,46 @@ vi.mock('@/lib/api', () => ({ api: { get: vi.fn() } }))
 
 describe('model fallback price preview', () => {
   it('loads only on selection and shows costs, missing values, and blockers', async () => {
-    vi.mocked(api.get).mockResolvedValue({
-      data: {
-        success: true,
+    vi.mocked(api.get)
+      .mockResolvedValueOnce({
+        data: { success: true, data: ['luna', 'unplanned'] },
+      })
+      .mockResolvedValueOnce({
         data: {
-          sell_tier: 'standard',
-          minimum_margin_bps: 1000,
-          sell: [{ metric: 'input', usd: 2 }],
-          primary: {
-            channel_id: 1,
-            name: 'primary',
-            settlement_group: 'standard',
-            source: 'calibration',
-            costs: [{ metric: 'input', usd: 1, margin_bps: 5000 }],
-            blockers: ['routing_unverified'],
-          },
-          backup: {
-            channel_id: 2,
-            name: 'backup',
-            settlement_group: 'secondary',
-            source: 'policy',
-            costs: [{ metric: 'input', usd: 3, margin_bps: -5000 }],
-            blockers: ['below_margin_floor', 'incomplete_billing_dimensions'],
+          success: true,
+          data: {
+            groups: [{ group: 'campus', multiplier: 0.8, channel_ids: [1] }],
+            pricing: [],
+            plans: [],
           },
         },
-      },
-    })
+      })
+      .mockResolvedValue({
+        data: {
+          success: true,
+          data: {
+            sell_tier: 'standard',
+            minimum_margin_bps: 1000,
+            sell: [{ metric: 'input', usd: 2 }],
+            primary: {
+              channel_id: 1,
+              name: 'primary',
+              settlement_group: 'standard',
+              source: 'calibration',
+              costs: [{ metric: 'input', usd: 1, margin_bps: 5000 }],
+              blockers: ['routing_unverified'],
+            },
+            backup: {
+              channel_id: 2,
+              name: 'backup',
+              settlement_group: 'secondary',
+              source: 'policy',
+              costs: [{ metric: 'input', usd: 3, margin_bps: -5000 }],
+              blockers: ['below_margin_floor', 'incomplete_billing_dimensions'],
+            },
+          },
+        },
+      })
     render(
       <QueryClientProvider
         client={
@@ -79,7 +93,13 @@ describe('model fallback price preview', () => {
         />
       </QueryClientProvider>
     )
-    expect(api.get).not.toHaveBeenCalled()
+    expect(
+      await screen.findByRole('option', { name: 'unplanned' })
+    ).toBeInTheDocument()
+    expect(api.get).not.toHaveBeenCalledWith(
+      '/api/pricing-control/fallback-preview',
+      expect.anything()
+    )
     fireEvent.change(screen.getByRole('combobox'), {
       target: { value: 'luna' },
     })
@@ -93,6 +113,13 @@ describe('model fallback price preview', () => {
     expect(
       within(screen.getByRole('table')).getByText('(-50%)')
     ).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Sales group'), {
+      target: { value: JSON.stringify(['campus']) },
+    })
+    expect(
+      within(screen.getByRole('table')).getByText('(37.5%)')
+    ).toBeInTheDocument()
+
     expect(
       within(screen.getByRole('row', { name: /Cache read/ })).getAllByText('—')
     ).toHaveLength(3)

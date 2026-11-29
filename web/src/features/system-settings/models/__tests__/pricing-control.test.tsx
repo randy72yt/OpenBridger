@@ -88,29 +88,13 @@ describe('pricing control policy form', () => {
     )
   })
 
-  it('submits the auto-publish band entered in the form', () => {
-    const onSave = vi.fn()
+  it('keeps every model price change subject to approval', () => {
     render(
-      <PricingControlPolicyForm scope='model' saving={false} onSave={onSave} />
+      <PricingControlPolicyForm scope='model' saving={false} onSave={vi.fn()} />
     )
-
-    fireEvent.change(screen.getByLabelText('Public model'), {
-      target: { value: 'gpt-5.4-mini' },
-    })
-    fireEvent.change(screen.getByLabelText('Primary channel'), {
-      target: { value: '11' },
-    })
-    fireEvent.change(screen.getByLabelText('Auto-publish change (BPS)'), {
-      target: { value: '500' },
-    })
-    fireEvent.click(screen.getByRole('button', { name: 'Save pricing policy' }))
-
-    expect(onSave).toHaveBeenCalledWith(
-      expect.objectContaining({
-        public_model: 'gpt-5.4-mini',
-        auto_publish_change_bps: 500,
-      })
-    )
+    expect(
+      screen.queryByLabelText('Auto-publish change (BPS)')
+    ).not.toBeInTheDocument()
   })
 
   it('submits the global policy without channels', () => {

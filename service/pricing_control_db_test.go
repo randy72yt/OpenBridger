@@ -80,7 +80,7 @@ func qaRunOnDatabase(t *testing.T, dbType common.DatabaseType, openDB func(strin
 
 	models := []any{
 		&model.Option{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{},
-		&model.UpstreamModelOffer{}, &model.UpstreamCostSnapshot{}, &model.UpstreamCostCalibration{},
+		&model.UpstreamModelOffer{}, &model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{}, &model.UpstreamCostCalibration{},
 		&model.ModelPricePolicy{}, &model.ModelPriceProposal{},
 	}
 	require.NoError(t, database.Migrator().DropTable(models...))
@@ -360,7 +360,7 @@ func TestPricingProposalGateAndMissingOffer(t *testing.T) {
 		require.Equal(t, int64(1), pending, "应始终只保留一条 pending 提案")
 	})
 
-	t.Run("missing_offer_auto_disables_after_verified_sweeps", func(t *testing.T) {
+	t.Run("missing_offer_stays_enabled_and_is_reported_for_review", func(t *testing.T) {
 		qaSeedOffers(t, qaOfferWithModel(401, "gone-model", 1.0, 2.0))
 		require.NoError(t, ValidateAndUpsertPricePolicy(&model.ModelPricePolicy{
 			PublicModel: "gone-model", ServiceTier: "default", PrimaryChannelID: 401,
@@ -378,24 +378,14 @@ func TestPricingProposalGateAndMissingOffer(t *testing.T) {
 			Where("public_model = ?", "gone-model").
 			Updates(map[string]any{"expires_at": now - 10, "enabled": false}).Error)
 
-		for i := 1; i < pricingOfferMissingDisableChecks(); i++ {
+		for i := 0; i < 4; i++ {
 			result := VerifyMissingOffers(context.Background())
 			require.Empty(t, result.Error)
-			var policy model.ModelPricePolicy
-			require.NoError(t, model.DB.Where("public_model = ? AND service_tier = ?", "gone-model", "default").First(&policy).Error)
-			require.True(t, policy.Enabled, "未达阈值前不应停售")
-			require.Equal(t, i, policy.MissingChecks)
+			require.Contains(t, result.Review, "gone-model")
 		}
-		result := VerifyMissingOffers(context.Background())
-		require.Empty(t, result.Error)
-		require.Equal(t, []string{"gone-model"}, result.AutoDisabled)
-
-		var disabled model.ModelPricePolicy
-		require.NoError(t, model.DB.Where("public_model = ? AND service_tier = ?", "gone-model", "default").First(&disabled).Error)
-		require.False(t, disabled.Enabled, "达到验证次数后应自动停售")
-		require.Equal(t, 0, disabled.MissingChecks)
-
-		// alive-model 有有效报价，全程不受影响。
+		var retained model.ModelPricePolicy
+		require.NoError(t, model.DB.Where("public_model = ? AND service_tier = ?", "gone-model", "default").First(&retained).Error)
+		require.True(t, retained.Enabled)
 		var alive model.ModelPricePolicy
 		require.NoError(t, model.DB.Where("public_model = ? AND service_tier = ?", "alive-model", "default").First(&alive).Error)
 		require.True(t, alive.Enabled)

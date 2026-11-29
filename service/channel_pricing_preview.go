@@ -18,58 +18,64 @@ import (
 // A catalog importer must verify key visibility and settlement groups before
 // setting GroupsVerified; public catalog visibility alone cannot establish it.
 type ChannelPricingInput struct {
-	ChannelID int
-	Currency  string
-	MarginBPS int
-	Models    []ChannelModelQuote
+	ChannelID int                 `json:"channel_id"`
+	Currency  string              `json:"currency"`
+	MarginBPS int                 `json:"margin_bps"`
+	Models    []ChannelModelQuote `json:"models"`
 }
 
 type ChannelModelQuote struct {
-	PublicModel      string
-	UpstreamModel    string
-	GroupsVerified   bool
-	Dimensions       []ChannelQuoteDimension
-	SettlementGroups []ChannelSettlementQuote
+	PublicModel    string `json:"public_model"`
+	UpstreamModel  string `json:"upstream_model"`
+	GroupsVerified bool   `json:"groups_verified"`
+	// Units contains measured quantities expressed in the matching quote unit
+	// after tier selection (e.g. 165 tokens = 0.000165 million tokens).
+	// Require an explicit quantity including zero for every dimension.
+	Units            map[string]decimal.Decimal `json:"units,omitempty"`
+	Dimensions       []ChannelQuoteDimension    `json:"dimensions"`
+	SettlementGroups []ChannelSettlementQuote   `json:"settlement_groups"`
 }
 
 // ChannelQuoteDimension identifies a price slot such as cache-write in the
 // long-context tier. Condition and unit are preserved in the resulting preview.
 type ChannelQuoteDimension struct {
-	ID        string
-	Tier      string
-	Condition string
-	Metric    string
-	Unit      string
+	ID        string `json:"id"`
+	Tier      string `json:"tier"`
+	Condition string `json:"condition"`
+	Metric    string `json:"metric"`
+	Unit      string `json:"unit"`
 }
 
 type ChannelSettlementQuote struct {
-	Group string
+	Group string `json:"group"`
 	// Costs may already include the settlement multiplier. Otherwise use the
 	// explicitly verified positive multiplier once. A nil multiplier is unknown.
-	MultiplierIncluded bool
-	Multiplier         *decimal.Decimal
-	Costs              map[string]decimal.Decimal
+	MultiplierIncluded bool                       `json:"multiplier_included"`
+	Multiplier         *decimal.Decimal           `json:"multiplier"`
+	Costs              map[string]decimal.Decimal `json:"costs"`
 }
 
 type ChannelPricingPreview struct {
-	ChannelID int
-	Currency  string
-	MarginBPS int
-	Models    []ChannelModelPricePreview
+	ChannelID int                        `json:"channel_id"`
+	Currency  string                     `json:"currency"`
+	MarginBPS int                        `json:"margin_bps"`
+	Models    []ChannelModelPricePreview `json:"models"`
 }
 
 type ChannelModelPricePreview struct {
-	PublicModel   string
-	UpstreamModel string
-	Rates         []ChannelPricePreviewRate
-	BlockedReason string
+	PublicModel      string                    `json:"public_model"`
+	UpstreamModel    string                    `json:"upstream_model"`
+	RequestCost      *decimal.Decimal          `json:"request_cost,omitempty"`
+	RequestCostGroup string                    `json:"request_cost_group,omitempty"`
+	Rates            []ChannelPricePreviewRate `json:"rates"`
+	BlockedReason    string                    `json:"blocked_reason"`
 }
 
 type ChannelPricePreviewRate struct {
-	Dimension ChannelQuoteDimension
-	CostGroup string
-	Cost      decimal.Decimal
-	Sell      decimal.Decimal
+	Dimension ChannelQuoteDimension `json:"dimension"`
+	CostGroup string                `json:"cost_group"`
+	Cost      decimal.Decimal       `json:"cost"`
+	Sell      decimal.Decimal       `json:"sell"`
 }
 
 // PreviewChannelPricing computes prices without selecting a route, writing
@@ -93,10 +99,44 @@ func PreviewChannelPricing(input ChannelPricingInput) (ChannelPricingPreview, er
 		seen[quote.PublicModel] = true
 		row := ChannelModelPricePreview{PublicModel: quote.PublicModel, UpstreamModel: quote.UpstreamModel}
 		row.Rates, row.BlockedReason = previewChannelModelRates(quote, retainedBPS)
+		if row.BlockedReason == "" && quote.Units != nil {
+			if len(quote.Units) != len(quote.Dimensions) {
+				row.BlockedReason = "usage dimensions are incomplete"
+			} else {
+				for _, d := range quote.Dimensions {
+					u, ok := quote.Units[d.ID]
+					if !ok || !boundedQuoteNumber(u) {
+						row.BlockedReason = "usage dimension is missing or invalid"
+						break
+					}
+				}
+			}
+			if row.BlockedReason == "" {
+				for _, g := range quote.SettlementGroups {
+					total := decimal.Zero
+					for _, d := range quote.Dimensions {
+						total = total.Add(g.Costs[d.ID].Mul(quote.Units[d.ID]))
+					}
+					if !g.MultiplierIncluded {
+						total = total.Mul(*g.Multiplier)
+					}
+					if row.RequestCost == nil || total.GreaterThan(*row.RequestCost) || (total.Equal(*row.RequestCost) && g.Group < row.RequestCostGroup) {
+						row.RequestCost = &total
+						row.RequestCostGroup = g.Group
+					}
+				}
+			}
+		}
 		result.Models = append(result.Models, row)
 	}
 	sort.Slice(result.Models, func(i, j int) bool { return result.Models[i].PublicModel < result.Models[j].PublicModel })
 	return result, nil
+}
+
+// Bound decimal scale before arithmetic, including scientific-notation input
+// supplied to the administrative simulation endpoint.
+func boundedQuoteNumber(d decimal.Decimal) bool {
+	return !d.IsNegative() && d.Exponent() >= -24 && d.Exponent() <= 18 && d.NumDigits() <= 40
 }
 
 func previewChannelModelRates(quote ChannelModelQuote, retainedBPS decimal.Decimal) ([]ChannelPricePreviewRate, string) {
@@ -119,7 +159,7 @@ func previewChannelModelRates(quote ChannelModelQuote, retainedBPS decimal.Decim
 			return nil, "settlement groups are invalid or ambiguous"
 		}
 		groups[g.Group] = true
-		if !g.MultiplierIncluded && (g.Multiplier == nil || !g.Multiplier.IsPositive()) {
+		if !g.MultiplierIncluded && (g.Multiplier == nil || !boundedQuoteNumber(*g.Multiplier) || !g.Multiplier.IsPositive()) {
 			return nil, fmt.Sprintf("settlement multiplier missing for group %s", g.Group)
 		}
 		for id := range g.Costs {
@@ -134,7 +174,7 @@ func previewChannelModelRates(quote ChannelModelQuote, retainedBPS decimal.Decim
 		rate := ChannelPricePreviewRate{Dimension: d}
 		for _, g := range quote.SettlementGroups {
 			cost, present := g.Costs[d.ID]
-			if !present || cost.IsNegative() {
+			if !present || !boundedQuoteNumber(cost) {
 				return nil, fmt.Sprintf("missing or invalid cost for %s in group %s", d.ID, g.Group)
 			}
 			if !g.MultiplierIncluded {
@@ -171,9 +211,10 @@ type ModelFallbackPreview struct {
 }
 
 type FallbackPriceMetric struct {
-	Metric    string   `json:"metric"`
-	USD       *float64 `json:"usd"`
-	MarginBPS *float64 `json:"margin_bps,omitempty"`
+	Metric       string   `json:"metric"`
+	USD          *float64 `json:"usd"`
+	MarginBPS    *float64 `json:"margin_bps,omitempty"`
+	SuggestedUSD *float64 `json:"suggested_usd,omitempty"`
 }
 
 type FallbackChannelView struct {
@@ -239,6 +280,10 @@ func GetModelFallbackPreview(name string) (ModelFallbackPreview, error) {
 			out.Blockers = append(out.Blockers, "sell_price_unavailable")
 		}
 		offer, err := currentOffer(name, binding.id, now)
+		if errors.Is(err, ErrPricingCostInvalid) {
+			out.Blockers = append(out.Blockers, "settlement_cost_unverified")
+			continue
+		}
 		if errors.Is(err, ErrPricingOfferMissing) {
 			out.Blockers = append(out.Blockers, "no_current_quote")
 			continue
@@ -271,7 +316,7 @@ func GetModelFallbackPreview(name string) (ModelFallbackPreview, error) {
 				out.Source = "adjusted"
 			}
 		}
-		if out.Source != "calibration" || out.SettlementGroup == "" {
+		if (out.Source != "calibration" && out.Source != "verified_groups") || out.SettlementGroup == "" {
 			out.Blockers = append(out.Blockers, "settlement_cost_unverified")
 		}
 		for _, metric := range []struct {
@@ -283,6 +328,10 @@ func GetModelFallbackPreview(name string) (ModelFallbackPreview, error) {
 			// The legacy schema cannot distinguish unreported zero from free.
 			if raw > 0 && validPriceNumber(raw) {
 				point.USD = &raw
+				if policy.Enabled && policy.TargetMarginBPS >= 0 && policy.TargetMarginBPS < 10000 {
+					candidate := decimal.NewFromFloat(raw).Mul(decimal.NewFromInt(int64(10000+policy.OverheadBPS))).DivRound(decimal.NewFromInt(int64(10000-policy.TargetMarginBPS)), 16).RoundCeil(8).InexactFloat64()
+					point.SuggestedUSD = &candidate
+				}
 				for _, sell := range view.Sell {
 					if sell.Metric == point.Metric && sell.USD != nil && *sell.USD > 0 {
 						bps := math.Floor((1 - raw / *sell.USD) * 10_000)

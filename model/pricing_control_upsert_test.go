@@ -215,3 +215,15 @@ func TestUpstreamCostCalibrationRoundTrip(t *testing.T) {
 }
 
 func ptrOf(v float64) *float64 { return &v }
+
+func TestAutomaticCostCalibrationRespectsManualPin(t *testing.T) {
+	cal := UpstreamCostCalibration{ChannelID: 92173, PublicModel: "manual-scope", Source: PricingCalibrationSourceManual, EffectiveRatio: 1.7, Applied: true}
+	require.NoError(t, UpsertUpstreamCostCalibration(&cal))
+	auto := UpstreamCostCalibration{ChannelID: cal.ChannelID, PublicModel: cal.PublicModel, Source: PricingCalibrationSourceUpstreamLog, EffectiveRatio: .23, Applied: true}
+	require.NoError(t, UpsertUpstreamCostCalibration(&auto))
+	saved, err := FindUpstreamCostCalibration(cal.ChannelID, cal.PublicModel)
+	require.NoError(t, err)
+	require.NotNil(t, saved)
+	assert.Equal(t, cal.EffectiveRatio, saved.EffectiveRatio)
+	assert.Equal(t, cal.Source, saved.Source)
+}

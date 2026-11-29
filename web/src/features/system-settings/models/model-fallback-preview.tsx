@@ -30,7 +30,12 @@ import type {
 import { formatPricingNumber } from './pricing-format'
 
 type Metric = 'input' | 'output' | 'cache_read'
-type Rate = { metric: Metric; usd: number | null; margin_bps?: number }
+type Rate = {
+  metric: Metric
+  usd: number | null
+  margin_bps?: number
+  suggested_usd?: number
+}
 type Channel = {
   channel_id: number
   name: string
@@ -54,7 +59,14 @@ const metrics = [
   ['cache_read', 'Cache read'],
 ] as const
 
+const sourceLabels: Record<string, string> = {
+  calibration: 'Calibrated estimate',
+  adjusted: 'Adjusted estimate',
+  verified_groups: 'Verified settlement terms',
+}
+
 const reasons: Record<string, string> = {
+  outside_group: 'Channel unavailable for this group',
   not_configured: 'No channel configured',
   routing_unverified: 'Routing not verified',
   incomplete_billing_dimensions: 'Full billing rules not verified',
@@ -73,16 +85,62 @@ export function ModelFallbackPreviewCard({
 }) {
   const { t } = useTranslation()
   const [model, setModel] = useState('')
-  const models = policies.filter(
-    (p) =>
-      p.service_tier === 'default' &&
-      p.public_model !== '*' &&
-      p.scope !== 'global'
-  )
-  const selected = models.some((p) => p.public_model === model) ? model : ''
+  const [scenario, setScenario] = useState('')
+  const policyModels = policies
+    .filter(
+      (p) =>
+        p.service_tier === 'default' &&
+        p.public_model !== '*' &&
+        p.scope !== 'global'
+    )
+    .map((p) => p.public_model)
+  const catalog = useQuery({
+    queryKey: ['pricing-control', 'sales-inventory'],
+    queryFn: async () => {
+      const { data } = await api.get<PricingApiResponse<string[]>>(
+        '/api/pricing-control/sales-inventory'
+      )
+      if (!data.success || !Array.isArray(data.data)) {
+        throw new Error('Pricing inventory unavailable')
+      }
+      return data.data
+    },
+  })
+  const models = [...new Set([...(catalog.data ?? []), ...policyModels])].sort()
+  const selected = models.includes(model) ? model : ''
+  const inventory = useQuery({
+    queryKey: ['pricing-control', 'sales-inventory', selected],
+    enabled: Boolean(selected),
+    queryFn: async () => {
+      const { data } = await api.get<
+        PricingApiResponse<{
+          groups: {
+            group: string
+            multiplier: number | null
+            channel_ids: number[]
+            user_group_overrides?: Record<string, number>
+          }[]
+          pricing: { effective: Record<string, unknown>; version: string }[]
+          plans: {
+            id: number
+            title: string
+            upgrade_group: string
+            currency: string
+            price_amount: number
+          }[]
+        }>
+      >('/api/pricing-control/sales-inventory', {
+        params: { model: selected },
+      })
+      if (!data.success || !data.data) {
+        throw new Error('Pricing inventory unavailable')
+      }
+      return data.data
+    },
+  })
   const preview = useQuery({
     queryKey: ['pricing-control', 'fallback-preview', selected],
-    enabled: selected !== '',
+    enabled: policyModels.includes(selected),
     queryFn: async () => {
       const response = await api.get<PricingApiResponse<Preview>>(
         '/api/pricing-control/fallback-preview',
@@ -96,14 +154,58 @@ export function ModelFallbackPreviewCard({
       return response.data.data
     },
   })
+  const scenarios = (inventory.data?.groups ?? []).flatMap((g) => [
+    {
+      id: JSON.stringify([g.group]),
+      label: g.group,
+      ratio: g.multiplier,
+      channels: g.channel_ids,
+    },
+    ...Object.entries(g.user_group_overrides ?? {}).map(([user, ratio]) => ({
+      id: JSON.stringify([g.group, user]),
+      label: `${user} → ${g.group}`,
+      channels: g.channel_ids,
+      ratio,
+    })),
+  ])
+  const active = scenarios.find((entry) => entry.id === scenario)
+  const sellFor = (price: number | null | undefined) =>
+    price == null || (active && active.ratio == null)
+      ? null
+      : price * (active?.ratio ?? 1)
+  const inGroup = (id: number) => !active || active.channels.includes(id)
   const data = preview.data
+  const blockersFor = (channel: Channel) => {
+    if (!data || !active) {
+      return channel.blockers
+    }
+    const reasons = channel.blockers.filter(
+      (reason) => reason !== 'below_margin_floor'
+    )
+    if (!inGroup(channel.channel_id)) {
+      return [...reasons, 'outside_group']
+    }
+    const below = channel.costs?.some((rate) => {
+      const sell = sellFor(
+        data.sell?.find((item) => item.metric === rate.metric)?.usd
+      )
+      return (
+        sell != null &&
+        rate.usd != null &&
+        (sell === 0
+          ? rate.usd > 0
+          : (1 - rate.usd / sell) * 10000 < data.minimum_margin_bps)
+      )
+    })
+    return below ? [...reasons, 'below_margin_floor'] : reasons
+  }
   const format = (value: number | null | undefined) =>
     formatPricingNumber(value) || '—'
   return (
     <SettingsCard
       title={t('Model fallback price preview')}
       description={t(
-        'Base scenario in USD per million tokens, before sales group or plan discounts. Estimates do not authorize fallback.'
+        'USD per million tokens for the displayed tier. Group prices use the effective OB multiplier. Plan revenue requires separate allocation.'
       )}
     >
       <label className='flex max-w-sm flex-col gap-2 text-sm'>
@@ -111,17 +213,67 @@ export function ModelFallbackPreviewCard({
         <select
           className='bg-background rounded-md border px-3 py-2'
           value={selected}
-          onChange={(event) => setModel(event.target.value)}
+          onChange={(event) => {
+            setModel(event.target.value)
+            setScenario('')
+          }}
         >
           <option value=''>{t('Select a model')}</option>
-          {models.map((p) => (
-            <option key={p.public_model} value={p.public_model}>
-              {p.public_model}
+          {models.map((name) => (
+            <option key={name} value={name}>
+              {name}
             </option>
           ))}
         </select>
       </label>
-      {selected && preview.isPending && (
+      {(catalog.isError || inventory.isError) && (
+        <p role='alert'>{t('Pricing inventory unavailable')}</p>
+      )}
+      {inventory.data && (
+        <div className='space-y-2'>
+          <h3 className='font-medium'>{t('Effective sales groups')}</h3>
+          <ul>
+            {inventory.data.groups.map((g) => (
+              <li key={g.group}>
+                {g.group} · {g.multiplier ?? '—'}× · {t('Channels')}{' '}
+                {g.channel_ids.join(', ')}
+                {Object.entries(g.user_group_overrides ?? {}).map(
+                  ([user, ratio]) => (
+                    <span key={user}>
+                      {' '}
+                      · {user} → {g.group} {ratio}×
+                    </span>
+                  )
+                )}
+              </li>
+            ))}
+          </ul>
+          {inventory.data.pricing.map((p) => (
+            <details key={p.version}>
+              <summary>{t('Effective billing rule')}</summary>
+              <pre className='overflow-x-auto whitespace-pre-wrap'>
+                {JSON.stringify(p.effective, null, 2)}
+              </pre>
+            </details>
+          ))}
+          <details>
+            <summary>{t('Plan scope and revenue')}</summary>
+            <ul>
+              {inventory.data.plans.map((plan) => (
+                <li key={plan.id}>
+                  {plan.title} · {plan.price_amount} {plan.currency} ·{' '}
+                  {plan.upgrade_group || t('Existing user group')}
+                </li>
+              ))}
+            </ul>
+            <p>{t('Per-request plan revenue requires an allocation basis.')}</p>
+          </details>
+        </div>
+      )}
+      {selected && !policyModels.includes(selected) && (
+        <p>{t('No pricing policy configured')}</p>
+      )}
+      {selected && policyModels.includes(selected) && preview.isPending && (
         <p role='status' className='text-sm'>
           {t('Loading preview…')}
         </p>
@@ -137,6 +289,23 @@ export function ModelFallbackPreviewCard({
             {t('Tier')}: {data.sell_tier || '—'} · {t('Minimum margin')}:{' '}
             {data.minimum_margin_bps / 100}%
           </p>
+          {scenarios.length > 0 && (
+            <label className='flex max-w-sm flex-col gap-2 text-sm'>
+              {t('Sales group')}
+              <select
+                className='bg-background rounded-md border px-3 py-2'
+                value={active?.id ?? ''}
+                onChange={(e) => setScenario(e.target.value)}
+              >
+                <option value=''>{t('Base selling price')}</option>
+                {scenarios.map((x) => (
+                  <option value={x.id} key={x.id}>
+                    {x.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className='overflow-x-auto'>
             <table className='w-full text-left text-sm'>
               <thead>
@@ -163,19 +332,42 @@ export function ModelFallbackPreviewCard({
                     </th>
                     <td className='p-2 tabular-nums'>
                       {format(
-                        data.sell?.find((rate) => rate.metric === key)?.usd
+                        sellFor(
+                          data.sell?.find((rate) => rate.metric === key)?.usd
+                        )
                       )}
                     </td>
-                    {[data.primary, data.backup].map((channel, index) => {
+                    {(
+                      [
+                        ['primary', data.primary],
+                        ['backup', data.backup],
+                      ] as const
+                    ).map(([role, channel]) => {
                       const rate = channel.costs?.find(
                         (value) => value.metric === key
                       )
+                      const sell = sellFor(
+                        data.sell?.find((r) => r.metric === key)?.usd
+                      )
+                      const margin =
+                        inGroup(channel.channel_id) &&
+                        sell != null &&
+                        sell > 0 &&
+                        rate?.usd != null
+                          ? Math.floor((1 - rate.usd / sell) * 10000) / 100
+                          : null
                       return (
-                        <td key={index} className='p-2 tabular-nums'>
+                        <td key={role} className='p-2 tabular-nums'>
                           {format(rate?.usd)}
-                          {rate?.margin_bps != null && (
+                          {rate?.suggested_usd != null && (
+                            <small className='ml-2'>
+                              {t('Suggested selling price')}{' '}
+                              {format(rate.suggested_usd)}
+                            </small>
+                          )}
+                          {margin != null && (
                             <span className='text-muted-foreground ml-2'>
-                              ({rate.margin_bps / 100}%)
+                              ({margin}%)
                             </span>
                           )}
                         </td>
@@ -200,22 +392,16 @@ export function ModelFallbackPreviewCard({
                 <p className='font-medium'>
                   {t(label)}:{' '}
                   {channel.name ||
-                    (channel.channel_id ? '#' + channel.channel_id : '—')}
+                    (channel.channel_id ? `#${channel.channel_id}` : '—')}
                 </p>
                 {channel.source && (
                   <p>
-                    {t(
-                      channel.source === 'calibration'
-                        ? 'Calibrated estimate'
-                        : channel.source === 'adjusted'
-                          ? 'Adjusted estimate'
-                          : 'Offer-based estimate'
-                    )}{' '}
+                    {t(sourceLabels[channel.source] ?? 'Offer-based estimate')}{' '}
                     · {channel.settlement_group || '—'}
                   </p>
                 )}
                 <ul className='text-muted-foreground list-inside list-disc'>
-                  {channel.blockers.map((reason) => (
+                  {blockersFor(channel).map((reason) => (
                     <li key={reason}>
                       {reasons[reason] ? t(reasons[reason]) : reason}
                     </li>

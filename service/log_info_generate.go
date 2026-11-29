@@ -73,6 +73,16 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
 	if relayInfo != nil {
+		if key := common.GetContextKeyString(ctx, constant.ContextKeyChannelKey); key != "" {
+			other.SetAdmin("supplier_key_ref", supplierKeyRef(key))
+		}
+		if relayInfo.UpstreamModelName != "" {
+			other.SetAdmin("supplier_model", relayInfo.UpstreamModelName)
+		}
+		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+			other.SetAdmin("retail_expr_hash", snap.ExprHash)
+			other.SetAdmin("retail_group_ratio", snap.GroupRatio)
+		}
 		if billingModel := relayInfo.GetBillingModelName(); billingModel != "" && billingModel != relayInfo.OriginModelName {
 			other.SetAdmin("billing_model", billingModel)
 		}

@@ -1,5 +1,18 @@
 {
   "translation": {
+    "Verified settlement terms": "Verified settlement terms",
+    "No pricing policy configured": "No pricing policy configured",
+    "Per-request plan revenue requires an allocation basis.": "Per-request plan revenue requires an allocation basis.",
+    "Existing user group": "Existing user group",
+    "Plan scope and revenue": "Plan scope and revenue",
+    "Effective billing rule": "Effective billing rule",
+    "Sales group": "Sales group",
+    "Suggested selling price": "Suggested selling price",
+    "Base selling price": "Base selling price",
+    "USD per million tokens for the displayed tier. Group prices use the effective OB multiplier. Plan revenue requires separate allocation.": "USD per million tokens for the displayed tier. Group prices use the effective OB multiplier. Plan revenue requires separate allocation.",
+    "Channel unavailable for this group": "Channel unavailable for this group",
+    "Effective sales groups": "Effective sales groups",
+    "Pricing inventory unavailable": "Pricing inventory unavailable",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

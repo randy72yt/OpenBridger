@@ -55,13 +55,6 @@ export function PricingOfferSyncSummary(props: PricingOfferSyncSummaryProps) {
             }
           )}
         </p>
-        {props.response.success && result.channels.every((c) => !c.error) && (
-          <p className='text-xs'>
-            {t(
-              'Manual sync and the scheduled task share the same pipeline. Auto-publish only runs when PRICING_AUTO_PUBLISH is true.'
-            )}
-          </p>
-        )}
         {result.auto_publish && (
           <p>
             {t('Auto-publish: published {{published}}, skipped {{skipped}}.', {

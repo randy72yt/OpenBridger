@@ -108,7 +108,7 @@ func TestPricingGroupRatioPolicyDefaultsToMedian(t *testing.T) {
 
 func TestPricingOfferTTLConfig(t *testing.T) {
 	t.Setenv("PRICING_OFFER_TTL_MINUTES", "")
-	assert.Equal(t, int64(120*60), pricingOfferTTLSeconds())
+	assert.Equal(t, int64(1560*60), pricingOfferTTLSeconds())
 
 	t.Setenv("PRICING_OFFER_TTL_MINUTES", "840")
 	assert.Equal(t, int64(840*60), pricingOfferTTLSeconds(), "two syncs a day need a TTL longer than the interval")

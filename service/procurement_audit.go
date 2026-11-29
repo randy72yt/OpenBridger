@@ -1,0 +1,498 @@
+package service
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
+)
+
+func supplierKeyRef(key string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(key)))
+	return hex.EncodeToString(sum[:])
+}
+
+// Preserve the unrounded upstream quantity independently from the float used by
+// legacy calibration. A missing quota must never become a zero-cost invoice.
+func (r *upstreamUsageLogRecord) UnmarshalJSON(data []byte) error {
+	type record upstreamUsageLogRecord
+	var row struct {
+		record
+		Quota      json.Number `json:"quota"`
+		Prompt     *float64    `json:"prompt_tokens"`
+		Completion *float64    `json:"completion_tokens"`
+		Cache      *float64    `json:"cache_read_tokens"`
+	}
+	if err := common.Unmarshal(data, &row); err != nil {
+		return err
+	}
+	*r = upstreamUsageLogRecord(row.record)
+	r.TokenFields.Prompt, r.TokenFields.Completion, r.TokenFields.Cache = row.Prompt, row.Completion, row.Cache
+	if row.Prompt != nil {
+		r.PromptTokens = *row.Prompt
+	}
+	if row.Completion != nil {
+		r.CompletionTokens = *row.Completion
+	}
+	if row.Cache != nil {
+		r.CacheReadTokens = *row.Cache
+	}
+	if row.Quota == "" {
+		return nil
+	}
+	value, err := row.Quota.Float64()
+	if err != nil || !validPriceNumber(value) || len(row.Quota.String()) > 100 {
+		return errors.New("invalid provider quota")
+	}
+	r.Quota = value
+	r.OriginalQuota = row.Quota.String()
+	return nil
+}
+
+func storeSupplierUsage(channel int, records []upstreamUsageLogRecord) error {
+	rows := make([]model.SupplierCharge, 0, len(records))
+	for _, r := range records {
+		if r.ID <= 0 || r.OriginalQuota == "" || r.KeyRef == "" {
+			continue
+		}
+		line := model.SupplierCharge{ChannelID: channel, KeyRef: r.KeyRef, LineID: r.ID, RequestID: r.RequestID, OccurredAt: r.CreatedAt, UpstreamModel: r.ModelName,
+			SettlementGroup: r.Group, SupplierQuota: r.OriginalQuota, PromptTokens: r.TokenFields.Prompt, CompletionTokens: r.TokenFields.Completion, CacheReadTokens: r.TokenFields.Cache}
+		data, err := common.Marshal(line)
+		if err != nil {
+			return err
+		}
+		digest := sha256.Sum256(data)
+		line.ID = hex.EncodeToString(digest[:])
+		rows = append(rows, line)
+	}
+	return model.StoreSupplierCharges(rows)
+}
+
+func supplierLogKeyRef(other string) string {
+	var v struct {
+		Admin struct {
+			KeyRef string `json:"supplier_key_ref"`
+		} `json:"admin_info"`
+	}
+	if err := common.UnmarshalJsonStr(other, &v); err != nil {
+		return ""
+	}
+	return v.Admin.KeyRef
+}
+
+type SupplierReconciliation struct {
+	Line        model.SupplierCharge `json:"line"`
+	Match       string               `json:"match"`
+	OBRequestID string               `json:"ob_request_id,omitempty"`
+	OBQuota     *int                 `json:"ob_quota,omitempty"`
+	OBModel     string               `json:"ob_model,omitempty"`
+	OBLogType   int                  `json:"ob_log_type,omitempty"`
+}
+
+// Reconcile by the provider's request ID on the actual channel. Multiple local
+// attempts or supplier revisions require review; time/token matches stay unproven.
+func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]SupplierReconciliation, error) {
+	if channel <= 0 || len(key) != 64 || lineID <= 0 {
+		return nil, errors.New("channel, key reference and supplier line id are required")
+	}
+	var rows []model.SupplierCharge
+	if err := model.DB.Where("channel_id = ? AND key_ref = ? AND line_id = ?", channel, key, lineID).Order("id").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	result := make([]SupplierReconciliation, 0, len(rows))
+	for _, line := range rows {
+		r := SupplierReconciliation{Line: line, Match: "unmatched"}
+		if len(rows) > 1 {
+			r.Match = "supplier_revision_requires_review"
+		} else if line.RequestID == "" {
+			r.Match = "no_supplier_request_id"
+		} else {
+			logs, err := model.SupplierChargeLogs(channel, line.RequestID)
+			if err != nil {
+				return nil, err
+			}
+			switch len(logs) {
+			case 1:
+				if supplierLogKeyRef(logs[0].Other) != line.KeyRef {
+					r.Match = "key_unconfirmed"
+					break
+				}
+				r.Match = "request_id"
+				r.OBRequestID = logs[0].RequestId
+				r.OBModel = logs[0].ModelName
+				r.OBLogType = logs[0].Type
+				if logs[0].Type == model.LogTypeConsume {
+					r.OBQuota = &logs[0].Quota
+				}
+			case 2:
+				r.Match = "ambiguous"
+			}
+		}
+		result = append(result, r)
+	}
+	return result, nil
+}
+
+type CatalogObservation struct {
+	Currency        string              `json:"catalog_currency,omitempty"`
+	Digest          string              `json:"digest"`
+	VerifiedGroups  []SupplierGroupTerm `json:"verified_groups,omitempty"`
+	ScopeExpiresAt  int64               `json:"scope_expires_at,omitempty"`
+	ID              int64               `json:"id"`
+	KeyRef          string              `json:"key_ref"`
+	CollectedAt     int64               `json:"collected_at"`
+	ExpiresAt       int64               `json:"expires_at"`
+	Status          string              `json:"status"`
+	Prices          []upstreamPriceItem `json:"prices"`
+	GroupRatio      map[string]float64  `json:"group_ratio"`
+	ModelGroupRatio map[string]float64  `json:"model_group_ratio"`
+	AutoGroups      []string            `json:"catalog_auto_groups"`
+}
+
+func ReadSupplierCatalog(channel int, key, upstreamModel string) (CatalogObservation, error) {
+	return readSupplierCatalog(model.DB, channel, key, upstreamModel)
+}
+func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (CatalogObservation, error) {
+	var out CatalogObservation
+	if channel <= 0 || len(key) != 64 || upstreamModel == "" {
+		return out, fmt.Errorf("channel, key reference and upstream model are required")
+	}
+	row, err := model.LatestSupplierCatalog(db, channel, key)
+	if err != nil {
+		return out, err
+	}
+	var catalog upstreamPricingResponse
+	if err := common.UnmarshalJsonStr(row.Payload, &catalog); err != nil {
+		return out, err
+	}
+	out = CatalogObservation{Currency: catalog.Currency, ID: row.ID, KeyRef: key, CollectedAt: row.ObservedAt, ExpiresAt: row.ExpiresAt, Status: "settlement_groups_unverified", GroupRatio: catalog.GroupRatio, AutoGroups: catalog.AutoGroups, ModelGroupRatio: catalog.ModelGroupRatio[upstreamModel]}
+	for _, item := range catalog.Data {
+		if item.ModelName == upstreamModel {
+			out.Prices = append(out.Prices, item)
+		}
+	}
+	// Bind permission evidence to pricing terms, including group multipliers
+	// and the candidate order. Re-observing identical terms retains evidence.
+	if len(out.Prices) == 1 {
+		terms, err := common.Marshal([]any{out.Prices, out.Currency, out.GroupRatio, out.ModelGroupRatio, out.AutoGroups})
+		if err != nil {
+			return out, err
+		}
+		digest := sha256.Sum256(terms)
+		out.Digest = hex.EncodeToString(digest[:])
+		var scope model.SupplierScope
+		err = db.Where("channel_id = ? AND key_ref = ? AND upstream_model = ?", channel, key, upstreamModel).Order("id DESC").First(&scope).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return out, err
+		}
+		if err == nil && scope.CatalogDigest == out.Digest && scope.ExpiresAt > common.GetTimestamp() {
+			if err := common.UnmarshalJsonStr(scope.GroupsJSON, &out.VerifiedGroups); err != nil {
+				return out, err
+			}
+			out.ScopeExpiresAt = scope.ExpiresAt
+			if len(out.VerifiedGroups) > 0 {
+				out.Status = "verified"
+			}
+		}
+	}
+	if len(out.Prices) == 0 {
+		out.Status = "model_missing"
+	}
+	if row.ExpiresAt <= common.GetTimestamp() {
+		out.Status = "expired"
+		out.VerifiedGroups = nil
+	}
+	return out, nil
+}
+
+type SupplierGroupTerm struct {
+	Group string `json:"group"`
+	// group_ratio / model_group_ratio / included selects a single evidenced basis.
+	Basis string `json:"basis"`
+}
+
+func (t SupplierGroupTerm) multiplier(view CatalogObservation) (float64, bool) {
+	var ratio float64
+	switch t.Basis {
+	case "included":
+		return 1, true
+	case "group_ratio":
+		ratio = view.GroupRatio[t.Group]
+	case "model_group_ratio":
+		ratio = view.ModelGroupRatio[t.Group]
+	default:
+		return 0, false
+	}
+	return ratio, validPriceNumber(ratio) && ratio > 0
+}
+
+type SupplierScopeReview struct {
+	ChannelID     int                 `json:"channel_id"`
+	KeyRef        string              `json:"key_ref"`
+	UpstreamModel string              `json:"upstream_model"`
+	CatalogDigest string              `json:"catalog_digest"`
+	Evidence      string              `json:"evidence"`
+	ExpiresAt     int64               `json:"expires_at"`
+	Groups        []SupplierGroupTerm `json:"groups"`
+}
+
+// An empty group list explicitly withdraws prior verification.
+func ReviewSupplierScope(input SupplierScopeReview, operator int) error {
+	if operator < 1 || strings.TrimSpace(input.Evidence) == "" || input.ExpiresAt <= common.GetTimestamp() {
+		return errors.New("scope requires evidence, a reviewer and a future expiry")
+	}
+	view, err := ReadSupplierCatalog(input.ChannelID, input.KeyRef, input.UpstreamModel)
+	if err != nil {
+		return err
+	}
+	if len(view.Prices) != 1 || view.Status == "expired" || view.Digest == "" || input.CatalogDigest != view.Digest {
+		return errors.New("catalog missing, ambiguous, changed or expired")
+	}
+	allowed := make(map[string]bool)
+	for _, g := range view.Prices[0].EnableGroups {
+		allowed[g] = true
+	}
+	for _, term := range input.Groups {
+		if !allowed[term.Group] {
+			return errors.New("unknown or duplicate settlement group")
+		}
+		if _, ok := term.multiplier(view); !ok {
+			return errors.New("settlement group lacks an evidenced multiplier")
+		}
+		delete(allowed, term.Group)
+	}
+	groups, err := common.Marshal(input.Groups)
+	if err != nil {
+		return err
+	}
+	row := model.SupplierScope{ChannelID: input.ChannelID, KeyRef: input.KeyRef, UpstreamModel: input.UpstreamModel, CatalogDigest: view.Digest, ExpiresAt: input.ExpiresAt, Evidence: input.Evidence, GroupsJSON: string(groups), OperatorID: operator}
+	if err := model.DB.Create(&row).Error; err != nil {
+		return err
+	}
+	supplierTermsCache.Lock()
+	delete(supplierTermsCache.terms, supplierCacheKey{input.ChannelID, input.KeyRef, input.UpstreamModel})
+	supplierTermsCache.Unlock()
+	return nil
+}
+
+func (view CatalogObservation) highestVerifiedMultiplier() (float64, string, bool) {
+	var max float64
+	group := ""
+	if view.Status != "verified" || len(view.VerifiedGroups) == 0 {
+		return 0, "", false
+	}
+	for _, term := range view.VerifiedGroups {
+		r, ok := term.multiplier(view)
+		if !ok {
+			return 0, "", false
+		}
+		if r > max || r == max && term.Group < group {
+			max = r
+			group = term.Group
+		}
+	}
+	return max, group, true
+}
+
+type ModelSalesGroup struct {
+	Group         string             `json:"group"`
+	ChannelIDs    []int              `json:"channel_ids"`
+	Multiplier    *float64           `json:"multiplier"`
+	UserOverrides map[string]float64 `json:"user_group_overrides,omitempty"`
+}
+
+func ModelSalesInventory(name string) ([]ModelSalesGroup, error) {
+	var abilities []model.Ability
+	err := model.DB.Model(&model.Ability{}).Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("abilities.enabled = ? AND channels.status = ? AND abilities.model = ?", true, common.ChannelStatusEnabled, name).Order("abilities.channel_id").Find(&abilities).Error
+	if err != nil {
+		return nil, err
+	}
+	ids := map[string][]int{}
+	for _, a := range abilities {
+		ids[a.Group] = append(ids[a.Group], a.ChannelId)
+	}
+	ratios := ratio_setting.GetGroupRatioCopy()
+	overrides := ratio_setting.GetGroupRatioSetting().GroupGroupRatio.ReadAll()
+	result := make([]ModelSalesGroup, 0, len(ids))
+	for group, channels := range ids {
+		row := ModelSalesGroup{Group: group, ChannelIDs: channels, UserOverrides: map[string]float64{}}
+		if r, ok := ratios[group]; ok {
+			row.Multiplier = &r
+		}
+		for user, groups := range overrides {
+			if r, ok := groups[group]; ok {
+				row.UserOverrides[user] = r
+			}
+		}
+		result = append(result, row)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Group < result[j].Group })
+	return result, nil
+}
+
+type SupplierEstimate struct {
+	Status    string           `json:"status"`
+	CatalogID int64            `json:"catalog_id,omitempty"`
+	Digest    string           `json:"catalog_digest,omitempty"`
+	CostGroup string           `json:"cost_group,omitempty"`
+	Tier      string           `json:"tier,omitempty"`
+	USD       *decimal.Decimal `json:"estimated_usd,omitempty"`
+}
+
+// Estimate one text request. This adapter's group terms share the catalog
+// model's complete price expression. Explicit per-group rate cards with
+// different price shapes go through PreviewChannelPricing.
+func EstimateSupplierText(view CatalogObservation, usage *dto.Usage, claude bool, request *billingexpr.RequestInput) SupplierEstimate {
+	out := SupplierEstimate{Status: view.Status, CatalogID: view.ID, Digest: view.Digest}
+	factor, group, ok := view.highestVerifiedMultiplier()
+	if !ok || len(view.Prices) != 1 {
+		return out
+	}
+	item := view.Prices[0]
+	for _, currency := range []string{view.Currency, item.Currency} {
+		if currency != "" && !strings.EqualFold(strings.TrimSpace(currency), "USD") {
+			out.Status = "currency_requires_conversion"
+			return out
+		}
+	}
+	if item.QuotaType == 1 && item.ModelPrice > 0 && validPriceNumber(item.ModelPrice) && item.BillingMode != "tiered_expr" {
+		cost := decimal.NewFromFloat(item.ModelPrice).Mul(decimal.NewFromFloat(factor))
+		out.Status = "estimated"
+		out.USD = &cost
+		out.CostGroup = group
+		return out
+	}
+	if usage == nil || usage.PromptTokens < 0 || usage.CompletionTokens < 0 || usage.PromptTokensDetails.CachedTokens < 0 || (!claude && usage.PromptTokensDetails.CachedTokens > usage.PromptTokens) || (usage.PromptTokens == 0 && usage.CompletionTokens == 0 && (!claude || usage.PromptTokensDetails.CachedTokens == 0 && usage.PromptTokensDetails.CacheCreationTokensTotal() == 0)) {
+		out.Status = "usage_unavailable"
+		return out
+	}
+	if item.QuotaType != 0 {
+		out.Status = "unsupported_billing_mode"
+		return out
+	}
+	out.Status = "pricing_incomplete"
+	var base float64
+	switch item.BillingMode {
+	case "tiered_expr":
+		if item.BillingExpr == "" {
+			return out
+		}
+		// Request-specific rules need a captured request snapshot.
+		if request == nil && (strings.Contains(item.BillingExpr, "param") || strings.Contains(item.BillingExpr, "header") || strings.Contains(item.BillingExpr, "u(")) {
+			return out
+		}
+		var input billingexpr.RequestInput
+		if request != nil {
+			input = *request
+		}
+		params := BuildTieredTokenParams(usage, claude, billingexpr.UsedVars(item.BillingExpr))
+		v, trace, err := billingexpr.RunExprWithRequest(item.BillingExpr, params, input)
+		if err != nil || !validPriceNumber(v) {
+			return out
+		}
+		base = v
+		out.Tier = trace.MatchedTier
+	case "", "ratio":
+		params := BuildTieredTokenParams(usage, claude, map[string]bool{"cr": true, "cc": true, "cc1h": true, "ai": true, "ao": true, "img": true, "img_o": true})
+		if !validPriceNumber(item.ModelRatio) || item.ModelRatio <= 0 || item.CompletionRatio <= 0 || params.AI+params.AO+params.Img+params.ImgO > 0 {
+			return out
+		}
+		units := params.P + params.C*item.CompletionRatio
+		for _, r := range []struct {
+			qty   float64
+			ratio *float64
+		}{{params.CR, item.CacheRatio}, {params.CC, item.CacheCreationRatio}, {params.CC1h, item.CacheCreation1hRatio}} {
+			if r.qty == 0 {
+				continue
+			}
+			if r.qty < 0 || r.ratio == nil || !validPriceNumber(*r.ratio) {
+				return out
+			}
+			units += r.qty * *r.ratio
+		}
+		base = units * item.ModelRatio * 2
+	default:
+		return out
+	}
+	if !validPriceNumber(base) {
+		return out
+	}
+	cost := decimal.NewFromFloat(base).Mul(decimal.NewFromFloat(factor)).Shift(-6)
+	out.USD = &cost
+	out.CostGroup = group
+	out.Status = "estimated"
+	return out
+}
+
+type supplierCacheKey struct {
+	channel    int
+	key, model string
+}
+type cachedSupplierTerms struct {
+	view  CatalogObservation
+	until int64
+}
+
+var supplierTermsCache = struct {
+	sync.Mutex
+	terms map[supplierCacheKey]cachedSupplierTerms
+}{terms: map[supplierCacheKey]cachedSupplierTerms{}}
+
+// Capture the procurement quote selected for this attempt independently of the
+// OB price. Cache only estimations. Certification and release checks read the DB.
+func CaptureSupplierTerms(c *gin.Context, channel *model.Channel, publicName, key string) {
+	if !strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true") {
+		return
+	}
+	name := publicName
+	if raw := strings.TrimSpace(channel.GetModelMapping()); raw != "" {
+		var mapping map[string]string
+		if err := common.UnmarshalJsonStr(raw, &mapping); err != nil {
+			c.Set("supplier_catalog_terms", CatalogObservation{Status: "model_mapping_unverified"})
+			return
+		}
+		if mapped := mapping[name]; mapped != "" {
+			name = mapped
+		}
+	}
+	ck := supplierCacheKey{channel.Id, supplierKeyRef(key), name}
+	now := time.Now().Unix()
+	supplierTermsCache.Lock()
+	cached, ok := supplierTermsCache.terms[ck]
+	supplierTermsCache.Unlock()
+	if ok && now < cached.until {
+		c.Set("supplier_catalog_terms", cached.view)
+		return
+	}
+	view, err := ReadSupplierCatalog(ck.channel, ck.key, ck.model)
+	if err != nil {
+		view = CatalogObservation{Status: "quote_unavailable"}
+	}
+	until := now + 30
+	if view.Status == "verified" {
+		until = min(until, view.ExpiresAt, view.ScopeExpiresAt)
+	}
+	supplierTermsCache.Lock()
+	if len(supplierTermsCache.terms) >= 1024 {
+		clear(supplierTermsCache.terms)
+	}
+	supplierTermsCache.terms[ck] = cachedSupplierTerms{view, until}
+	supplierTermsCache.Unlock()
+	c.Set("supplier_catalog_terms", view)
+}

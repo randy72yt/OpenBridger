@@ -80,7 +80,6 @@ export function PricingControlPolicyForm(props: PricingControlPolicyFormProps) {
     ['target_margin_bps', 'Target margin (BPS)'],
     ['minimum_margin_bps', 'Minimum margin (BPS)'],
     ['overhead_bps', 'Operating overhead (BPS)'],
-    ['fallback_probability_bps', 'Fallback probability (BPS)'],
   ]
 
   return (
@@ -154,27 +153,6 @@ export function PricingControlPolicyForm(props: PricingControlPolicyFormProps) {
             />
           </div>
         ))}
-      </div>
-
-      <div className='space-y-2 md:max-w-md'>
-        <Label htmlFor='pricing-auto-publish-change'>
-          {t('Auto-publish change (BPS)')}
-        </Label>
-        <Input
-          id='pricing-auto-publish-change'
-          type='number'
-          min={0}
-          max={5000}
-          value={policy.auto_publish_change_bps}
-          onChange={(event) =>
-            setNumber('auto_publish_change_bps', event.target.value)
-          }
-        />
-        <p className='text-muted-foreground text-xs'>
-          {t(
-            '0 keeps manual approval. A positive value publishes increases within that many basis points.'
-          )}
-        </p>
       </div>
 
       {props.scope === 'model' && (

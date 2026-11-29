@@ -1,5 +1,18 @@
 {
   "translation": {
+    "Verified settlement terms": "已核實結算條件",
+    "No pricing policy configured": "尚未設定定價策略",
+    "Per-request plan revenue requires an allocation basis.": "方案單次收入待確認分攤依據。",
+    "Existing user group": "沿用使用者原分組",
+    "Plan scope and revenue": "方案範圍與收入",
+    "Effective billing rule": "生效計費規則",
+    "Sales group": "銷售分組",
+    "Suggested selling price": "建議售價",
+    "Base selling price": "基礎售價",
+    "USD per million tokens for the displayed tier. Group prices use the effective OB multiplier. Plan revenue requires separate allocation.": "所示級距以美元/百萬 token 計價。分組售價使用 OB 生效倍率，方案收入需另行分攤。",
+    "Channel unavailable for this group": "該分組無法使用此渠道",
+    "Effective sales groups": "生效銷售分組",
+    "Pricing inventory unavailable": "無法讀取定價清單",
     "360": "360",
     "1000": "1000",
     "10000": "10000",

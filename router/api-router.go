@@ -250,6 +250,12 @@ func SetApiRouter(router *gin.Engine) {
 		pricingControlRoute := apiRouter.Group("/pricing-control")
 		pricingControlRoute.Use(middleware.RootAuth())
 		{
+			pricingControlRoute.GET("/sales-inventory", controller.GetModelSalesInventory)
+			pricingControlRoute.POST("/supplier-scopes", controller.ReviewSupplierScope)
+			pricingControlRoute.GET("/supplier-catalog", controller.GetSupplierCatalog)
+			pricingControlRoute.GET("/supplier-charges", controller.GetSupplierCharges)
+			pricingControlRoute.POST("/fallback-drill", controller.PreviewFailoverDrill)
+			pricingControlRoute.POST("/cost-preview", controller.PreviewSupplierCosts)
 			pricingControlRoute.GET("/offers", controller.GetPricingOffers)
 			pricingControlRoute.GET("/fallback-preview", controller.GetModelFallbackPreview)
 			pricingControlRoute.POST("/offers/import", controller.ImportPricingOffers)

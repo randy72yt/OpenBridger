@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"gorm.io/gorm"
@@ -213,8 +213,10 @@ func ValidateAndImportPricingOffersWithStats(offers []model.UpstreamModelOffer) 
 		if offer.CollectedAt <= 0 {
 			offer.CollectedAt = now
 		}
-		if offer.ExpiresAt <= offer.CollectedAt {
+		if offer.ExpiresAt == 0 {
 			offer.ExpiresAt = offer.CollectedAt + 24*60*60
+		} else if offer.ExpiresAt <= offer.CollectedAt {
+			return model.PricingOfferImportStats{}, fmt.Errorf("%w: invalid validity window at item %d", ErrPricingOfferInvalid, i)
 		}
 	}
 	return model.ImportUpstreamModelOffersWithStats(offers)
@@ -340,7 +342,7 @@ func pendingProposalUnchanged(existing, next *model.ModelPriceProposal) bool {
 		same(existing.ProposedOutputPrice, next.ProposedOutputPrice) &&
 		same(existing.StressInputCost, next.StressInputCost) &&
 		same(existing.StressOutputCost, next.StressOutputCost) &&
-		existing.ExpectedMarginBPS == next.ExpectedMarginBPS
+		existing.ExpectedMarginBPS == next.ExpectedMarginBPS && existing.PricingVersion == next.PricingVersion && existing.CostBasisDigest == next.CostBasisDigest
 }
 
 // costMultiplierForOffer picks the factor applied to an offer's base cost.
@@ -351,6 +353,9 @@ func pendingProposalUnchanged(existing, next *model.ModelPriceProposal) bool {
 func costMultiplierForOffer(offer *model.UpstreamModelOffer, calibrations map[string]model.UpstreamCostCalibration, now int64) (float64, string, bool) {
 	if offer == nil {
 		return 0, "", false
+	}
+	if (offer.SourceType == "new-api-verified" || offer.SourceType == "new-api-verified-complex") && offer.UpstreamGroupRatio != nil {
+		return *offer.UpstreamGroupRatio, "verified_groups", true
 	}
 	if ratio, ok := PricingCalibrationRatio(calibrations, offer.ChannelID, offer.PublicModel, now); ok {
 		return ratio, "calibration", true
@@ -387,6 +392,10 @@ func buildPriceProposalWithCalibration(policy *model.ModelPricePolicy, calibrati
 		primary.InputCost <= 0 || primary.OutputCost <= 0 || primaryMultiplier <= 0 {
 		return nil, fmt.Errorf("%w: model=%s channel=%d", ErrPricingCostInvalid, policy.PublicModel, policy.PrimaryChannelID)
 	}
+	costBasis, err := proposalCostBasis(policy, primary, backup, calibrations, now)
+	if err != nil {
+		return nil, err
+	}
 	primary.InputCost *= primaryMultiplier
 	primary.OutputCost *= primaryMultiplier
 	primary.CacheReadCost *= primaryMultiplier
@@ -403,14 +412,11 @@ func buildPriceProposalWithCalibration(policy *model.ModelPricePolicy, calibrati
 		backup.OutputCost *= backupMultiplier
 		backup.CacheReadCost *= backupMultiplier
 	}
-	fallback := float64(policy.FallbackProbabilityBPS) / 10000
 	inputCost := primary.InputCost
 	outputCost := primary.OutputCost
 	stressInput := primary.InputCost
 	stressOutput := primary.OutputCost
 	if backup != nil {
-		inputCost = primary.InputCost*(1-fallback) + backup.InputCost*fallback
-		outputCost = primary.OutputCost*(1-fallback) + backup.OutputCost*fallback
 		stressInput = backup.InputCost
 		stressOutput = backup.OutputCost
 	}
@@ -420,15 +426,10 @@ func buildPriceProposalWithCalibration(policy *model.ModelPricePolicy, calibrati
 	stressInput *= overhead
 	stressOutput *= overhead
 	targetDenominator := 1 - float64(policy.TargetMarginBPS)/10000
-	minimumDenominator := 1 - float64(policy.MinimumMarginBPS)/10000
 	inputPrice := inputCost / targetDenominator
 	outputPrice := outputCost / targetDenominator
-	if policy.ServiceTier == "stable" && backup != nil {
-		inputPrice = math.Max(inputPrice, stressInput/minimumDenominator)
-		outputPrice = math.Max(outputPrice, stressOutput/minimumDenominator)
-	}
-	inputPrice = roundPricingValue(inputPrice)
-	outputPrice = roundPricingValue(outputPrice)
+	inputPrice = math.Ceil(inputPrice*1e8) / 1e8
+	outputPrice = math.Ceil(outputPrice*1e8) / 1e8
 	margin := policy.TargetMarginBPS
 	if inputPrice > 0 && outputPrice > 0 {
 		inputMargin := int(math.Round((1 - inputCost/inputPrice) * 10000))
@@ -449,10 +450,74 @@ func buildPriceProposalWithCalibration(policy *model.ModelPricePolicy, calibrati
 		ProposedInputPrice: inputPrice, ProposedOutputPrice: outputPrice,
 		StressInputCost: roundPricingValue(stressInput), StressOutputCost: roundPricingValue(stressOutput),
 		ExpectedMarginBPS: margin, Status: model.PricingProposalPending,
-		Reason: fmt.Sprintf("target_margin_bps=%d fallback_probability_bps=%d overhead_bps=%d cost_ratio=%.8f cost_ratio_source=%s",
-			policy.TargetMarginBPS, policy.FallbackProbabilityBPS, policy.OverheadBPS, primaryMultiplier, primarySource),
-		PricingVersion: version,
+		Reason: fmt.Sprintf("target_margin_bps=%d fallback_probability_bps=%d overhead_bps=%d cost_ratio=%.8f cost_ratio_source=%s full_upstream_rule_required=%t",
+			policy.TargetMarginBPS, policy.FallbackProbabilityBPS, policy.OverheadBPS, primaryMultiplier, primarySource, primary.SourceType == "new-api-verified-complex" || backup != nil && backup.SourceType == "new-api-verified-complex"),
+		PricingVersion: version, CostBasisDigest: costBasis,
 	}, nil
+}
+
+func proposalCostBasis(policy *model.ModelPricePolicy, primary, backup *model.UpstreamModelOffer, calibrations map[string]model.UpstreamCostCalibration, now int64) (string, error) {
+	fields := []any{policy.PublicModel, policy.ServiceTier, policy.TargetMarginBPS, policy.MinimumMarginBPS, policy.OverheadBPS}
+	for _, offer := range []*model.UpstreamModelOffer{primary, backup} {
+		if offer == nil {
+			continue
+		}
+		ratio, source, ok := costMultiplierForOffer(offer, calibrations, now)
+		if !ok {
+			return "", ErrPricingCostInvalid
+		}
+		fields = append(fields, offer.ChannelID, offer.UpstreamModel, offer.UpstreamGroup, offer.SourceType, offer.SourceVersion, offer.Currency, offer.InputCost, offer.OutputCost, offer.CacheReadCost, ratio, source)
+	}
+	data, err := common.Marshal(fields)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func verifyProposalCostBasis(tx *gorm.DB, p *model.ModelPriceProposal, publishing bool) error {
+	if p.CostBasisDigest == "" {
+		return fmt.Errorf("%w: recalculate legacy proposal", ErrPricingProposalStale)
+	}
+	var policy model.ModelPricePolicy
+	if err := tx.Where("id = ? AND enabled = ? AND price_locked = ?", p.PolicyID, true, false).First(&policy).Error; err != nil {
+		return fmt.Errorf("%w: policy unavailable", ErrPricingProposalStale)
+	}
+	var global model.ModelPricePolicy
+	err := tx.Where("(public_model = ? OR scope = ?) AND enabled = ?", model.GlobalPricePolicyModel, model.PricePolicyScopeGlobal, true).First(&global).Error
+	if err == nil {
+		policy.ApplyGlobalDefaults(&global)
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+	now := common.GetTimestamp()
+	primary, err := currentOfferWithDB(tx, p.PublicModel, policy.PrimaryChannelID, now)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPricingProposalStale, err)
+	}
+	var backup *model.UpstreamModelOffer
+	if policy.BackupChannelID > 0 {
+		backup, err = currentOfferWithDB(tx, p.PublicModel, policy.BackupChannelID, now)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrPricingProposalStale, err)
+		}
+	}
+	if publishing && (primary.SourceType == "new-api-verified-complex" || backup != nil && backup.SourceType == "new-api-verified-complex") {
+		return ErrPricingProposalIncomplete
+	}
+	var rows []model.UpstreamCostCalibration
+	if err := tx.Where("public_model = ?", p.PublicModel).Find(&rows).Error; err != nil {
+		return err
+	}
+	cal := map[string]model.UpstreamCostCalibration{}
+	for _, r := range rows {
+		cal[model.UpstreamCostCalibrationKey(r.ChannelID, r.PublicModel)] = r
+	}
+	digest, err := proposalCostBasis(&policy, primary, backup, cal, now)
+	if err != nil || digest != p.CostBasisDigest {
+		return fmt.Errorf("%w: purchase terms changed", ErrPricingProposalStale)
+	}
+	return nil
 }
 
 func currentOffer(publicModel string, channelID int, now int64) (*model.UpstreamModelOffer, error) {
@@ -468,6 +533,61 @@ func currentOfferWithDB(db *gorm.DB, publicModel string, channelID int, now int6
 			return nil, fmt.Errorf("%w: model=%s channel=%d", ErrPricingOfferMissing, publicModel, channelID)
 		}
 		return nil, err
+	}
+	if offer.SourceType == "new-api-pricing" {
+		var channel model.Channel
+		if err := db.Select("id", "key", "channel_info", "model_mapping").First(&channel, channelID).Error; err != nil {
+			return nil, err
+		}
+		if channel.ChannelInfo.IsMultiKey {
+			return nil, fmt.Errorf("%w: multi-key route requires complete coverage", ErrPricingCostInvalid)
+		}
+		currentName := publicModel
+		if mapping := strings.TrimSpace(channel.GetModelMapping()); mapping != "" {
+			var names map[string]string
+			if err := common.UnmarshalJsonStr(mapping, &names); err != nil {
+				return nil, err
+			}
+			if mapped := names[publicModel]; mapped != "" {
+				currentName = mapped
+			}
+		}
+		if currentName != offer.UpstreamModel {
+			return nil, fmt.Errorf("%w: model mapping changed", ErrPricingCostInvalid)
+		}
+		view, err := readSupplierCatalog(db, channelID, supplierKeyRef(channel.Key), currentName)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrPricingCostInvalid
+		}
+		if err != nil {
+			return nil, err
+		}
+		ratio, group, ok := view.highestVerifiedMultiplier()
+		if !ok || len(view.Prices) != 1 || view.Currency != "" && !strings.EqualFold(strings.TrimSpace(view.Currency), "USD") {
+			return nil, ErrPricingCostInvalid
+		}
+		// Rebuild from the same catalog that owns the proof. A previous normalized
+		// offer may have survived a partial synchronization.
+		input, output, cache, err := normalizedUpstreamTokenCosts(view.Prices[0])
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s", ErrPricingCostInvalid, err)
+		}
+		offer.InputCost, offer.OutputCost, offer.CacheReadCost = input, output, cache
+		if view.Prices[0].BillingExpr != "" && singleTokenPriceTierExpr.FindStringSubmatch(strings.TrimSpace(view.Prices[0].BillingExpr)) == nil {
+			// This legacy proposal can publish only input/output. The full rate
+			// card remains available for audit and request-cost estimation.
+			offer.SourceType = "new-api-verified-complex"
+		}
+		proof, err := common.Marshal([]any{view.Digest, view.KeyRef, view.VerifiedGroups})
+		if err != nil {
+			return nil, err
+		}
+		offer.SourceVersion = fmt.Sprintf("%x", sha256.Sum256(proof))
+		offer.UpstreamGroupRatio, offer.UpstreamGroup = &ratio, group
+		if offer.SourceType != "new-api-verified-complex" {
+			offer.SourceType = "new-api-verified"
+		}
+		offer.ExpiresAt = min(view.ExpiresAt, view.ScopeExpiresAt)
 	}
 	return &offer, nil
 }
@@ -492,19 +612,10 @@ func ApprovePricingProposal(id int64, operatorID int) error {
 		return fmt.Errorf("%w: current selling price changed", ErrPricingProposalStale)
 	}
 	return model.DB.Transaction(func(tx *gorm.DB) error {
-		var policy model.ModelPricePolicy
-		if err := tx.Where("id = ?", proposal.PolicyID).First(&policy).Error; err != nil {
-			return fmt.Errorf("%w: pricing policy no longer exists", ErrPricingProposalStale)
+		if err := verifyProposalCostBasis(tx, &proposal, false); err != nil {
+			return err
 		}
 		now := common.GetTimestamp()
-		if _, err := currentOfferWithDB(tx, proposal.PublicModel, policy.PrimaryChannelID, now); err != nil {
-			return fmt.Errorf("%w: primary upstream offer is missing, disabled, or expired", ErrPricingProposalStale)
-		}
-		if policy.BackupChannelID > 0 {
-			if _, err := currentOfferWithDB(tx, proposal.PublicModel, policy.BackupChannelID, now); err != nil {
-				return fmt.Errorf("%w: backup upstream offer is missing, disabled, or expired", ErrPricingProposalStale)
-			}
-		}
 		result := tx.Model(&model.ModelPriceProposal{}).
 			Where("id = ? AND status = ?", id, model.PricingProposalPending).
 			Updates(map[string]any{"status": model.PricingProposalApproved, "approved_by": operatorID, "approved_at": now, "updated_at": now})
@@ -580,28 +691,12 @@ func batchPricingProposalUpdates(ids []int64, apply func(int64) error) *PricingP
 	return result
 }
 
-// MissingOfferVerification is the outcome of one post-sync sweep over enabled
-// policies whose primary channel lost its offer. It is the evidence trail for
-// the "verified missing → auto-disable" path.
+// MissingOfferVerification lists policies whose public model lacks a current offer.
 type MissingOfferVerification struct {
-	Checked      int      `json:"checked"`
-	MissingNow   int      `json:"missing_now"`
-	AutoDisabled []string `json:"auto_disabled,omitempty"`
-	Recovered    []string `json:"recovered,omitempty"`
-	Error        string   `json:"error,omitempty"`
-}
-
-// pricingOfferMissingDisableChecks is how many consecutive successful syncs
-// must find no current offer anywhere before the policy is auto-disabled.
-// With the default 12h sync cadence the default of 3 means ~36h of verified
-// absence — enough to ride out a single failed collection or an upstream
-// price-list hiccup.
-func pricingOfferMissingDisableChecks() int {
-	checks := common.GetEnvOrDefault("PRICING_OFFER_MISSING_DISABLE_CHECKS", 3)
-	if checks < 1 {
-		checks = 1
-	}
-	return checks
+	Checked    int      `json:"checked"`
+	MissingNow int      `json:"missing_now"`
+	Review     []string `json:"review,omitempty"`
+	Error      string   `json:"error,omitempty"`
 }
 
 // DisablePricingPolicyByModel is the risk-console "remove model" action: it
@@ -611,70 +706,36 @@ func DisablePricingPolicyByModel(publicModel, serviceTier string) (bool, error) 
 	return model.DisableModelPricePolicy(publicModel, serviceTier)
 }
 
-// VerifyMissingOffers cross-checks every enabled policy against the offer
-// inventory. A model offered by any channel is fine (missing state resets);
-// a model offered nowhere accumulates verified misses and its policy is
-// auto-disabled once the threshold is reached, so a genuinely retired model
-// stops polluting the risk list without human per-run action.
+// VerifyMissingOffers reads inventory. A provider cannot retire an OB model by omitting a quote.
 func VerifyMissingOffers(ctx context.Context) *MissingOfferVerification {
-	verification := &MissingOfferVerification{AutoDisabled: []string{}, Recovered: []string{}}
-	policies, err := model.ListModelPricePolicies()
-	if err != nil {
-		verification.Error = err.Error()
-		return verification
+	var enabled []model.ModelPricePolicy
+	result := &MissingOfferVerification{}
+	db := model.DB.WithContext(ctx)
+	if err := db.Where("enabled = ?", true).Order("public_model, service_tier").Find(&enabled).Error; err != nil {
+		result.Error = err.Error()
+		return result
 	}
-	now := common.GetTimestamp()
-	threshold := pricingOfferMissingDisableChecks()
-	for i := range policies {
-		policy := &policies[i]
-		if policy.IsGlobal() || !policy.Enabled {
+	var available []string
+	if err := db.Model(&model.UpstreamModelOffer{}).Distinct("public_model").Where("enabled = ? AND expires_at > ?", true, common.GetTimestamp()).Pluck("public_model", &available).Error; err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	seen := map[string]bool{}
+	for _, m := range available {
+		seen[m] = true
+	}
+	for _, policy := range enabled {
+		if policy.IsGlobal() {
 			continue
 		}
-		verification.Checked++
-		if _, err := currentOffer(policy.PublicModel, policy.PrimaryChannelID, now); err == nil {
-			if policy.MissingSince != 0 || policy.MissingChecks != 0 {
-				if err := model.DB.Model(&model.ModelPricePolicy{}).Where("id = ?", policy.ID).
-					Updates(map[string]any{"missing_since": 0, "missing_checks": 0, "updated_at": now}).Error; err != nil {
-					verification.Error = err.Error()
-					return verification
-				}
-				verification.Recovered = append(verification.Recovered, policy.PublicModel)
-			}
-			continue
+		result.Checked++
+		if !seen[policy.PublicModel] {
+			result.Review = append(result.Review, policy.PublicModel)
+			seen[policy.PublicModel] = true
 		}
-		offerChannels, err := model.ChannelsWithCurrentOffer(policy.PublicModel, now)
-		if err != nil {
-			verification.Error = err.Error()
-			return verification
-		}
-		if len(offerChannels) > 0 {
-			// Another channel still carries the model: the policy channel
-			// binding is stale, not the model. Leave disabling to the operator.
-			continue
-		}
-		checks := policy.MissingChecks + 1
-		missingSince := policy.MissingSince
-		if missingSince == 0 {
-			missingSince = now
-		}
-		updates := map[string]any{"missing_since": missingSince, "missing_checks": checks, "updated_at": now}
-		if checks >= threshold {
-			updates["enabled"] = false
-			updates["missing_since"] = 0
-			updates["missing_checks"] = 0
-			verification.AutoDisabled = append(verification.AutoDisabled, policy.PublicModel)
-		}
-		if err := model.DB.Model(&model.ModelPricePolicy{}).Where("id = ?", policy.ID).Updates(updates).Error; err != nil {
-			verification.Error = err.Error()
-			return verification
-		}
-		verification.MissingNow++
 	}
-	if len(verification.AutoDisabled) > 0 {
-		logger.LogWarn(ctx, fmt.Sprintf("pricing: auto-disabled %d policy(-ies) after %d verified missing-offer checks: %s",
-			len(verification.AutoDisabled), threshold, strings.Join(verification.AutoDisabled, ", ")))
-	}
-	return verification
+	result.MissingNow = len(result.Review)
+	return result
 }
 
 func PublishPricingProposal(id int64) error {
@@ -697,7 +758,7 @@ func PublishPricingProposal(id int64) error {
 		if _, fixedPrice := effective["ModelPrice"]; fixedPrice {
 			return ErrPricingProposalIncomplete
 		}
-		for _, key := range autoPublishBlockedPricingKeys {
+		for _, key := range protectedRetailPricingKeys {
 			if _, exists := effective[key]; exists {
 				return ErrPricingProposalIncomplete
 			}
@@ -709,6 +770,9 @@ func PublishPricingProposal(id int64) error {
 				return ErrPricingProposalIncomplete
 			}
 			tier = match[1]
+		}
+		if err := verifyProposalCostBasis(tx, &proposal, true); err != nil {
+			return err
 		}
 		if err := model.ApplyModelPricingChange(values, pricingChangeForProposal(&proposal, tier)); err != nil {
 			return err
@@ -766,6 +830,11 @@ func channelPricingRisks(policy *model.ModelPricePolicy, role string, channelID 
 	offer, err := currentOffer(policy.PublicModel, channelID, now)
 	if err != nil {
 		risk := copyRisk(base)
+		if errors.Is(err, ErrPricingCostInvalid) {
+			risk["code"] = role + "_settlement_cost_unverified"
+			risk["suggested_action"] = "verify_key_scope"
+			return []map[string]any{risk}
+		}
 		risk["code"] = role + "_offer_missing_or_expired"
 		risk["suggested_action"] = "resync_offers"
 		if latest, ok := latestOfferRow(policy.PublicModel, channelID); ok {
@@ -773,11 +842,6 @@ func channelPricingRisks(policy *model.ModelPricePolicy, role string, channelID 
 			risk["expires_at"] = latest.ExpiresAt
 			risk["upstream_group"] = latest.UpstreamGroup
 		}
-		// Post-sync verification state: how many consecutive sweeps verified
-		// the model missing everywhere, and whether some other channel still
-		// offers it (meaning the binding is stale, not the model gone).
-		risk["missing_checks"] = policy.MissingChecks
-		risk["missing_disable_after"] = pricingOfferMissingDisableChecks()
 		if otherChannels, err := model.ChannelsWithCurrentOffer(policy.PublicModel, now); err == nil {
 			known := map[int]struct{}{policy.PrimaryChannelID: {}}
 			if policy.BackupChannelID > 0 {
@@ -878,30 +942,9 @@ func pricingChangeForProposal(proposal *model.ModelPriceProposal, tier string) m
 var singleTokenPriceTierExpr = regexp.MustCompile(`^tier\(\s*"([A-Za-z0-9_-]+)"\s*,\s*p\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\+\s*c\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\)$`)
 
 // Auto-publish only replaces its own canonical base tier.
-var simpleBaseTierExpr = regexp.MustCompile(`^tier\("base",\s*p\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\+\s*c\s*\*\s*[0-9]+(?:\.[0-9]+)?\s*\)$`)
 
-var autoPublishBlockedPricingKeys = []string{
+var protectedRetailPricingKeys = []string{
 	"AudioCompletionRatio", "AudioRatio", "CacheRatio", "CreateCacheRatio", "ImageRatio",
-}
-
-var errPricingAutoPublishSkip = errors.New("pricing auto-publish skipped")
-
-// PricingAutoPublishStats is attached to a pricing_offer_sync task result.
-type PricingAutoPublishStats struct {
-	Published int                      `json:"published"`
-	Skipped   int                      `json:"skipped"`
-	Skips     []PricingAutoPublishSkip `json:"skips,omitempty"`
-	Error     string                   `json:"error,omitempty"`
-}
-
-type PricingAutoPublishSkip struct {
-	ProposalID  int64  `json:"proposal_id"`
-	PublicModel string `json:"public_model,omitempty"`
-	Reason      string `json:"reason"`
-}
-
-func pricingAutoPublishEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("PRICING_AUTO_PUBLISH")), "true")
 }
 
 // PricingControlEnabled reports whether the dynamic pricing plane owns
@@ -920,346 +963,6 @@ var ErrManualPricingWriteBlocked = model.ErrManualPricingWriteBlocked
 // it calls model.UpdateModelPricing directly.
 func ValidateManualPricingWrite() error {
 	return model.RejectLegacySellPriceWrite()
-}
-
-// pricingAutoPublishVerifySamples returns how many recent cost snapshots must
-// agree with the live offer before an unattended publish is allowed. Values
-// below 2 disable the multi-sample verification entirely (legacy behavior).
-func pricingAutoPublishVerifySamples() int {
-	samples := common.GetEnvOrDefault("PRICING_AUTO_PUBLISH_VERIFY_SAMPLES", 3)
-	if samples < 0 {
-		return 0
-	}
-	return samples
-}
-
-// pricingAutoPublishVerifyToleranceBPS is the allowed cost deviation between
-// the live offer and each verified snapshot, in basis points.
-func pricingAutoPublishVerifyToleranceBPS() int {
-	tolerance := common.GetEnvOrDefault("PRICING_AUTO_PUBLISH_VERIFY_TOLERANCE_BPS", 500)
-	if tolerance < 0 {
-		return 0
-	}
-	return tolerance
-}
-
-// pricingCostVerifyState reports whether multi-sample cost verification is
-// active and whether the policy's channels passed it.
-type pricingCostVerifyState struct {
-	Required bool
-	Passed   bool
-}
-
-func verifyPricingCosts(tx *gorm.DB, policy *model.ModelPricePolicy) pricingCostVerifyState {
-	state := pricingCostVerifyState{}
-	samples := pricingAutoPublishVerifySamples()
-	if samples < 2 {
-		return state
-	}
-	state.Required = true
-	tolerance := pricingAutoPublishVerifyToleranceBPS()
-	now := common.GetTimestamp()
-	channelIDs := []int{policy.PrimaryChannelID}
-	if policy.BackupChannelID > 0 && policy.BackupChannelID != policy.PrimaryChannelID {
-		channelIDs = append(channelIDs, policy.BackupChannelID)
-	}
-	for _, channelID := range channelIDs {
-		offer, err := currentOfferWithDB(tx, policy.PublicModel, channelID, now)
-		if err != nil {
-			return state
-		}
-		snapshots, err := model.RecentUpstreamCostSnapshots(tx, channelID, policy.PublicModel, samples)
-		if err != nil || len(snapshots) < samples {
-			return state
-		}
-		for _, snapshot := range snapshots {
-			if !costsWithinTolerance(offer.InputCost, snapshot.InputCost, tolerance) ||
-				!costsWithinTolerance(offer.OutputCost, snapshot.OutputCost, tolerance) {
-				return state
-			}
-		}
-	}
-	state.Passed = true
-	return state
-}
-
-func costsWithinTolerance(current, sampled float64, toleranceBPS int) bool {
-	if math.Abs(sampled) <= 1e-12 {
-		return math.Abs(current-sampled) <= 1e-12
-	}
-	return math.Abs(current-sampled) <= math.Abs(sampled)*float64(toleranceBPS)/10000
-}
-
-// pricingCoversStressCost is the absolute floor for unattended pricing: the
-// proposed prices must cover the worst-case (stress) procurement cost even
-// when the policy's minimum margin is zero.
-func pricingCoversStressCost(proposal *model.ModelPriceProposal) bool {
-	return roundPricingValue(proposal.ProposedInputPrice) >= roundPricingValue(proposal.StressInputCost) &&
-		roundPricingValue(proposal.ProposedOutputPrice) >= roundPricingValue(proposal.StressOutputCost)
-}
-
-// AutoPublishEligibleProposals publishes pending default-tier proposals that
-// pass the unattended gates. Each proposal commits in its own transaction.
-// Proposals that fail a gate stay pending.
-func AutoPublishEligibleProposals(ctx context.Context, proposalIDs []int64) PricingAutoPublishStats {
-	stats := PricingAutoPublishStats{}
-	if len(proposalIDs) == 0 {
-		return stats
-	}
-	operator, err := pricingAutoPublishOperator()
-	if err != nil {
-		stats.Skipped = len(proposalIDs)
-		stats.Error = err.Error()
-		return stats
-	}
-	for i, id := range proposalIDs {
-		if ctx != nil && ctx.Err() != nil {
-			stats.Error = ctx.Err().Error()
-			stats.Skipped += len(proposalIDs) - i
-			return stats
-		}
-		published, skip, err := autoPublishProposal(id, operator)
-		if err != nil {
-			stats.Error = err.Error()
-			stats.Skipped += len(proposalIDs) - i
-			return stats
-		}
-		if skip.Reason != "" {
-			stats.Skipped++
-			stats.Skips = append(stats.Skips, skip)
-			continue
-		}
-		if published != nil {
-			stats.Published++
-			recordPricingAutoPublishAudit(operator, "pricing.proposal.approve", published.ID)
-			recordPricingAutoPublishAudit(operator, "pricing.proposal.publish", published.ID)
-		}
-	}
-	return stats
-}
-
-func pricingAutoPublishOperator() (*model.User, error) {
-	raw := strings.TrimSpace(os.Getenv("PRICING_AUTO_PUBLISH_OPERATOR_ID"))
-	if raw == "" {
-		return nil, errors.New("PRICING_AUTO_PUBLISH_OPERATOR_ID is required when PRICING_AUTO_PUBLISH=true")
-	}
-	id, err := strconv.Atoi(raw)
-	if err != nil || id <= 0 {
-		return nil, errors.New("PRICING_AUTO_PUBLISH_OPERATOR_ID must be a positive user id")
-	}
-	user, err := model.GetUserById(id, false)
-	if err != nil {
-		return nil, fmt.Errorf("PRICING_AUTO_PUBLISH_OPERATOR_ID: %w", err)
-	}
-	if user.Role != common.RoleRootUser || user.Status != common.UserStatusEnabled {
-		return nil, errors.New("PRICING_AUTO_PUBLISH_OPERATOR_ID must be an enabled root user")
-	}
-	return user, nil
-}
-
-func autoPublishProposal(id int64, operator *model.User) (*model.ModelPriceProposal, PricingAutoPublishSkip, error) {
-	skip := PricingAutoPublishSkip{ProposalID: id}
-	var published *model.ModelPriceProposal
-	err := model.MutateModelPricing(func(tx *gorm.DB, values map[string]map[string]any) error {
-		proposal, err := model.LoadModelPriceProposalForUpdate(tx, id)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				skip.Reason = "not_pending"
-				return errPricingAutoPublishSkip
-			}
-			return err
-		}
-		skip.PublicModel = proposal.PublicModel
-		if proposal.Status != model.PricingProposalPending {
-			skip.Reason = "not_pending"
-			return errPricingAutoPublishSkip
-		}
-		policy, err := model.LoadModelPricePolicyForUpdate(tx, proposal.PolicyID)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				skip.Reason = "policy_unavailable"
-				return errPricingAutoPublishSkip
-			}
-			return err
-		}
-		offersOK := pricingOffersCurrent(tx, &policy)
-		costVerify := verifyPricingCosts(tx, &policy)
-		reason := autoPublishSkipReason(&policy, &proposal, model.EffectiveModelPricing(values, proposal.PublicModel), offersOK, costVerify)
-		if reason != "" {
-			skip.Reason = reason
-			return errPricingAutoPublishSkip
-		}
-		if err := model.RejectOtherApprovedPriceProposals(tx, proposal.PublicModel, proposal.ID); err != nil {
-			return err
-		}
-		change := pricingChangeForProposal(&proposal, "base")
-		if err := model.ApplyModelPricingChange(values, change); err != nil {
-			if errors.Is(err, model.ErrModelPricingConflict) {
-				skip.Reason = "stale_version"
-				return errPricingAutoPublishSkip
-			}
-			return err
-		}
-		now := common.GetTimestamp()
-		result := tx.Model(&model.ModelPriceProposal{}).
-			Where("id = ? AND status = ?", proposal.ID, model.PricingProposalPending).
-			Updates(map[string]any{
-				"status":       model.PricingProposalPublished,
-				"approved_by":  operator.Id,
-				"approved_at":  now,
-				"published_at": now,
-				"updated_at":   now,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return ErrPricingProposalState
-		}
-		published = &proposal
-		return nil
-	})
-	if errors.Is(err, errPricingAutoPublishSkip) {
-		// MutateModelPricing rolls back on skip, so retire no-op proposals
-		// outside that transaction. A proposal equal to the live price needs
-		// no human decision and must not linger on the review list.
-		if skip.Reason == "unchanged" {
-			result := model.DB.Model(&model.ModelPriceProposal{}).
-				Where("id = ? AND status = ?", skip.ProposalID, model.PricingProposalPending).
-				Updates(map[string]any{
-					"status":     model.PricingProposalRejected,
-					"reason":     "unchanged: proposed price equals live price",
-					"updated_at": common.GetTimestamp(),
-				})
-			if result.Error != nil {
-				return nil, PricingAutoPublishSkip{}, result.Error
-			}
-		}
-		return nil, skip, nil
-	}
-	if err != nil {
-		return nil, PricingAutoPublishSkip{}, err
-	}
-	return published, PricingAutoPublishSkip{}, nil
-}
-
-func pricingOffersCurrent(tx *gorm.DB, policy *model.ModelPricePolicy) bool {
-	now := common.GetTimestamp()
-	if _, err := currentOfferWithDB(tx, policy.PublicModel, policy.PrimaryChannelID, now); err != nil {
-		return false
-	}
-	if policy.BackupChannelID > 0 {
-		if _, err := currentOfferWithDB(tx, policy.PublicModel, policy.BackupChannelID, now); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-func autoPublishSkipReason(policy *model.ModelPricePolicy, proposal *model.ModelPriceProposal, effective model.PricingValues, offersOK bool, costVerify pricingCostVerifyState) string {
-	if policy == nil || policy.ID == 0 || policy.PublicModel != proposal.PublicModel {
-		return "policy_unavailable"
-	}
-	if !policy.Enabled {
-		return "policy_disabled"
-	}
-	if policy.PriceLocked {
-		return "price_locked"
-	}
-	if proposal.ServiceTier != "default" || policy.ServiceTier != "default" {
-		return "service_tier"
-	}
-	if !offersOK {
-		return "offer_stale"
-	}
-	if policy.AutoPublishChangeBPS <= 0 {
-		return "auto_publish_disabled"
-	}
-	if !pricingShapeAllowsAutoPublish(effective) {
-		return "pricing_shape"
-	}
-	expression, _ := effective["billing_setting.billing_expr"].(string)
-	currentInput, currentOutput, priced := liveTokenPrices(expression)
-	proposedInput := roundPricingValue(proposal.ProposedInputPrice)
-	proposedOutput := roundPricingValue(proposal.ProposedOutputPrice)
-	if priced && proposedInput == currentInput && proposedOutput == currentOutput {
-		return "unchanged"
-	}
-	// A price cut is only unattended-safe when the cost drop is confirmed by
-	// multiple consistent samples; otherwise it stays on manual review.
-	if priced && (proposedInput < currentInput || proposedOutput < currentOutput) && !(costVerify.Required && costVerify.Passed) {
-		return "price_cut"
-	}
-	if !priced ||
-		!priceChangeWithinBPS(currentInput, proposedInput, policy.AutoPublishChangeBPS) ||
-		!priceChangeWithinBPS(currentOutput, proposedOutput, policy.AutoPublishChangeBPS) {
-		return "change_band"
-	}
-	if proposal.ExpectedMarginBPS < policy.MinimumMarginBPS {
-		return "margin"
-	}
-	if !pricingCoversStressCost(proposal) {
-		return "below_cost"
-	}
-	if costVerify.Required && !costVerify.Passed {
-		return "cost_unverified"
-	}
-	return ""
-}
-
-func pricingShapeAllowsAutoPublish(effective model.PricingValues) bool {
-	for _, key := range autoPublishBlockedPricingKeys {
-		if _, exists := effective[key]; exists {
-			return false
-		}
-	}
-	expression, _ := effective["billing_setting.billing_expr"].(string)
-	expression = strings.TrimSpace(expression)
-	if expression == "" {
-		return true
-	}
-	return simpleBaseTierExpr.MatchString(expression)
-}
-
-func liveTokenPrices(expression string) (float64, float64, bool) {
-	expression = strings.TrimSpace(expression)
-	if expression == "" {
-		return 0, 0, false
-	}
-	input, _, inputErr := billingexpr.RunExpr(expression, billingexpr.TokenParams{P: 1, Len: 1})
-	output, _, outputErr := billingexpr.RunExpr(expression, billingexpr.TokenParams{C: 1})
-	if inputErr != nil || outputErr != nil || !validPriceNumber(input) || !validPriceNumber(output) || input <= 0 || output <= 0 {
-		return 0, 0, false
-	}
-	return roundPricingValue(input), roundPricingValue(output), true
-}
-
-func priceChangeWithinBPS(current, proposed float64, limit int) bool {
-	if current <= 0 || limit <= 0 || !validPriceNumber(current) || !validPriceNumber(proposed) {
-		return false
-	}
-	change := int(math.Round((proposed/current - 1) * 10000))
-	if change < 0 {
-		change = -change
-	}
-	return change <= limit
-}
-
-func recordPricingAutoPublishAudit(operator *model.User, action string, proposalID int64) {
-	params := map[string]interface{}{"id": proposalID, "auto": true}
-	content := action
-	switch action {
-	case "pricing.proposal.approve":
-		content = fmt.Sprintf("Approved pricing proposal %d", proposalID)
-	case "pricing.proposal.publish":
-		content = fmt.Sprintf("Published pricing proposal %d", proposalID)
-	}
-	model.RecordOperationAuditLog(operator.Id, operator.Role, content, "", action, params, &model.AuditAdminInfo{
-		AdminID:       operator.Id,
-		AdminUsername: operator.Username,
-		AdminRole:     operator.Role,
-		AuthMethod:    "system_task",
-	}, nil)
 }
 
 type pricingRecalculateHandler struct{}

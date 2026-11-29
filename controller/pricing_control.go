@@ -13,6 +13,152 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// SupplierAudit lists immutable supplier evidence. Account-level prices and
+// provider request IDs are visible only through the root pricing console.
+func GetSupplierCatalog(c *gin.Context) {
+	channel, err := strconv.Atoi(c.Query("channel_id"))
+	if err != nil || channel < 1 {
+		c.JSON(400, gin.H{"success": false, "message": "invalid channel_id"})
+		return
+	}
+	key := c.Query("key_ref")
+	if key == "" {
+		var rows []model.SupplierCatalog
+		if err := model.DB.Select("id, channel_id, key_ref, observed_at, expires_at").Where("channel_id = ?", channel).Order("observed_at desc, id desc").Limit(100).Find(&rows).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, rows)
+		return
+	}
+	view, err := service.ReadSupplierCatalog(channel, key, c.Query("upstream_model"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
+}
+
+func ReviewSupplierScope(c *gin.Context) {
+	var input service.SupplierScopeReview
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 128<<10), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := service.ReviewSupplierScope(input, c.GetInt("id")); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "pricing.supplier_scope.review", map[string]any{"channel_id": input.ChannelID, "model": input.UpstreamModel, "catalog_digest": input.CatalogDigest, "groups": len(input.Groups)})
+	common.ApiSuccess(c, true)
+}
+
+func GetModelSalesInventory(c *gin.Context) {
+	name := strings.TrimSpace(c.Query("model"))
+	if name == "" {
+		var names []string
+		err := model.DB.Model(&model.Ability{}).Distinct("abilities.model").Joins("JOIN channels ON channels.id = abilities.channel_id").Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).Order("abilities.model").Pluck("abilities.model", &names).Error
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, names)
+		return
+	}
+	rows, err := service.ModelSalesInventory(name)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	prices, err := model.GetModelPricingSnapshot([]string{name})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var plans []struct {
+		ID               int     `json:"id"`
+		Title            string  `json:"title"`
+		UpgradeGroup     string  `json:"upgrade_group"`
+		PriceAmount      float64 `json:"price_amount"`
+		Currency         string  `json:"currency"`
+		QuotaResetPeriod string  `json:"quota_reset_period"`
+	}
+	err = model.DB.Model(&model.SubscriptionPlan{}).Select("id, title, upgrade_group, price_amount, currency, quota_reset_period").Where("enabled = ?", true).Order("id").Find(&plans).Error
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"groups": rows, "pricing": prices.Entries, "plans": plans})
+}
+
+func GetSupplierCharges(c *gin.Context) {
+	channel, err := strconv.Atoi(c.Query("channel_id"))
+	if err != nil || channel < 1 {
+		c.JSON(400, gin.H{"success": false, "message": "invalid channel_id"})
+		return
+	}
+	if raw := c.Query("line_id"); raw != "" {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		rows, err := service.ReconcileSupplierCharges(channel, c.Query("key_ref"), id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, rows)
+		return
+	}
+	limit, _ := strconv.Atoi(c.Query("limit"))
+	offset, _ := strconv.Atoi(c.Query("offset"))
+	if limit < 1 || limit > 100 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	query := model.DB.Where("channel_id = ?", channel)
+	if name := c.Query("upstream_model"); name != "" {
+		query = query.Where("upstream_model = ?", name)
+	}
+	var rows []model.SupplierCharge
+	if err := query.Order("occurred_at desc, id desc").Offset(offset).Limit(limit).Find(&rows).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, rows)
+}
+
+func PreviewFailoverDrill(c *gin.Context) {
+	var input service.ModelFailoverDrill
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result, err := service.PreviewFailoverDrill(input)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, result)
+}
+
+func PreviewSupplierCosts(c *gin.Context) {
+	var input service.ChannelPricingInput
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	view, err := service.PreviewChannelPricing(input)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, view)
+}
+
 func ImportPricingOffers(c *gin.Context) {
 	var request struct {
 		Offers []model.UpstreamModelOffer `json:"offers"`
