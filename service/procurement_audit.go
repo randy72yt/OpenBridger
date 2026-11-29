@@ -149,19 +149,21 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 }
 
 type CatalogObservation struct {
-	Currency        string              `json:"catalog_currency,omitempty"`
-	Digest          string              `json:"digest"`
-	VerifiedGroups  []SupplierGroupTerm `json:"verified_groups,omitempty"`
-	ScopeExpiresAt  int64               `json:"scope_expires_at,omitempty"`
-	ID              int64               `json:"id"`
-	KeyRef          string              `json:"key_ref"`
-	CollectedAt     int64               `json:"collected_at"`
-	ExpiresAt       int64               `json:"expires_at"`
-	Status          string              `json:"status"`
-	Prices          []upstreamPriceItem `json:"prices"`
-	GroupRatio      map[string]float64  `json:"group_ratio"`
-	ModelGroupRatio map[string]float64  `json:"model_group_ratio"`
-	AutoGroups      []string            `json:"catalog_auto_groups"`
+	ResolvedGroupPricing map[string]supplierResolvedGroup `json:"resolved_group_pricing,omitempty"`
+	MediaPricing         map[string]supplierMediaTerms    `json:"media_pricing,omitempty"`
+	Currency             string                           `json:"catalog_currency,omitempty"`
+	Digest               string                           `json:"digest"`
+	VerifiedGroups       []SupplierGroupTerm              `json:"verified_groups,omitempty"`
+	ScopeExpiresAt       int64                            `json:"scope_expires_at,omitempty"`
+	ID                   int64                            `json:"id"`
+	KeyRef               string                           `json:"key_ref"`
+	CollectedAt          int64                            `json:"collected_at"`
+	ExpiresAt            int64                            `json:"expires_at"`
+	Status               string                           `json:"status"`
+	Prices               []upstreamPriceItem              `json:"prices"`
+	GroupRatio           map[string]float64               `json:"group_ratio"`
+	ModelGroupRatio      map[string]float64               `json:"model_group_ratio"`
+	AutoGroups           []string                         `json:"catalog_auto_groups"`
 }
 
 func ReadSupplierCatalog(channel int, key, upstreamModel string) (CatalogObservation, error) {
@@ -180,7 +182,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 	if err := common.UnmarshalJsonStr(row.Payload, &catalog); err != nil {
 		return out, err
 	}
-	out = CatalogObservation{Currency: catalog.Currency, ID: row.ID, KeyRef: key, CollectedAt: row.ObservedAt, ExpiresAt: row.ExpiresAt, Status: "settlement_groups_unverified", GroupRatio: catalog.GroupRatio, AutoGroups: catalog.AutoGroups, ModelGroupRatio: catalog.ModelGroupRatio[upstreamModel]}
+	out = CatalogObservation{ResolvedGroupPricing: catalog.ResolvedGroupPricing[upstreamModel], MediaPricing: catalog.MediaPricing[upstreamModel], Currency: catalog.Currency, ID: row.ID, KeyRef: key, CollectedAt: row.ObservedAt, ExpiresAt: row.ExpiresAt, Status: "settlement_groups_unverified", GroupRatio: catalog.GroupRatio, AutoGroups: catalog.AutoGroups, ModelGroupRatio: catalog.ModelGroupRatio[upstreamModel]}
 	for _, item := range catalog.Data {
 		if item.ModelName == upstreamModel {
 			out.Prices = append(out.Prices, item)
@@ -189,7 +191,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 	// Bind permission evidence to pricing terms, including group multipliers
 	// and the candidate order. Re-observing identical terms retains evidence.
 	if len(out.Prices) == 1 {
-		terms, err := common.Marshal([]any{out.Prices, out.Currency, out.GroupRatio, out.ModelGroupRatio, out.AutoGroups})
+		terms, err := common.Marshal([]any{out.Prices, out.Currency, out.GroupRatio, out.ModelGroupRatio, out.ResolvedGroupPricing, out.MediaPricing, out.AutoGroups})
 		if err != nil {
 			return out, err
 		}
@@ -222,7 +224,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 
 type SupplierGroupTerm struct {
 	Group string `json:"group"`
-	// group_ratio / model_group_ratio / included selects a single evidenced basis.
+	// Select exactly one evidenced rate basis from this specific supplier catalog.
 	Basis string `json:"basis"`
 }
 
@@ -231,8 +233,17 @@ func (t SupplierGroupTerm) multiplier(view CatalogObservation) (float64, bool) {
 	switch t.Basis {
 	case "included":
 		return 1, true
+	case "resolved_base_group_ratio":
+		term := view.ResolvedGroupPricing[t.Group]
+		if term.Resolved == nil {
+			return 0, false
+		}
+		ratio = *term.Resolved
 	case "group_ratio":
 		ratio = view.GroupRatio[t.Group]
+		if term := view.ResolvedGroupPricing[t.Group]; term.Resolved != nil && *term.Resolved != ratio {
+			return 0, false
+		}
 	case "model_group_ratio":
 		ratio = view.ModelGroupRatio[t.Group]
 	default:
@@ -365,6 +376,12 @@ func EstimateSupplierText(view CatalogObservation, usage *dto.Usage, claude bool
 		return out
 	}
 	item := view.Prices[0]
+	for _, group := range view.VerifiedGroups {
+		if media := view.MediaPricing[group.Group]; media.Image || media.Video {
+			out.Status = "media_specification_unverified"
+			return out
+		}
+	}
 	for _, currency := range []string{view.Currency, item.Currency} {
 		if currency != "" && !strings.EqualFold(strings.TrimSpace(currency), "USD") {
 			out.Status = "currency_requires_conversion"

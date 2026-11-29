@@ -279,3 +279,13 @@ func TestMultiKeyCatalogObservesEveryEnabledCredential(t *testing.T) {
 	require.NoError(t, model.DB.Model(&model.SupplierCatalog{}).Where("channel_id = ?", channel.Id).Count(&n).Error)
 	assert.EqualValues(t, 2, n)
 }
+
+func TestSupplierModelGroupOverridesGenericRate(t *testing.T) {
+	base, override := 1.0, 0.72
+	view := CatalogObservation{GroupRatio: map[string]float64{"enterprise": base}, ResolvedGroupPricing: map[string]supplierResolvedGroup{"enterprise": {Base: &base, ModelOverride: &override, Resolved: &override}}}
+	_, ok := (SupplierGroupTerm{Group: "enterprise", Basis: "group_ratio"}).multiplier(view)
+	assert.False(t, ok)
+	value, ok := (SupplierGroupTerm{Group: "enterprise", Basis: "resolved_base_group_ratio"}).multiplier(view)
+	require.True(t, ok)
+	assert.Equal(t, override, value)
+}

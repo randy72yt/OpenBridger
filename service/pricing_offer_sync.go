@@ -45,15 +45,26 @@ type PricingOfferSyncResult struct {
 	OfferVerification *MissingOfferVerification       `json:"offer_verification,omitempty"`
 }
 
+type supplierResolvedGroup struct {
+	Base          *float64 `json:"base_group_ratio"`
+	ModelOverride *float64 `json:"model_group_ratio"`
+	Resolved      *float64 `json:"resolved_base_group_ratio"`
+}
+type supplierMediaTerms struct {
+	Image bool `json:"image"`
+	Video bool `json:"video"`
+}
 type upstreamPricingResponse struct {
-	Currency        string                        `json:"currency,omitempty"`
-	Success         bool                          `json:"success"`
-	Message         string                        `json:"message"`
-	PricingVersion  string                        `json:"pricing_version"`
-	GroupRatio      map[string]float64            `json:"group_ratio"`
-	ModelGroupRatio map[string]map[string]float64 `json:"model_group_ratio"`
-	AutoGroups      []string                      `json:"auto_groups"`
-	Data            []upstreamPriceItem           `json:"data"`
+	ResolvedGroupPricing map[string]map[string]supplierResolvedGroup `json:"model_group_pricing,omitempty"`
+	MediaPricing         map[string]map[string]supplierMediaTerms    `json:"media_model_pricing,omitempty"`
+	Currency             string                                      `json:"currency,omitempty"`
+	Success              bool                                        `json:"success"`
+	Message              string                                      `json:"message"`
+	PricingVersion       string                                      `json:"pricing_version"`
+	GroupRatio           map[string]float64                          `json:"group_ratio"`
+	ModelGroupRatio      map[string]map[string]float64               `json:"model_group_ratio"`
+	AutoGroups           []string                                    `json:"auto_groups"`
+	Data                 []upstreamPriceItem                         `json:"data"`
 }
 
 type upstreamPriceItem struct {

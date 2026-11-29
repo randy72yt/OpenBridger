@@ -573,6 +573,11 @@ func currentOfferWithDB(db *gorm.DB, publicModel string, channelID int, now int6
 			return nil, fmt.Errorf("%w: %s", ErrPricingCostInvalid, err)
 		}
 		offer.InputCost, offer.OutputCost, offer.CacheReadCost = input, output, cache
+		for _, term := range view.VerifiedGroups {
+			if media := view.MediaPricing[term.Group]; media.Image || media.Video {
+				return nil, fmt.Errorf("%w: media specifications require separate verification", ErrPricingCostInvalid)
+			}
+		}
 		if view.Prices[0].BillingExpr != "" && singleTokenPriceTierExpr.FindStringSubmatch(strings.TrimSpace(view.Prices[0].BillingExpr)) == nil {
 			// This legacy proposal can publish only input/output. The full rate
 			// card remains available for audit and request-cost estimation.
