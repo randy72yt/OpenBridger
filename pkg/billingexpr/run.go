@@ -114,11 +114,11 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, params TokenP
 			}
 			return strings.Contains(fmt.Sprint(source), substr)
 		},
-		"hour":    func(tz string) int { return timeInZone(tz).Hour() },
-		"minute":  func(tz string) int { return timeInZone(tz).Minute() },
-		"weekday": func(tz string) int { return int(timeInZone(tz).Weekday()) },
-		"month":   func(tz string) int { return int(timeInZone(tz).Month()) },
-		"day":     func(tz string) int { return timeInZone(tz).Day() },
+		"hour":    func(tz string) int { return timeInZone(request.EvaluatedAt, tz).Hour() },
+		"minute":  func(tz string) int { return timeInZone(request.EvaluatedAt, tz).Minute() },
+		"weekday": func(tz string) int { return int(timeInZone(request.EvaluatedAt, tz).Weekday()) },
+		"month":   func(tz string) int { return int(timeInZone(request.EvaluatedAt, tz).Month()) },
+		"day":     func(tz string) int { return timeInZone(request.EvaluatedAt, tz).Day() },
 		"max":     math.Max,
 		"min":     math.Min,
 		"abs":     math.Abs,
@@ -137,16 +137,19 @@ func runProgram(prog *vm.Program, requestRules []RequestRuleTrace, params TokenP
 	return f, trace, nil
 }
 
-func timeInZone(tz string) time.Time {
+func timeInZone(at time.Time, tz string) time.Time {
+	if at.IsZero() {
+		at = time.Now()
+	}
 	tz = strings.TrimSpace(tz)
 	if tz == "" {
-		return time.Now().UTC()
+		return at.UTC()
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
-		return time.Now().UTC()
+		return at.UTC()
 	}
-	return time.Now().In(loc)
+	return at.In(loc)
 }
 
 func normalizeHeaders(headers map[string]string) map[string]string {

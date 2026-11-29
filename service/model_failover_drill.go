@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -16,6 +17,7 @@ import (
 // A drill is read-only. The order is supplied by the operator and belongs to
 // this public model. It never changes the gateway's active routing decisions.
 type ModelFailoverDrill struct {
+	EvaluatedAt          time.Time `json:"evaluated_at"`
 	PublicModel          string    `json:"public_model"`
 	ModelVersion         string    `json:"model_version"`
 	SalesGroup           string    `json:"sales_group"`
@@ -104,7 +106,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	if err != nil {
 		return out, err
 	}
-	facts := billingexpr.RequestInput{Body: req}
+	facts := billingexpr.RequestInput{Body: req, EvaluatedAt: input.EvaluatedAt}
 	claude := input.Usage.UsageSemantic == "anthropic"
 	amount, _, err := billingexpr.RunExprWithRequest(expr, BuildTieredTokenParams(&input.Usage, claude, billingexpr.UsedVars(expr)), facts)
 	if err != nil || !validPriceNumber(amount) {

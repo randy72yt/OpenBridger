@@ -3,6 +3,7 @@ package billingexpr_test
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -1061,5 +1062,19 @@ func BenchmarkExprRunCached(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		billingexpr.RunExpr(benchComplexExpr, params)
+	}
+}
+
+func TestReplayUsesOriginalTimeZoneAndTier(t *testing.T) {
+	at := time.Date(2026, 11, 28, 2, 0, 0, 0, time.UTC)
+	expr := `weekday("America/Los_Angeles")==5 && hour("UTC")==2 ? tier("peak",p*3) : tier("off_peak",p)`
+	for _, tc := range []struct {
+		at   time.Time
+		want float64
+	}{{at, 3}, {at.Add(24 * time.Hour), 1}} {
+		got, _, err := billingexpr.RunExprWithRequest(expr, billingexpr.TokenParams{P: 1}, billingexpr.RequestInput{EvaluatedAt: tc.at})
+		if err != nil || got != tc.want {
+			t.Fatalf("cost=%v, wanted=%v, error=%v", got, tc.want, err)
+		}
 	}
 }
