@@ -686,6 +686,10 @@ func TestTextRelayRealRedisBalanceMatchesDatabase(t *testing.T) {
 	}
 	probe := redis.NewClient(&redis.Options{Addr: addr})
 	t.Cleanup(func() { _ = probe.Close() })
+	// The fixture writes user and token cache keys. Use a dedicated, empty test database.
+	size, err := probe.DBSize(context.Background()).Result()
+	require.NoError(t, err)
+	require.Zero(t, size, "TEST_REDIS_ADDR must point to a dedicated empty Redis database")
 	info, err := probe.Info(context.Background(), "server").Result()
 	require.NoError(t, err)
 	for _, line := range strings.Split(info, "\n") {
