@@ -614,8 +614,11 @@ func normalizedUpstreamTokenCosts(item upstreamPriceItem) (float64, float64, flo
 	if item.Currency != "" && !strings.EqualFold(strings.TrimSpace(item.Currency), "USD") {
 		return 0, 0, 0, errors.New("supplier currency requires evidenced conversion to USD")
 	}
+	if item.QuotaType == 1 {
+		return 0, 0, 0, errors.New("fixed-price model is not token-priced")
+	}
 	if item.QuotaType != 0 {
-		return 0, 0, 0, errors.New("fixed-price or unknown mode is not token-priced")
+		return 0, 0, 0, errors.New("unknown supplier billing mode")
 	}
 	if item.BillingMode == billing_setting.BillingModeTieredExpr {
 		if strings.TrimSpace(item.BillingExpr) == "" {
