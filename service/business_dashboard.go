@@ -247,7 +247,12 @@ func ComputeBusinessDashboard(
 		PaymentProvider string  `gorm:"column:payment_provider"`
 		CompleteTime    int64   `gorm:"column:complete_time"`
 	}
+	// Subscription checkout also writes a TopUp with the same trade number.
+	// Use the subscription order for both external and wallet-funded purchases.
+	subscriptionTrades := db.Model(&model.SubscriptionOrder{}).Select("trade_no").
+		Where("trade_no IS NOT NULL AND trade_no <> ''")
 	if err := db.Model(&model.TopUp{}).
+		Where("trade_no IS NULL OR trade_no NOT IN (?)", subscriptionTrades).
 		Select("user_id, amount, money, credit_quota, payment_method, payment_provider, complete_time").
 		Where("status = ? AND complete_time >= ? AND complete_time <= ?", common.TopUpStatusSuccess, startTimestamp, endTimestamp).
 		Find(&topUpRows).Error; err != nil {

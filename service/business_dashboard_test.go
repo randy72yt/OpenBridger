@@ -79,6 +79,11 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 		{UserId: 102, Amount: 10, Money: 72, CreditQuota: 5000000, TradeNo: "t_epay_1", PaymentMethod: "alipay", PaymentProvider: "epay", CompleteTime: day2, Status: common.TopUpStatusSuccess},
 		{UserId: 103, Amount: 99, Money: 99, CreditQuota: 49500000, TradeNo: "t_pending_1", PaymentMethod: "stripe", PaymentProvider: "stripe", CompleteTime: day2, Status: "pending"},
 	}
+	// The wallet ledger mirrors paid subscriptions and wallet-funded purchases.
+	// Neither mirror represents an additional incoming payment.
+	topUps = append(topUps,
+		model.TopUp{UserId: 102, Money: 15, TradeNo: "sub_waffo_1", PaymentMethod: "waffo", CompleteTime: day2, Status: common.TopUpStatusSuccess},
+		model.TopUp{UserId: 101, Money: 15, TradeNo: "sub_bal_1", PaymentMethod: "balance", CompleteTime: day2, Status: common.TopUpStatusSuccess})
 	for i := range topUps {
 		require.NoError(t, db.Create(&topUps[i]).Error)
 	}
