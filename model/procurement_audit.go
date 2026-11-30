@@ -113,9 +113,9 @@ func PutSupplierCatalog(channel int, key string, expires int64, payload any) err
 }
 
 type SupplierLedgerCursor struct {
-	ChannelID int    `gorm:"primaryKey;autoIncrement:false"`
-	KeyRef    string `gorm:"primaryKey;type:char(64)"`
-	Through   int64
+	ChannelID int    `gorm:"primaryKey;autoIncrement:false" json:"channel_id"`
+	KeyRef    string `gorm:"primaryKey;type:char(64)" json:"key_ref"`
+	Through   int64  `json:"through"`
 }
 
 func AdvanceSupplierLedgerCursor(ctx context.Context, channel int, key string, until int64) error {

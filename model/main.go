@@ -367,7 +367,7 @@ func migrateDB() error {
 		&SystemTask{},
 		&SystemTaskLock{},
 		&UpstreamModelOffer{},
-		&UpstreamCostSnapshot{}, &SupplierCatalog{}, &SupplierCharge{}, &SupplierChargeSettlement{}, &SupplierScope{}, &SupplierLedgerCursor{},
+		&UpstreamCostSnapshot{}, &SupplierCatalog{}, &SupplierCharge{}, &SupplierChargeSettlement{}, &SupplierScope{}, &SupplierLedgerCursor{}, &SupplierExposure{}, &SupplierReservation{}, &SupplierStatement{},
 		&ModelPricePolicy{},
 		&ModelPriceProposal{},
 		&PricingSyncRun{},

@@ -535,6 +535,7 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 	reqId := common.GetContextKeyString(c, common.RequestIdKey)
 	if reqId == "" {
 		reqId = common.NewRequestId()
+		c.Set(common.RequestIdKey, reqId)
 	}
 	reasoningEffort := reasoningEffortFromRequest(request)
 	originModelName := common.GetContextKeyString(c, constant.ContextKeyOriginalModel)

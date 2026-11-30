@@ -69,6 +69,10 @@ const sourceLabels: Record<string, string> = {
 }
 
 const reasons: Record<string, string> = {
+  outstanding_budget_exhausted: 'Unreconciled purchase limit reached',
+  outstanding_terms_unverified: 'Unverified outstanding purchase budget',
+  outstanding_budget_unavailable: 'Purchase reservation unavailable',
+  statement_only_evidence: 'Display evidence only',
   usage_bound_unverified: 'Supplier usage limit unverified',
   purchase_ceiling_exceeded: 'Purchase cost exceeds approved ceiling',
   outside_group: 'Channel unavailable for this group',

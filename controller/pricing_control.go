@@ -128,6 +128,9 @@ func GetSupplierCharges(c *gin.Context) {
 		offset = 0
 	}
 	query := model.DB.Where("channel_id = ?", channel)
+	if ref := c.Query("key_ref"); ref != "" {
+		query = query.Where("key_ref = ?", ref)
+	}
 	if name := c.Query("upstream_model"); name != "" {
 		query = query.Where("upstream_model = ?", name)
 	}

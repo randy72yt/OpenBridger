@@ -262,6 +262,10 @@ export const channelFormSchema = z
       .optional()
       .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
     http_protocol: z.enum(['auto', 'http1']).optional(),
+    supplier_ledger_source: z
+      .enum(['auto', 'token_api', 'krill_web'])
+      .optional(),
+    pricing_endpoint: z.string().optional(),
     http2_connection_shards: z.number().int().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -481,6 +485,8 @@ export function transformChannelToFormDefaults(
     force_format: false,
     thinking_to_content: false,
     proxy: '',
+    supplier_ledger_source: 'auto' as 'auto' | 'token_api' | 'krill_web',
+    pricing_endpoint: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     pass_through_body_enabled: false,
@@ -499,6 +505,12 @@ export function transformChannelToFormDefaults(
         task_plugin_key: parsed.task_plugin_key || '',
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
+        supplier_ledger_source: ['krill_web', 'token_api'].includes(
+          parsed.supplier_ledger_source
+        )
+          ? parsed.supplier_ledger_source
+          : 'auto',
+        pricing_endpoint: parsed.pricing_endpoint || '',
         proxy: parsed.proxy || '',
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
@@ -624,6 +636,15 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     system_prompt_override: formData.system_prompt_override || false,
   }
 
+  if (
+    formData.supplier_ledger_source &&
+    formData.supplier_ledger_source !== 'auto'
+  ) {
+    settingObj.supplier_ledger_source = formData.supplier_ledger_source
+  }
+  if (formData.pricing_endpoint) {
+    settingObj.pricing_endpoint = formData.pricing_endpoint
+  }
   const protocol = normalizeHttpProtocol(formData.http_protocol)
   const shards =
     protocol === HTTP_PROTOCOL_HTTP1

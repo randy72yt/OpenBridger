@@ -46,6 +46,8 @@ type ModelFailoverDrill struct {
 // PurchaseScenario binds a route-specific usage projection and realized purchasing
 // power to its evidence. The ceiling is the approved maximum for this profile.
 type PurchaseScenario struct {
+	MaxOutstandingUSD   decimal.Decimal `json:"max_outstanding_usd"`
+	USDPerSupplierQuota decimal.Decimal `json:"usd_per_supplier_quota"`
 	// Documented bounds must include upstream-added input, caches and billable
 	// output (including reasoning) across the entire approved request class.
 	MaxBilledInputTokens  int              `json:"max_billed_input_tokens,omitempty"`
@@ -288,7 +290,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			}
 			verifiedChannel = channel
 			name, _, mappingErr := model.ResolveChannelModel(input.PublicModel, channel.GetModelMapping())
-			if channel.Status != common.ChannelStatusEnabled {
+			if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+				a.Blocker = "statement_only_evidence"
+			} else if channel.Status != common.ChannelStatusEnabled {
 				a.Blocker = "channel_disabled"
 			} else if mappingErr != nil || name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
 				a.Blocker = "mapping_or_key_unverified"

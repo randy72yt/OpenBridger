@@ -29,6 +29,8 @@ type ChannelSettings struct {
 	// "/api/ratio_config" are resolved against the channel base URL host.
 	// Empty means the default "/api/pricing".
 	PricingEndpoint string `json:"pricing_endpoint,omitempty"`
+	// Empty uses the native usage API when a procurement catalog exists.
+	SupplierLedgerSource string `json:"supplier_ledger_source,omitempty"`
 }
 
 const (
@@ -41,6 +43,11 @@ const (
 func (s *ChannelSettings) ValidateHTTPTransport() error {
 	if s == nil {
 		return nil
+	}
+	switch s.SupplierLedgerSource {
+	case "", "token_api", "krill_web":
+	default:
+		return fmt.Errorf("invalid supplier_ledger_source: %s", s.SupplierLedgerSource)
 	}
 	protocol := strings.ToLower(strings.TrimSpace(s.HTTPProtocol))
 	switch protocol {

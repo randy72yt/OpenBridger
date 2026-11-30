@@ -268,6 +268,9 @@ func upstreamUsageLogEndpoint(channel *model.Channel, baseURL *url.URL) (*url.UR
 		return nil, fmt.Errorf("invalid usage log endpoint %q: %w", endpoint, err)
 	}
 	if parsed.IsAbs() {
+		if parsed.User != nil || !strings.EqualFold(parsed.Host, baseURL.Host) || !strings.EqualFold(parsed.Scheme, baseURL.Scheme) {
+			return nil, errors.New("usage log endpoint must use the channel origin")
+		}
 		return parsed, nil
 	}
 	if !strings.HasPrefix(endpoint, "/") {
@@ -322,6 +325,9 @@ type upstreamUsageLogClient struct {
 }
 
 func newUpstreamUsageLogClient(ctx context.Context, channel *model.Channel) (*upstreamUsageLogClient, error) {
+	if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+		return nil, errors.New("browser statements do not certify per-request billing")
+	}
 	baseURL, err := url.Parse(strings.TrimSpace(channel.GetBaseURL()))
 	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
 		return nil, errors.New("channel has no valid upstream base URL")
@@ -476,16 +482,20 @@ func (c *upstreamUsageLogClient) fetchPageOnce(page int, since, until int64, mod
 	if err != nil {
 		return nil, 0, err
 	}
+	c.identifyRows(rows)
+	return rows, 0, nil
+}
+
+func (c *upstreamUsageLogClient) identifyRows(rows []upstreamUsageLogRecord) {
 	keyRef := supplierKeyRef(c.key)
 	host := strings.ToLower(c.endpoint.Hostname())
-	dddaiTokenLog := (host == "dddai.dev" || host == "api.dddai.dev") && strings.TrimSuffix(c.endpoint.Path, "/") == defaultUpstreamUsageLogPath
+	positionalIDs := (host == "dddai.dev" || host == "api.dddai.dev" || host == "kuaipao.ai") && strings.TrimSuffix(c.endpoint.Path, "/") == defaultUpstreamUsageLogPath
 	for i := range rows {
 		rows[i].KeyRef = keyRef
-		if dddaiTokenLog {
+		if positionalIDs {
 			rows[i].ID = supplierRequestLineID(rows[i].RequestID)
 		}
 	}
-	return rows, 0, nil
 }
 
 // The supplier's user-facing log uses a position in the current result set.
@@ -993,6 +1003,9 @@ func RunPricingCalibration(ctx context.Context, channelIDs []int, trigger string
 	failures := make([]string, 0)
 	for i := range channels {
 		channel := channels[i]
+		if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+			continue
+		}
 		channelResult := PricingCalibrationChannelResult{ChannelID: channel.Id, ChannelName: channel.Name}
 		offers, offerErr := calibrationOffersByUpstreamModel(channel.Id, now)
 		if offerErr != nil {

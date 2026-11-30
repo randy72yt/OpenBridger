@@ -4207,6 +4207,54 @@ export function ChannelMutateDrawer({
 
                             <FormField
                               control={form.control}
+                              name='supplier_ledger_source'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>
+                                    {t('Supplier billing source')}
+                                  </FormLabel>
+                                  <Select
+                                    items={[
+                                      { value: 'auto', label: t('Auto') },
+                                      {
+                                        value: 'token_api',
+                                        label: t('Token usage API'),
+                                      },
+                                      {
+                                        value: 'krill_web',
+                                        label: t('Krill billing page'),
+                                      },
+                                    ]}
+                                    value={field.value ?? 'auto'}
+                                    onValueChange={(value) =>
+                                      field.onChange(value ?? 'auto')
+                                    }
+                                  >
+                                    <FormControl>
+                                      <SelectTrigger>
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                    </FormControl>
+                                    <SelectContent alignItemWithTrigger={false}>
+                                      <SelectGroup>
+                                        <SelectItem value='auto'>
+                                          {t('Auto')}
+                                        </SelectItem>
+                                        <SelectItem value='token_api'>
+                                          {t('Token usage API')}
+                                        </SelectItem>
+                                        <SelectItem value='krill_web'>
+                                          {t('Krill billing page')}
+                                        </SelectItem>
+                                      </SelectGroup>
+                                    </SelectContent>
+                                  </Select>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                            <FormField
+                              control={form.control}
                               name='http_protocol'
                               render={({ field }) => (
                                 <FormItem>

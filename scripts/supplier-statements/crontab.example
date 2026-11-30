@@ -1,0 +1,3 @@
+# Local deployment example. The profile is owned by the collector OS account.
+# The output directory is shared read-only with OB as OB_SUPPLIER_STATEMENTS_DIR.
+17 1 * * * /usr/bin/flock -n /var/lib/ob-collector/krill.lock /usr/bin/node /opt/openbridger/scripts/supplier-statements/krill.cjs /var/lib/ob-collector/chrome 3 'KEY_PREFIX (KEY_NAME)' /var/lib/ob-collector/statements

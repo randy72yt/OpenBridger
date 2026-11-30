@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -320,6 +321,8 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		ranked.UpstreamAccepted = false
 		expr := "tier(\"standard\", p * 1.2 + c * 7.2 + cr * 0.12)"
 		for _, c := range ranked.Candidates {
+			c.Purchase.MaxOutstandingUSD = decimal.NewFromInt(1)
+			c.Purchase.USDPerSupplierQuota = decimal.RequireFromString("0.000001")
 			c.Purchase.MaxBilledInputTokens = 5000
 			c.Purchase.MaxBilledOutputTokens = 32
 			c.Purchase.UsageLimitEvidence = "fixture supplier limits including added input"
@@ -374,7 +377,7 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		require.NoError(t, LoadCostRoutes(f))
 		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"audit-luna","messages":[{"role":"user","content":"four"}],"max_tokens":32}`))
-		info := &relaycommon.RelayInfo{OriginModelName: modelName, UsingGroup: "default", UserGroup: "default", BillingSource: "wallet", BillingRequestInput: &billingexpr.RequestInput{}, TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprHash: profile.RetailExprHash, GroupRatio: 1}}
+		info := &relaycommon.RelayInfo{RequestId: "budget-fixture", OriginModelName: modelName, UsingGroup: "default", UserGroup: "default", BillingSource: "wallet", BillingRequestInput: &billingexpr.RequestInput{}, TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprHash: profile.RetailExprHash, GroupRatio: 1}}
 		ch, on, err := EvaluateCostRoute(ctx, info)
 		require.NoError(t, err)
 		require.True(t, on)
@@ -897,4 +900,23 @@ func TestOutboundLedgerDetectsOnlyScopedMissingInvoices(t *testing.T) {
 	n, err := supplierRequestsWithoutInvoices(context.Background(), channel, key, 10, 30)
 	require.NoError(t, err)
 	require.EqualValues(t, 2, n)
+}
+
+func TestStableSupplierInvoiceReferences(t *testing.T) {
+	for _, host := range []string{"kuaipao.ai", "dddai.dev", "api.dddai.dev", "example.test"} {
+		t.Run(host, func(t *testing.T) {
+			c := upstreamUsageLogClient{endpoint: &url.URL{Scheme: "https", Host: host, Path: defaultUpstreamUsageLogPath}, key: "test"}
+			rows := []upstreamUsageLogRecord{{ID: 1, RequestID: "a"}, {ID: 1, RequestID: "b"}, {ID: 88, RequestID: "a"}, {ID: 3}}
+			c.identifyRows(rows)
+			if host == "example.test" {
+				require.EqualValues(t, 1, rows[0].ID)
+				require.EqualValues(t, 88, rows[2].ID)
+				return
+			}
+			require.Positive(t, rows[0].ID)
+			require.NotEqual(t, rows[0].ID, rows[1].ID)
+			require.Equal(t, rows[0].ID, rows[2].ID)
+			require.Zero(t, rows[3].ID)
+		})
+	}
 }

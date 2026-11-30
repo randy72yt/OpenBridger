@@ -76,6 +76,10 @@ func (cfg *CostRoutePolicy) validate() error {
 	if cfg.Version == "" || (cfg.Mode != "active" && cfg.Mode != "shadow") || cfg.ExpiresAt <= 0 || len(cfg.Profiles) == 0 || len(cfg.Profiles) > 256 {
 		return errors.New("missing cost routing version, mode, expiry or profiles")
 	}
+	limits := map[struct {
+		model   string
+		channel int
+	}]int64{}
 	for i, p := range cfg.Profiles {
 		switch {
 		case p.PublicModel == "" || p.ModelVersion == "" || p.UserGroup == "" || p.SalesGroup == "":
@@ -105,6 +109,20 @@ func (cfg *CostRoutePolicy) validate() error {
 			if v.ChannelID <= 0 || seen[v.ChannelID] || len(v.KeyRef) != 64 || v.InvoiceLineID <= 0 || v.Purchase == nil || len(v.Purchase.CatalogDigest) != 64 || len(v.RouteDigest) != 64 || v.ModelVersion != p.ModelVersion || v.UpstreamModel == "" {
 				return fmt.Errorf("invalid cost routing candidate for %q", p.PublicModel)
 			}
+			if cfg.Mode == "active" && !(v.Purchase.MaxOutstandingUSD.IsZero() && v.Purchase.USDPerSupplierQuota.IsZero()) {
+				limit, ok := budgetNano(v.Purchase.MaxOutstandingUSD, false)
+				if !ok || !boundedQuoteNumber(v.Purchase.USDPerSupplierQuota) || !v.Purchase.USDPerSupplierQuota.IsPositive() {
+					return fmt.Errorf("missing outstanding budget or supplier quota conversion in profile %d", i)
+				}
+				key := struct {
+					model   string
+					channel int
+				}{p.PublicModel, v.ChannelID}
+				if old, found := limits[key]; found && old != limit {
+					return fmt.Errorf("inconsistent model/channel outstanding budget in profile %d", i)
+				}
+				limits[key] = limit
+			}
 			seen[v.ChannelID] = true
 		}
 	}
@@ -116,6 +134,7 @@ type CostRouteDecision struct {
 	Attempts         []int `json:"prior_attempts,omitempty"`
 	healthKey        routeHealthKey
 	startedAt        time.Time
+	reservationID    string
 	retryRejected429 bool
 	Version          string            `json:"version"`
 	Mode             string            `json:"mode"`
@@ -312,6 +331,25 @@ func EvaluateCostRoute(ctx *gin.Context, info *relaycommon.RelayInfo) (*model.Ch
 			a.Blocker = "route_cooling_down"
 			continue
 		}
+		if active {
+			candidate := slices.IndexFunc(profile.Candidates, func(v DrillCandidate) bool { return v.ChannelID == ch.Id })
+			if candidate < 0 || a.BoundUSD == nil {
+				return block("usage_bound_unverified")
+			}
+			if profile.Candidates[candidate].Purchase.MaxOutstandingUSD.IsZero() {
+				a.Blocker = "outstanding_terms_unverified"
+				continue
+			}
+			hold, err := reserveCostAttempt(info, ch.Id, profile.Candidates[candidate], *a.BoundUSD)
+			if errors.Is(err, model.ErrSupplierBudget) {
+				a.Blocker = "outstanding_budget_exhausted"
+				continue
+			}
+			if err != nil {
+				return block("outstanding_budget_unavailable")
+			}
+			decision.reservationID = hold
+		}
 		decision.healthKey = key
 		decision.startedAt = startedAt
 		decision.retryRejected429 = a.RetryRejected429
@@ -452,6 +490,9 @@ func RecordCostRouteOutcome(c *gin.Context, success bool, status int) {
 	d, _ := v.(*CostRouteDecision)
 	if d == nil || d.Mode != "active" || d.SelectedChannel == 0 {
 		return
+	}
+	if !success && CostRouteRetrySafe(c) {
+		ReleaseUndispatchedCostRoute(c)
 	}
 	if success || status == 429 || status >= 500 || c.GetBool("cost_route_dial_failed") {
 		purchaseHealth.record(d.healthKey, success, d.startedAt, time.Now())

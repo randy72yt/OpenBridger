@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -25,7 +26,7 @@ func (supplierLedgerHandler) Enabled() bool {
 func (supplierLedgerHandler) Interval() time.Duration { return 6 * time.Hour }
 func (supplierLedgerHandler) NewPayload() any         { return map[string]bool{"scheduled": true} }
 func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	// Only channels explicitly participating in price collection are polled.
+	// Include configured statement sources even before their first pricing snapshot.
 	var ids []int
 	err := model.DB.WithContext(ctx).Model(&model.SupplierCatalog{}).Distinct("channel_id").Pluck("channel_id", &ids).Error
 	var failures []error
@@ -33,6 +34,16 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	var unmatched, unbilled int64
 	if err != nil {
 		failures = append(failures, err)
+	}
+	var configured []model.Channel
+	if err := model.DB.WithContext(ctx).Select("id", "setting").Where("status = ? AND setting LIKE ?", common.ChannelStatusEnabled, "%supplier_ledger_source%").Find(&configured).Error; err != nil {
+		failures = append(failures, err)
+	}
+	for _, ch := range configured {
+		source := ch.GetSetting().SupplierLedgerSource
+		if (source == "krill_web" || source == "token_api") && !slices.Contains(ids, ch.Id) {
+			ids = append(ids, ch.Id)
+		}
 	}
 	for _, id := range ids {
 		if ctx.Err() != nil {
@@ -47,6 +58,14 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		if channel.Status != common.ChannelStatusEnabled {
 			continue
 		}
+		if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+			if err := collectBrowserStatement(ctx, id); err != nil {
+				failures = append(failures, err)
+			} else {
+				completed++
+			}
+			continue
+		}
 		// Only collect credentials actually used for the configured channel.
 		for _, key := range enabledSupplierKeys(channel) {
 			copy := *channel
@@ -55,12 +74,17 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 			pass, err := collectSupplierLedger(ctx, &copy, common.GetTimestamp())
 			if err != nil {
 				failures = append(failures, fmt.Errorf("channel %d: %w", id, err))
-			} else if pass.Completed {
+			}
+			if pass.Completed {
 				completed++
 				unmatched += pass.Unmatched
 				unbilled += pass.Unbilled
 			}
 		}
+	}
+	var overdue int64
+	if err := model.DB.WithContext(ctx).Model(&model.SupplierReservation{}).Where("state = ? AND created_at < ?", "pending", common.GetTimestamp()-24*3600).Count(&overdue).Error; err != nil {
+		failures = append(failures, err)
 	}
 	state := model.SystemTaskStatusSucceeded
 	message := ""
@@ -68,12 +92,12 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		state = model.SystemTaskStatusFailed
 		message = err.Error()
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "unmatched_invoice_lines": unmatched, "ob_requests_without_invoice": unbilled}, message); err != nil {
+	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "overdue_reservations": overdue, "unmatched_invoice_lines": unmatched, "ob_requests_without_invoice": unbilled}, message); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 		return
 	}
-	if (state == model.SystemTaskStatusFailed || unmatched > 0 || unbilled > 0) && ctx.Err() == nil {
-		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。等待入账后，%d 条上游账单有身份、版本或用量差异，另有 %d 条已确认 Key 的 OB 消费缺上游账单。", unmatched, unbilled))
+	if (state == model.SystemTaskStatusFailed || unmatched > 0 || unbilled > 0 || overdue > 0) && ctx.Err() == nil {
+		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。等待入账后，%d 条上游账单有身份、版本或用量差异，另有 %d 条已确认 Key 的 OB 消费缺上游账单，%d 笔采购预留超过一天。", unmatched, unbilled, overdue))
 	}
 }
 func init() { RegisterSystemTaskHandler(supplierLedgerHandler{}) }
@@ -156,11 +180,17 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (s
 	if err != nil {
 		return pass, err
 	}
+	// A verified overrun freezes the affected model. It must not prevent the
+	// channel's complete invoice window from advancing for its other models.
+	reviewErr := ReconcileSupplierReservations(ctx, ch.Id, key)
+	if reviewErr != nil && !errors.Is(reviewErr, errSupplierCostOverrun) {
+		return pass, reviewErr
+	}
 	if err = model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, now); err != nil {
 		return pass, err
 	}
 	pass.Completed = true
-	return pass, nil
+	return pass, reviewErr
 }
 
 // Preserve every raw pricing field, including unknown media specifications.
