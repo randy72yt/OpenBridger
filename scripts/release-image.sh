@@ -131,7 +131,7 @@ main() {
   command -v gzip >/dev/null 2>&1 || die "找不到 gzip。"
   command -v ssh >/dev/null 2>&1 || die "找不到 ssh。"
 
-  docker info >/dev/null 2>&1 || die "Docker daemon 未运行。打开 Docker Desktop 后再试。"
+  docker info --format '{{.OSType}}' >/dev/null || die "当前发布进程无法访问 Docker API，请按上方错误检查 Docker Desktop 状态或套接字访问权限。"
   docker buildx version >/dev/null 2>&1 || die "docker buildx 不可用。"
   if ! docker buildx ls 2>/dev/null | grep -q 'linux/amd64'; then
     die "docker buildx 未提供 linux/amd64。生产镜像必须是 linux/amd64，已中止。"
