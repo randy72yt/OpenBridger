@@ -125,6 +125,17 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 		Enabled:            true,
 	}
 	require.NoError(t, db.Create(&offer).Error)
+	// Neither missing procurement evidence nor an expired quote resolves
+	// the cost of the second model.
+	unverified := offer
+	unverified.ID, unverified.ChannelID = 0, 2
+	unverified.UpstreamModel, unverified.PublicModel = "custom-llm", "custom-llm"
+	unverified.UpstreamGroupRatio = nil
+	require.NoError(t, db.Create(&unverified).Error)
+	expired := unverified
+	expired.ID, expired.UpstreamModel = 0, "old-custom-llm"
+	expired.UpstreamGroupRatio, expired.ExpiresAt = &groupRatio, day1
+	require.NoError(t, db.Create(&expired).Error)
 
 	// Seed Consume Logs:
 	// 1) Channel 1, gpt-4o (costed): 1,000,000 prompt + 500,000 completion tokens
@@ -186,6 +197,8 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 
 	// Verify Daily Trend (2 UTC days)
 	require.Len(t, result.DailyTrend, 2)
+	assert.True(t, result.DailyTrend[0].HasCostEstimate)
+	assert.False(t, result.DailyTrend[1].HasCostEstimate)
 	assert.Equal(t, "2026-11-20", result.DailyTrend[0].Date)
 	assert.InDelta(t, 20.0, result.DailyTrend[0].CashRevenueUSD, 1e-4)
 	assert.InDelta(t, 5.0, result.DailyTrend[0].RedemptionUSD, 1e-4)

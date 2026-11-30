@@ -134,11 +134,15 @@ function buildFinancialTrendSpec(
       metric: labels.consumption,
       value: pt.consumption_usd,
     },
-    {
-      date: pt.date.slice(5),
-      metric: labels.cost,
-      value: pt.estimated_cost_usd,
-    },
+    ...(pt.has_cost_estimate === false
+      ? []
+      : [
+          {
+            date: pt.date.slice(5),
+            metric: labels.cost,
+            value: pt.estimated_cost_usd,
+          },
+        ]),
   ])
 
   return {
@@ -273,6 +277,7 @@ export function BusinessDashboard() {
 
   const kpiCards = useMemo<KpiCardItem[]>(() => {
     if (!summary) return []
+    const hasCostEstimate = modelMargins.some((row) => row.cost_covered)
     const marginText =
       summary.estimated_gross_margin_pct != null
         ? `${summary.estimated_gross_margin_pct.toFixed(1)}%`
@@ -309,7 +314,7 @@ export function BusinessDashboard() {
       {
         id: 'estimated-cost',
         title: t('business.kpi.estimatedCost'),
-        value: formatUSD(summary.estimated_cost_usd),
+        value: hasCostEstimate ? formatUSD(summary.estimated_cost_usd) : '—',
         subtitle: t('business.kpi.estimatedCostSub', {
           coverage: `${summary.cost_coverage_pct.toFixed(0)}%`,
           uncosted: formatUSD(summary.uncosted_consumption_usd),
@@ -320,7 +325,7 @@ export function BusinessDashboard() {
       {
         id: 'gross-profit',
         title: t('business.kpi.grossProfit'),
-        value: formatUSD(summary.estimated_gross_profit_usd),
+        value: hasCostEstimate ? formatUSD(summary.estimated_gross_profit_usd) : '—',
         subtitle: t('business.kpi.grossProfitSub'),
         icon: TrendingUp,
         tone: isNegativeMargin ? 'destructive' : 'success',
@@ -368,7 +373,7 @@ export function BusinessDashboard() {
         tone: 'chart-5',
       },
     ]
-  }, [summary, t])
+  }, [modelMargins, summary, t])
 
   const financialSpec = useMemo(
     () =>

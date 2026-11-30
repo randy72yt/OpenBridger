@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -60,6 +61,7 @@ type BusinessDailyPoint struct {
 	RedemptionUSD    float64 `json:"redemption_usd"`
 	ConsumptionUSD   float64 `json:"consumption_usd"`
 	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
+	HasCostEstimate  bool    `json:"has_cost_estimate"`
 	NewUsers         int64   `json:"new_users"`
 	PaidOrders       int64   `json:"paid_orders"`
 }
@@ -506,24 +508,43 @@ func ComputeBusinessDashboard(
 	offerMapKey := func(channelID int, modelName string) string {
 		return fmt.Sprintf("%d\x00%s", channelID, strings.ToLower(strings.TrimSpace(modelName)))
 	}
+	seenOffers := make(map[string]bool, len(activeOffers))
 	for i := range activeOffers {
 		offer := &activeOffers[i]
-		if offer.InputCost < 0 || offer.OutputCost < 0 ||
-			(offer.InputCost == 0 && offer.OutputCost == 0) {
+		key := offerMapKey(offer.ChannelID, offer.PublicModel)
+		if seenOffers[key] {
 			continue
 		}
-		key := offerMapKey(offer.ChannelID, offer.PublicModel)
-		if _, exists := offerUnitCostMap[key]; exists {
+		seenOffers[key] = true
+		if offer.ExpiresAt <= nowTs {
+			continue
+		}
+		if offer.SourceType == "new-api-pricing" {
+			verified, err := currentOfferWithDB(db, offer.PublicModel, offer.ChannelID, nowTs)
+			if errors.Is(err, ErrPricingCostInvalid) || errors.Is(err, ErrPricingOfferMissing) || errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			offer = verified
+		}
+		// This dashboard projects only input and output tokens. A tiered
+		// rate card needs per-request pricing before it can contribute.
+		if offer.ExpiresAt <= nowTs || offer.SourceType == "new-api-verified-complex" || offer.InputCost <= 0 || offer.OutputCost <= 0 {
 			continue
 		}
 		mult, _, usable := costMultiplierForOffer(offer, calibrations, nowTs)
 		if !usable || mult <= 0 {
-			mult = 1.0
+			continue
 		}
 		currencyDivisor := 1.0
-		if strings.EqualFold(strings.TrimSpace(offer.Currency), "CNY") ||
-			strings.EqualFold(strings.TrimSpace(offer.Currency), "RMB") {
+		switch strings.ToUpper(strings.TrimSpace(offer.Currency)) {
+		case "CNY", "RMB":
 			currencyDivisor = usdExchangeRate
+		case "USD":
+		default:
+			continue
 		}
 		offerUnitCostMap[key] = resolvedOfferUnitCost{
 			inputUSDPerMillion:  (offer.InputCost * mult) / currencyDivisor,
@@ -657,6 +678,7 @@ func ComputeBusinessDashboard(
 			pt.ConsumptionUSD += consUSD
 			sliceKey := offerMapKey(qRow.ChannelID, qRow.ModelName)
 			if ratio, ok := costPerDollarBySlice[sliceKey]; ok {
+				pt.HasCostEstimate = true
 				pt.EstimatedCostUSD += consUSD * ratio
 			}
 		}
@@ -685,6 +707,7 @@ func ComputeBusinessDashboard(
 			}
 			pt.ConsumptionUSD += float64(rl.Quota) / quotaPerUnit
 			if unitCost, ok := offerUnitCostMap[offerMapKey(rl.ChannelID, rl.ModelName)]; ok {
+				pt.HasCostEstimate = true
 				pt.EstimatedCostUSD += (float64(rl.PromptTokens)*unitCost.inputUSDPerMillion +
 					float64(rl.CompletionTokens)*unitCost.outputUSDPerMillion) / 1e6
 			}

@@ -216,6 +216,7 @@ export interface BusinessDailyPoint {
   cash_revenue_usd: number
   redemption_usd: number
   consumption_usd: number
+  has_cost_estimate?: boolean
   estimated_cost_usd: number
   new_users: number
   paid_orders: number
