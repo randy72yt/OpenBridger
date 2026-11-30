@@ -97,26 +97,30 @@ type DrillCandidate struct {
 	InvoiceLineID      int64             `json:"invoice_line_id"`
 }
 type DrillResult struct {
-	RetailExprHash  string            `json:"retail_expr_hash"`
-	GroupRatio      float64           `json:"group_ratio"`
-	Model           string            `json:"model"`
-	RetailVersion   string            `json:"retail_version"`
-	Quota           int               `json:"retail_quota"`
-	SelectedChannel int               `json:"selected_channel,omitempty"`
-	Outcome         string            `json:"outcome"`
-	Candidates      []DrillAssessment `json:"candidates"`
+	PrimaryChannelID int               `json:"primary_channel_id,omitempty"`
+	RetailExprHash   string            `json:"retail_expr_hash"`
+	GroupRatio       float64           `json:"group_ratio"`
+	Model            string            `json:"model"`
+	RetailVersion    string            `json:"retail_version"`
+	Quota            int               `json:"retail_quota"`
+	SelectedChannel  int               `json:"selected_channel,omitempty"`
+	Outcome          string            `json:"outcome"`
+	Candidates       []DrillAssessment `json:"candidates"`
 }
 type DrillAssessment struct {
-	RetryRejected429 bool             `json:"-"`
-	RouteDigest      string           `json:"route_digest,omitempty"`
-	TransportDigest  string           `json:"-"`
-	KeyRef           string           `json:"-"`
-	ChannelID        int              `json:"channel_id"`
-	UpstreamModel    string           `json:"upstream_model"`
-	CashCostUSD      *decimal.Decimal `json:"cash_cost_usd,omitempty"`
-	Estimate         SupplierEstimate `json:"estimate"`
-	Margin           *decimal.Decimal `json:"estimated_margin,omitempty"`
-	Blocker          string           `json:"blocker,omitempty"`
+	ProjectedProfitUSD *decimal.Decimal `json:"projected_profit_usd,omitempty"`
+	UserQuota          *int             `json:"estimated_user_quota,omitempty"`
+	QuotaDelta         *int             `json:"user_quota_delta_from_primary,omitempty"`
+	RetryRejected429   bool             `json:"-"`
+	RouteDigest        string           `json:"route_digest,omitempty"`
+	TransportDigest    string           `json:"-"`
+	KeyRef             string           `json:"-"`
+	ChannelID          int              `json:"channel_id"`
+	UpstreamModel      string           `json:"upstream_model"`
+	CashCostUSD        *decimal.Decimal `json:"cash_cost_usd,omitempty"`
+	Estimate           SupplierEstimate `json:"estimate"`
+	Margin             *decimal.Decimal `json:"estimated_margin,omitempty"`
+	Blocker            string           `json:"blocker,omitempty"`
 }
 
 func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
@@ -193,8 +197,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	if input.liveFacts != nil {
 		facts = *input.liveFacts
 	}
+	retailVars := billingexpr.UsedVars(expr)
 	claude := input.Usage.UsageSemantic == "anthropic"
-	amount, _, err := billingexpr.RunExprWithRequest(expr, BuildTieredTokenParams(&input.Usage, claude, billingexpr.UsedVars(expr)), facts)
+	amount, _, err := billingexpr.RunExprWithRequest(expr, BuildTieredTokenParams(&input.Usage, claude, retailVars), facts)
 	if err != nil || !validPriceNumber(amount) {
 		return out, errors.New("retail rule evaluation failed")
 	}
@@ -206,6 +211,8 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	out.RetailExprHash = billingexpr.ExprHashString(expr)
 	out.Quota = quota
 	out.RetailVersion = retail.Entries[0].Version
+	snap := billingexpr.BillingSnapshot{ExprString: expr, ExprHash: out.RetailExprHash, ExprVersion: billingexpr.ExprVersion(expr), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: ratio}
+	var primaryQuota *int
 	if input.Usage.PromptTokensDetails.CachedTokens > 0 && !slices.Contains(input.RequiredCapabilities, "cache_read") {
 		input.RequiredCapabilities = append(slices.Clone(input.RequiredCapabilities), "cache_read")
 	}
@@ -314,6 +321,14 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 					a.Blocker = "settlement_group_unverified"
 				} else {
 					a.Estimate = EstimateSupplierText(view, usage, usage.UsageSemantic == "anthropic", &facts)
+					// If cache reads affect retail pricing, require comparable cache
+					// evidence before displaying a per-route quota projection.
+					if input.Selection == CheapestVerified && (!retailVars["cr"] || lines[0].UsageCheck == "matched") {
+						a.UserQuota = projectedTextQuota(&snap, usage, facts)
+						if c.ChannelID == policy.PrimaryChannelID {
+							primaryQuota = a.UserQuota
+						}
+					}
 					a.assessEconomics(input, c, int64(policy.MinimumMarginBPS))
 				}
 			}
@@ -324,6 +339,13 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		out.Candidates = append(out.Candidates, a)
 	}
 	if input.Selection == CheapestVerified {
+		out.PrimaryChannelID = policy.PrimaryChannelID
+		for i := range out.Candidates {
+			c := &out.Candidates[i]
+			if primaryQuota != nil && c.UserQuota != nil {
+				c.QuotaDelta = common.GetPointer(*c.UserQuota - *primaryQuota)
+			}
+		}
 		// Stable ordering makes approved candidate order the tie breaker.
 		slices.SortStableFunc(out.Candidates, func(a, b DrillAssessment) int {
 			if a.Blocker != "" && b.Blocker != "" {
@@ -380,6 +402,10 @@ func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate Dr
 	if input.Selection == CheapestVerified || validRevenue {
 		a.CashCostUSD = &cost
 	}
+	if input.Selection == CheapestVerified && validRevenue {
+		profit := revenue.Sub(cost)
+		a.ProjectedProfitUSD = &profit
+	}
 	if cost.GreaterThan(risk) {
 		a.Blocker = "purchase_ceiling_exceeded"
 		return
@@ -394,4 +420,32 @@ func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate Dr
 	if gross.Mul(decimal.NewFromInt(10000)).LessThan(revenue.Mul(decimal.NewFromInt(floorBPS))) {
 		a.Blocker = "below_margin_floor"
 	}
+}
+
+// projectedTextQuota evaluates a candidate's own usage with OB's retail terms.
+// A verified zero charge differs from a missing or unusable usage projection.
+func projectedTextQuota(snap *billingexpr.BillingSnapshot, raw *dto.Usage, facts billingexpr.RequestInput) *int {
+	u := effectiveBillingUsage(raw)
+	if u == nil {
+		return nil
+	}
+	d := u.PromptTokensDetails
+	claude := u.UsageSemantic == dto.BillingUsageSemanticAnthropic
+	if u.PromptTokens < 0 || u.CompletionTokens < 0 || d.CachedTokens < 0 || d.CacheWriteTokens < 0 || d.CachedCreationTokens < 0 || u.ClaudeCacheCreation5mTokens < 0 || u.ClaudeCacheCreation1hTokens < 0 || (!claude && d.CachedTokens > u.PromptTokens) {
+		return nil
+	}
+	// These approvals cover text only. Media and tools have additional
+	// settlement paths, and a partial preview would understate the charge.
+	if d.AudioTokens != 0 || d.ImageTokens != 0 || u.CompletionTokenDetails.AudioTokens != 0 || u.CompletionTokenDetails.ImageTokens != 0 {
+		return nil
+	}
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 && !(claude && (d.CachedTokens > 0 || u.ClaudeCacheCreation5mTokens > 0 || u.ClaudeCacheCreation1hTokens > 0)) {
+		return nil
+	}
+	params := BuildTieredTokenParams(u, claude, billingexpr.UsedVars(snap.ExprString))
+	result, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, facts)
+	if err != nil || result.Clamp != nil || !validPriceNumber(result.ActualQuotaBeforeGroup) {
+		return nil
+	}
+	return &result.ActualQuotaAfterGroup
 }

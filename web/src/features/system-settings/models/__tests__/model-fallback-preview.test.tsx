@@ -50,13 +50,24 @@ describe('model fallback price preview', () => {
                 version: 'approval-1',
                 outcome: 'scenario_eligible',
                 selected_channel: 3,
+                primary_channel_id: 1,
                 candidates: [
                   {
                     channel_id: 3,
                     upstream_model: 'luna',
                     cash_cost_usd: '0.000003',
                     estimated_margin: '0.35',
+                    projected_profit_usd: '0.000009',
+                    estimated_user_quota: 38,
+                    user_quota_delta_from_primary: 2,
                     estimate: { cost_group: 'supplier-a' },
+                  },
+                  {
+                    channel_id: 1,
+                    upstream_model: 'luna',
+                    estimated_user_quota: 36,
+                    user_quota_delta_from_primary: 0,
+                    estimate: {},
                   },
                 ],
               },
@@ -183,6 +194,26 @@ describe('model fallback price preview', () => {
     expect(screen.getByText(/Selected channel #3/)).toBeInTheDocument()
     expect(screen.getByText('0.000003')).toBeInTheDocument()
     expect(screen.getByText('35.00%')).toBeInTheDocument()
+    const routes = within(
+      screen.getByRole('table', { name: 'Verified purchase routes' })
+    )
+    expect(
+      routes.getByRole('columnheader', {
+        name: 'Estimated user charge (OB quota)',
+      })
+    ).toBeInTheDocument()
+    expect(
+      routes.getByRole('columnheader', {
+        name: 'Change vs primary (OB quota) #1',
+      })
+    ).toBeInTheDocument()
+    expect(routes.getByRole('cell', { name: '38' })).toBeInTheDocument()
+    expect(routes.getByRole('cell', { name: '+2' })).toBeInTheDocument()
+    expect(routes.getByRole('cell', { name: '0' })).toBeInTheDocument()
+    expect(
+      routes.getAllByRole('cell', { name: 'Pending verification' })
+    ).toHaveLength(3)
+    expect(routes.getByRole('cell', { name: '0.000009' })).toBeInTheDocument()
     fireEvent.click(screen.getByText(/Verified purchase routes/))
     fireEvent.change(screen.getByLabelText('Sales group'), {
       target: { value: JSON.stringify(['campus']) },

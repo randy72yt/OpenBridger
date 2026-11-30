@@ -112,6 +112,7 @@ func (cfg *CostRoutePolicy) validate() error {
 }
 
 type CostRouteDecision struct {
+	PrimaryChannelID int   `json:"primary_channel_id,omitempty"`
 	Attempts         []int `json:"prior_attempts,omitempty"`
 	healthKey        routeHealthKey
 	startedAt        time.Time
@@ -266,6 +267,7 @@ func EvaluateCostRoute(ctx *gin.Context, info *relaycommon.RelayInfo) (*model.Ch
 		return block("evaluation_unavailable")
 	}
 	decision.RetailVersion = result.RetailVersion
+	decision.PrimaryChannelID = result.PrimaryChannelID
 	decision.Candidates = result.Candidates
 	if result.RetailVersion != profile.RetailVersion || result.GroupRatio != *profile.GroupRatio || result.RetailExprHash != profile.RetailExprHash {
 		return block("retail_version_changed")
@@ -361,6 +363,7 @@ func ApprovedCostRoutePreviews(name string) []CostProfilePreview {
 				row.Outcome = "retail_terms_changed"
 			default:
 				row.Outcome = result.Outcome
+				row.PrimaryChannelID = result.PrimaryChannelID
 				row.Candidates = result.Candidates
 				row.SelectedChannel = result.SelectedChannel
 				row.RetailVersion = result.RetailVersion

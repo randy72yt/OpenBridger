@@ -137,10 +137,14 @@ export function ModelFallbackPreviewCard({
                 mode: string
                 version: string
                 outcome: string
+                primary_channel_id?: number
                 selected_channel?: number
                 candidates?: {
                   channel_id: number
                   upstream_model: string
+                  projected_profit_usd?: string
+                  estimated_user_quota?: number
+                  user_quota_delta_from_primary?: number
                   cash_cost_usd?: string
                   estimated_margin?: string
                   estimate: { cost_group?: string }
@@ -336,7 +340,36 @@ export function ModelFallbackPreviewCard({
                     {
                       id: 'cost',
                       header: t('Estimated request cost (USD)'),
-                      cell: (row) => row.cash_cost_usd ?? '—',
+                      cell: (row) =>
+                        row.cash_cost_usd ?? t('Pending verification'),
+                    },
+                    {
+                      id: 'userQuota',
+                      header: t('Estimated user charge (OB quota)'),
+                      cell: (row) =>
+                        row.estimated_user_quota ?? t('Pending verification'),
+                    },
+                    {
+                      id: 'quotaDelta',
+                      header: route.primary_channel_id
+                        ? `${t('Change vs primary (OB quota)')} #${route.primary_channel_id}`
+                        : t('Change vs primary (OB quota)'),
+                      cell: (row) => {
+                        const delta = row.user_quota_delta_from_primary
+                        if (delta == null) return t('Pending verification')
+                        if (delta > 0) {
+                          return <strong>+{delta}</strong>
+                        }
+                        return delta
+                      },
+                    },
+                    {
+                      id: 'projectedProfit',
+                      header: t(
+                        'Estimated gross profit at revenue floor (USD)'
+                      ),
+                      cell: (row) =>
+                        row.projected_profit_usd ?? t('Pending verification'),
                     },
                     {
                       id: 'margin',
@@ -346,7 +379,7 @@ export function ModelFallbackPreviewCard({
                           ? `${(Number(row.estimated_margin) * 100).toFixed(
                               2
                             )}%`
-                          : '—',
+                          : t('Pending verification'),
                     },
                     {
                       id: 'blocker',

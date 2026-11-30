@@ -234,6 +234,26 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		require.Equal(t, second.Id, decision.SelectedChannel)
 		require.Equal(t, drilled.Quota, decision.Quota)
 		require.Equal(t, "0.0000553872", decision.Candidates[0].CashCostUSD.String())
+		require.Equal(t, channelID, decision.PrimaryChannelID)
+		require.Equal(t, &decision.Quota, decision.Candidates[0].UserQuota)
+		require.Equal(t, common.GetPointer(0), decision.Candidates[0].QuotaDelta)
+		require.True(t, revenue.Sub(*decision.Candidates[0].CashCostUSD).Equal(*decision.Candidates[0].ProjectedProfitUSD))
+		// A supplier can be cheaper for OB yet cost the user more.
+		ranked.Candidates[1].Purchase.Usage.CompletionTokens++
+		changed, err := PreviewFailoverDrill(ranked)
+		require.NoError(t, err)
+		require.Equal(t, second.Id, changed.SelectedChannel)
+		require.Positive(t, *changed.Candidates[0].QuotaDelta)
+		require.Equal(t, *changed.Candidates[0].UserQuota-*changed.Candidates[1].UserQuota, *changed.Candidates[0].QuotaDelta)
+		noPrimary := ranked
+		noPrimary.Candidates = ranked.Candidates[1:]
+		noPrimary.NetRevenueUSD = nil
+		unreferenced, err := PreviewFailoverDrill(noPrimary)
+		require.NoError(t, err)
+		require.NotNil(t, unreferenced.Candidates[0].UserQuota)
+		require.Nil(t, unreferenced.Candidates[0].QuotaDelta)
+		require.Nil(t, unreferenced.Candidates[0].ProjectedProfitUSD)
+		ranked.Candidates[1].Purchase.Usage.CompletionTokens--
 		for _, a := range decision.Candidates {
 			for i := range ranked.Candidates {
 				if ranked.Candidates[i].ChannelID == a.ChannelID {

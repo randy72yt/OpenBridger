@@ -4,6 +4,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,4 +53,21 @@ func TestSupplierChargeRoundingChangesWholeRequestCost(t *testing.T) {
 	v.Rounding = ""
 	_, ok := v.cashCost(decimal.Zero)
 	assert.False(t, ok)
+}
+
+func TestCandidateUserQuotaLuna(t *testing.T) {
+	const expr = `tier("standard", p * 0.12 + c * 0.72 + cr * 0.012)`
+	snap := billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), QuotaPerUnit: 500000, GroupRatio: 1}
+	for _, tc := range []struct{ prompt, cached, output, want int }{
+		{4400, 4224, 5, 38}, {3574, 3328, 5, 37}, {18, 0, 5, 3},
+		{7012, 4224, 18, 199}, {6186, 3328, 5, 193}, {2630, 0, 5, 160},
+		{7012, 4224, 5, 194}, {6186, 6016, 5, 48}, {2630, 2432, 5, 28},
+		{3568, 3328, 5, 36}, {6569, 3328, 5, 216}, {1, 0, 0, 0},
+	} {
+		u := dto.Usage{PromptTokens: tc.prompt, CompletionTokens: tc.output}
+		u.PromptTokensDetails.CachedTokens = tc.cached
+		q := projectedTextQuota(&snap, &u, billingexpr.RequestInput{})
+		require.Equal(t, &tc.want, q)
+	}
+	require.Nil(t, projectedTextQuota(&snap, &dto.Usage{}, billingexpr.RequestInput{}))
 }
