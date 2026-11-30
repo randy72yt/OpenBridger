@@ -319,7 +319,51 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		require.Zero(t, accepted.SelectedChannel)
 		ranked.UpstreamAccepted = false
 		expr := "tier(\"standard\", p * 1.2 + c * 7.2 + cr * 0.12)"
+		for _, c := range ranked.Candidates {
+			c.Purchase.MaxBilledInputTokens = 5000
+			c.Purchase.MaxBilledOutputTokens = 32
+			c.Purchase.UsageLimitEvidence = "fixture supplier limits including added input"
+			c.Purchase.CeilingUSD = decimal.RequireFromString("0.002")
+		}
+		ranked.NetRevenueUSD = common.GetPointer(decimal.RequireFromString("0.005"))
 		profile := CostRouteProfile{ModelFailoverDrill: ranked, MaxBodyBytes: 5000, MaxOutputTokens: 32, RetailVersion: decision.RetailVersion, RetailExprHash: billingexpr.ExprHashString(expr), GroupRatio: common.GetPointer(1.0)}
+		// A cache-hit invoice is still valid evidence for average cost, but it
+		// cannot justify a ceiling that is only affordable with that cache hit.
+		backupPurchase := ranked.Candidates[1].Purchase
+		backupPurchase.CeilingUSD = decimal.RequireFromString("0.00025")
+		bounded, err := PreviewFailoverDrill(profile.costDrill(time.Now()))
+		require.NoError(t, err)
+		require.Equal(t, channelID, bounded.SelectedChannel)
+		require.Equal(t, "purchase_ceiling_exceeded", bounded.Candidates[1].Blocker)
+		require.NotNil(t, bounded.Candidates[1].BoundUSD)
+		require.True(t, bounded.Candidates[1].CashCostUSD.LessThan(backupPurchase.CeilingUSD))
+		require.True(t, bounded.Candidates[1].BoundUSD.GreaterThan(backupPurchase.CeilingUSD))
+		backupPurchase.CeilingUSD = decimal.RequireFromString("0.002")
+		backupPurchase.UsageLimitEvidence = ""
+		unbounded, err := PreviewFailoverDrill(profile.costDrill(time.Now()))
+		require.NoError(t, err)
+		require.Equal(t, channelID, unbounded.SelectedChannel)
+		require.Equal(t, "usage_bound_unverified", unbounded.Candidates[1].Blocker)
+		require.Nil(t, unbounded.Candidates[1].BoundUSD)
+		backupPurchase.UsageLimitEvidence = "fixture supplier limits including added input"
+		// Anthropic input excludes cache reads. Together the counters must fit
+		// the documented total, including when only the invoice exceeds it.
+		anthropic := *backupPurchase
+		anthropic.Usage.UsageSemantic = dto.BillingUsageSemanticAnthropic
+		anthropic.MaxBilledInputTokens = 5000
+		prompt, cached, completion := 4000.0, 2000.0, 1.0
+		invoice := model.SupplierCharge{PromptTokens: &prompt, CacheReadTokens: &cached, CompletionTokens: &completion}
+		anthropic.Usage.PromptTokens = 1
+		anthropic.Usage.PromptTokensDetails.CachedTokens = 1
+		catalog, err := ReadSupplierCatalog(second.Id, ranked.Candidates[1].KeyRef, ranked.Candidates[1].UpstreamModel)
+		require.NoError(t, err)
+		require.Nil(t, anthropic.textCostBound(catalog, invoice, 32))
+		prompt = 1000
+		require.NotNil(t, anthropic.textCostBound(catalog, invoice, 32))
+		anthropic.Usage.PromptTokens = 4000
+		anthropic.Usage.PromptTokensDetails.CachedTokens = 2000
+		require.Nil(t, anthropic.textCostBound(catalog, invoice, 32))
+
 		cfg := CostRoutePolicy{Version: "test", Mode: "active", ExpiresAt: common.GetTimestamp() + 1000, Profiles: []CostRouteProfile{profile}}
 		f := filepath.Join(t.TempDir(), "cost.json")
 		b, err := common.Marshal(cfg)
@@ -518,6 +562,53 @@ func TestSupplierLedgerReplayAndIncompletePages(t *testing.T) {
 	assert.Nil(t, lines[0].Line.CacheReadTokens)
 }
 
+func TestPricingRefreshRetainsOnlyFreshBaselines(t *testing.T) {
+	truncate(t)
+	t.Setenv("PRICING_OFFER_SYNC_INTERVAL_MINUTES", "480")
+	t.Setenv("PRICING_OFFER_TTL_MINUTES", "")
+	const name = "cycle-test"
+	const first, second = 91061, 91062
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/pricing", r.URL.Path)
+		_, _ = w.Write([]byte(`{"success":true,"group_ratio":{"default":1},"data":[{"model_name":"cycle-test","model_ratio":1,"completion_ratio":1,"enable_groups":["default"]}]}`))
+	}))
+	defer good.Close()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
+	now := common.GetTimestamp()
+	for id, url := range map[int]string{first: good.URL, second: bad.URL} {
+		channel := model.Channel{Id: id, Key: "test", BaseURL: common.GetPointer(url), Models: name, Status: common.ChannelStatusEnabled}
+		require.NoError(t, model.DB.Create(&channel).Error)
+	}
+	stale := model.SupplierCatalog{ChannelID: second, KeyRef: supplierKeyRef("test"), ObservedAt: now - 10*3600, ExpiresAt: now + 16*3600, Payload: `{"success":true,"data":[{"model_name":"cycle-test"}]}`}
+	require.NoError(t, model.DB.Create(&stale).Error)
+	saved := costRoutes
+	t.Cleanup(func() { costRoutes = saved })
+	costRoutes = CostRoutePolicy{ExpiresAt: now + 3600, Profiles: []CostRouteProfile{{ModelFailoverDrill: ModelFailoverDrill{Candidates: []DrillCandidate{{ChannelID: first}, {ChannelID: second}, {ChannelID: first}}}}}}
+	result, err := RunPricingOfferSync(context.Background(), nil, "scheduled")
+	require.ErrorContains(t, err, strconv.Itoa(second))
+	require.Len(t, result.Channels, 2)
+	require.Equal(t, 1, result.Catalogs)
+	run, err := model.LatestPricingSyncRun()
+	require.NoError(t, err)
+	require.Equal(t, "partial", run.Status)
+	for _, id := range []int{first, second} {
+		view, err := ReadSupplierCatalog(id, stale.KeyRef, name)
+		require.NoError(t, err)
+		if id == first {
+			require.NotEqual(t, "expired", view.Status)
+			require.GreaterOrEqual(t, view.CollectedAt, now)
+		} else {
+			require.Equal(t, "expired", view.Status)
+			require.Equal(t, stale.ID, view.ID)
+			require.Equal(t, stale.ObservedAt, view.CollectedAt)
+			require.Empty(t, view.VerifiedGroups)
+		}
+	}
+}
+
 func TestSyncOnlyPreviewsDespiteLegacyAutoPublishSetting(t *testing.T) {
 	truncate(t)
 	t.Setenv("PRICING_AUTO_PUBLISH", "true")
@@ -555,7 +646,7 @@ func TestMultiKeyCatalogObservesEveryEnabledCredential(t *testing.T) {
 		fmt.Fprint(w, `{"success":true,"data":[]}`)
 	}))
 	defer server.Close()
-	channel := model.Channel{Id: 94211, Key: "a\nb\nc", BaseURL: &server.URL}
+	channel := model.Channel{Id: 94211, Key: "a\nb\nc\na", BaseURL: &server.URL}
 	channel.ChannelInfo.IsMultiKey = true
 	channel.ChannelInfo.MultiKeyStatusList = map[int]int{1: common.ChannelStatusManuallyDisabled}
 	offers, _, err := fetchPricingOffersForChannel(context.Background(), &channel)

@@ -83,12 +83,15 @@ func enabledSupplierKeys(ch *model.Channel) []string {
 		return []string{ch.Key}
 	}
 	var keys []string
+	seen := make(map[string]bool)
 	for i, key := range ch.GetKeys() {
 		if status, ok := ch.ChannelInfo.MultiKeyStatusList[i]; ok && status != common.ChannelStatusEnabled {
 			continue
 		}
-		if strings.TrimSpace(key) != "" {
+		key = strings.TrimSpace(key)
+		if key != "" && !seen[key] {
 			keys = append(keys, key)
+			seen[key] = true
 		}
 	}
 	return keys

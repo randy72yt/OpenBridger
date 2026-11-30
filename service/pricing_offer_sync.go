@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/samber/lo"
 )
 
 const pricingOfferSyncResponseLimit = 10 << 20
@@ -100,6 +101,15 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 				seen[policies[i].BackupChannelID] = struct{}{}
 			}
 		}
+		// A reviewed model route may have more candidates than the legacy
+		// primary/backup pair. Refresh each supplier's catalogue once per pass.
+		if costRoutes.ExpiresAt > common.GetTimestamp() {
+			for _, profile := range costRoutes.Profiles {
+				for _, candidate := range profile.Candidates {
+					seen[candidate.ChannelID] = struct{}{}
+				}
+			}
+		}
 		channelIDs = make([]int, 0, len(seen))
 		for id := range seen {
 			if id > 0 {
@@ -107,6 +117,8 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 			}
 		}
 		sort.Ints(channelIDs)
+	} else {
+		channelIDs = lo.Uniq(channelIDs)
 	}
 	if len(channelIDs) == 0 {
 		return PricingOfferSyncResult{}, errors.New("no pricing channels configured")
@@ -519,33 +531,30 @@ func trimFloat(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
-// pricingOfferTTLSeconds is the lifetime of a collected offer. It must be at
-// least as long as the sync interval, otherwise the inventory is empty and
-// every policy lands in the risk list between two successful syncs.
+const defaultPricingSyncMinutes = 8 * 60
+
+func pricingSyncMinutes() int {
+	return max(15, common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", defaultPricingSyncMinutes))
+}
+
+// Allow a slow refresh to complete, but never renew a baseline on a failed fetch.
 func pricingOfferTTLSeconds() int64 {
-	minutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", 1560)
-	if minutes < 15 {
-		minutes = 15
-	}
-	return int64(minutes) * 60
+	minutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", pricingSyncMinutes()+60)
+	return int64(max(15, minutes)) * 60
+}
+
+// Apply a shorter current freshness policy to observations from older releases.
+// Lengthening the interval cannot extend a previously stored expiry.
+func supplierCatalogExpiry(row *model.SupplierCatalog) int64 {
+	return min(row.ExpiresAt, row.ObservedAt+pricingOfferTTLSeconds())
 }
 
 var pricingOfferTTLWarningOnce sync.Once
 
 func warnPricingOfferTTL(ctx context.Context) {
 	pricingOfferTTLWarningOnce.Do(func() {
-		ttlMinutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", 1560)
-		intervalMinutes := common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", 1440)
-		if intervalMinutes < 15 {
-			intervalMinutes = 15
-		}
-		if ttlMinutes < intervalMinutes {
-			logger.LogWarn(ctx, fmt.Sprintf(
-				"PRICING_OFFER_TTL_MINUTES=%d is shorter than PRICING_OFFER_SYNC_INTERVAL_MINUTES=%d; offers will expire before the next sync, leaving the cost inventory empty and every policy in the risk list",
-				ttlMinutes, intervalMinutes))
-		}
-		if ttlMinutes < 15 {
-			logger.LogWarn(ctx, "PRICING_OFFER_TTL_MINUTES below 15 is clamped to 15")
+		if pricingOfferTTLSeconds() < int64(pricingSyncMinutes())*60 {
+			logger.LogWarn(ctx, "pricing offer TTL is shorter than the sync interval; costs can expire before the next scheduled refresh")
 		}
 	})
 }
@@ -557,26 +566,22 @@ func (pricingOfferSyncHandler) Enabled() bool {
 	return strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true")
 }
 func (pricingOfferSyncHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", 1440)
-	if minutes < 15 {
-		minutes = 15
-	}
-	return time.Duration(minutes) * time.Minute
+	return time.Duration(pricingSyncMinutes()) * time.Minute
 }
 func (pricingOfferSyncHandler) NewPayload() any { return map[string]any{"scheduled": true} }
 func (pricingOfferSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	result, err := RunPricingOfferSync(ctx, nil, "scheduled")
+	state, message := model.SystemTaskStatusSucceeded, ""
 	if err != nil {
-		failSystemTask(task, runnerID, err)
-		return
+		state, message = model.SystemTaskStatusFailed, err.Error()
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, ""); err != nil {
+	if err := model.FinishSystemTask(task.TaskID, runnerID, state, result, message); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 	}
 }
 
 // RunPricingOfferSync is the single entry point for both the manual button and
-// the scheduled task: collect, recalculate, optionally auto-publish, then
+// the scheduled task: collect, recalculate reviewable proposals, then
 // persist the run so the console can show the last result after a refresh.
 func RunPricingOfferSync(ctx context.Context, channelIDs []int, trigger string) (PricingOfferSyncResult, error) {
 	startedAt := common.GetTimestamp()
@@ -584,6 +589,15 @@ func RunPricingOfferSync(ctx context.Context, channelIDs []int, trigger string) 
 	result.Trigger = trigger
 	if err == nil {
 		err = CompletePricingOfferSync(ctx, &result)
+		var failed []string
+		for _, ch := range result.Channels {
+			if ch.Error != "" {
+				failed = append(failed, strconv.Itoa(ch.ChannelID))
+			}
+		}
+		if len(failed) > 0 {
+			err = errors.Join(err, fmt.Errorf("pricing refresh failed for channels %s", strings.Join(failed, ", ")))
+		}
 	}
 	recordPricingSyncRun(ctx, trigger, startedAt, &result, err)
 	return result, err
@@ -595,7 +609,7 @@ func recordPricingSyncRun(ctx context.Context, trigger string, startedAt int64, 
 	if syncErr != nil {
 		status = "failed"
 		message = syncErr.Error()
-		if result.Imported > 0 || result.Kept > 0 {
+		if result.Catalogs > 0 {
 			status = "partial"
 		}
 	}

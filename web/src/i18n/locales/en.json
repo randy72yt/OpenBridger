@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Calculated upper cost (USD)": "Calculated upper cost (USD)",
+    "Approved cost ceiling (USD)": "Approved cost ceiling (USD)",
+    "Supplier usage limit unverified": "Supplier usage limit unverified",
+    "Purchase cost exceeds approved ceiling": "Purchase cost exceeds approved ceiling",
     "Verified purchase routes": "Verified purchase routes",
     "Shadow routing": "Shadow routing",
     "Active routing": "Active routing",

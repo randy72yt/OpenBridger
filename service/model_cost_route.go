@@ -375,6 +375,7 @@ func ApprovedCostRoutePreviews(name string) []CostProfilePreview {
 }
 func (p *CostRouteProfile) costDrill(now time.Time) ModelFailoverDrill {
 	input := p.ModelFailoverDrill
+	input.profileOutputLimit = p.MaxOutputTokens
 	input.Selection = CheapestVerified
 	input.OutputStarted = false
 	input.UpstreamAccepted = false
@@ -519,7 +520,7 @@ func PrepareCostRouteProposal(cfg CostRoutePolicy) (CostRouteProposal, error) {
 		p.GroupRatio = common.GetPointer(result.GroupRatio)
 		for _, row := range result.Candidates {
 			// A shadow policy can collect verified purchase estimates while awaiting payment evidence.
-			if row.Blocker != "" && !(row.Blocker == "net_revenue_unverified" && p.NetRevenueUSD == nil) {
+			if row.Blocker != "" && row.Blocker != "usage_bound_unverified" && !(row.Blocker == "net_revenue_unverified" && p.NetRevenueUSD == nil) {
 				return out, fmt.Errorf("model %s channel %d: %s", p.PublicModel, row.ChannelID, row.Blocker)
 			}
 			for j := range p.Candidates {

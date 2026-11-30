@@ -105,7 +105,7 @@ func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview,
 		if err != nil {
 			return out, err
 		}
-		if row.ExpiresAt <= now.Unix() {
+		if supplierCatalogExpiry(row) <= now.Unix() {
 			out.Unavailable[source.ChannelID] = "catalog_expired"
 			continue
 		}

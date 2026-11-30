@@ -56,6 +56,8 @@ describe('model fallback price preview', () => {
                     channel_id: 3,
                     upstream_model: 'luna',
                     cash_cost_usd: '0.000003',
+                    calculated_cost_bound_usd: '0.000006',
+                    approved_ceiling_usd: '0.000007',
                     estimated_margin: '0.35',
                     projected_profit_usd: '0.000009',
                     estimated_user_quota: 38,
@@ -193,6 +195,8 @@ describe('model fallback price preview', () => {
     fireEvent.click(screen.getByText(/Verified purchase routes/))
     expect(screen.getByText(/Selected channel #3/)).toBeInTheDocument()
     expect(screen.getByText('0.000003')).toBeInTheDocument()
+    expect(screen.getByText('0.000006')).toBeInTheDocument()
+    expect(screen.getByText('0.000007')).toBeInTheDocument()
     expect(screen.getByText('35.00%')).toBeInTheDocument()
     const routes = within(
       screen.getByRole('table', { name: 'Verified purchase routes' })
@@ -212,7 +216,7 @@ describe('model fallback price preview', () => {
     expect(routes.getByRole('cell', { name: '0' })).toBeInTheDocument()
     expect(
       routes.getAllByRole('cell', { name: 'Pending verification' })
-    ).toHaveLength(3)
+    ).toHaveLength(5)
     expect(routes.getByRole('cell', { name: '0.000009' })).toBeInTheDocument()
     fireEvent.click(screen.getByText(/Verified purchase routes/))
     fireEvent.change(screen.getByLabelText('Sales group'), {

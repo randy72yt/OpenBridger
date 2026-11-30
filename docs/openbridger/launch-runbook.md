@@ -174,17 +174,17 @@ scripts/release-image.sh <发布 commit 的 sha>
 
 **定价与同步开关必须显式写入 `.env`**（`compose.release.yml` 已改为 `${VAR:-默认值}`，默认值仅作兜底，不要在 compose 里写死）：
 
-| 变量 | 推荐值（每天两次同步 + 人工审批） | 说明 |
+| 变量 | 推荐值（报价每天三轮，发布需审核） | 说明 |
 |---|---|---|
 | `PRICING_CONTROL_ENABLED` | `true` | 总开关，false 时两个定价任务都不调度 |
-| `PRICING_AUTO_PUBLISH` | **`false`** | 先关；人工审批跑通一轮后再评估 |
-| `PRICING_AUTO_PUBLISH_OPERATOR_ID` | `1` | 必须是**启用中的 root**，否则整轮同步 failed |
-| `PRICING_OFFER_SYNC_INTERVAL_MINUTES` | `720` | 12 小时一次 |
-| `PRICING_OFFER_TTL_MINUTES` | **`840`** | 必须 > 同步间隔，否则两轮之间报价过期、清单空、风险全红 |
-| `PRICING_RECALCULATE_INTERVAL_MINUTES` | `720` | 与同步同频 |
-| `PRICING_GROUP_RATIO_POLICY` | `median` | 兜底倍率：模型多组时取中位数（`key_group` 按上游 auto_groups 顺序、`max`/`min` 取上下界）。**只在没有校准值时生效** |
+| `PRICING_AUTO_PUBLISH` | **`false`** | 报价同步仅生成待审方案 |
+| `PRICING_AUTO_PUBLISH_OPERATOR_ID` | `1` | 历史配置，报价同步不使用此字段 |
+| `PRICING_OFFER_SYNC_INTERVAL_MINUTES` | `480` | 已配置定价渠道和有效选路策略中的候选渠道，每 8 小时核价 |
+| `PRICING_OFFER_TTL_MINUTES` | `540` | 默认跟随同步间隔加 60 分钟。按最近成功采集时间计，失败不会续期 |
+| `PRICING_RECALCULATE_INTERVAL_MINUTES` | `720` | 每 12 小时兜底重算；报价同步成功也会触发重算 |
+| `PRICING_GROUP_RATIO_POLICY` | `median` | 用于旧版报价导入。自动成本选路只采用该凭据已核实可用分组的保守成本；范围缺失时标为待核实 |
 | `PRICING_CALIBRATION_ENABLED` | `true` | 用上游消费日志实测成本倍率 |
-| `PRICING_CALIBRATION_INTERVAL_MINUTES` | `720` | 与报价同步同频，跟着上游调价走 |
+| `PRICING_CALIBRATION_INTERVAL_MINUTES` | `720` | 每 12 小时按账单复核倍率，与报价同步独立 |
 | `PRICING_CALIBRATION_WINDOW_HOURS` | `72` | 读最近 72 小时的消费日志 |
 | `PRICING_CALIBRATION_MIN_SAMPLES` | `5` | 低于该样本数不落库，避免拿一两条噪声定价 |
 | `PRICING_CALIBRATION_MAX_DISPERSION_PCT` | `15` | 倍率离散度（MAD/中位数）超过该值视为流量混用多种计费档，不生效 |
@@ -192,7 +192,7 @@ scripts/release-image.sh <发布 commit 的 sha>
 | `PRICING_CALIBRATION_LOG_PATH` | `/api/log/token` | 上游消费日志路径；上游不是 new-api 时改这里 |
 | `PRICING_CALIBRATION_RETENTION_DAYS` | `30` | 停更模型的校准行保留天数（人工固定的不删） |
 | `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_ENABLED` | `true` | 上游模型检测任务 |
-| `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES` | `720` | 每天两次 |
+| `CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES` | `1440` | 每天一次核对目录差异 |
 | `PRICING_SNAPSHOT_RETENTION_DAYS` | `30` | 成本快照保留天数 |
 | `OPENBRIDGER_ONLINE_PAYMENT_ENABLED` | `true` | 在线支付总闸。2026-09-26 用户拍板开启（见 `ops-inventory.md`）；只有显式设 `false` 才关闭，compose 默认已改为 `true` |
 
@@ -344,7 +344,7 @@ curl -s http://127.0.0.1:3000/api/status | head -c 300
 - 不重叠 → 过滤器生效，按模型逐个问，每模型一页；低流量模型才能拿到自己的样本。请求上限 `pricingCalibrationWindowRequestBudget=200`。
 - 两种情况都会在客户端再裁一次时间窗，且对分钟级 `Retry-After` 立即停止本轮。
 
-**校准失效是安全的**：过期或未生效时自动回退到 `PRICING_GROUP_RATIO_POLICY`，不会因为取不到数就停止定价。
+旧版导入报价可以显示策略倍率。自动成本选路要求有效报价和该凭据的分组证据；历史校准样本不能证明下一笔会落在哪个组。
 
 ### S23 与上游账单对账
 
@@ -361,33 +361,13 @@ curl -s http://127.0.0.1:3000/api/status | head -c 300
 
 通过标准：方案可生成、可审核、可发布；发布后前台售价与方案一致；发布后再点「同步价格」售价不变；BILL-003、BILL-004 通过。
 
-可选自动发布（**默认关闭**，compose 与 `.env` 都是 false）。要让主节点在每轮 `pricing_offer_sync` 成功导入并重算后直接写售价：
+#### 每轮成本基线
 
-1. 设置 `PRICING_AUTO_PUBLISH=true`。不要用 `PRICING_CONTROL_ENABLED` 代替它。
-2. 设置 `PRICING_AUTO_PUBLISH_OPERATOR_ID` 为一名启用中的 root 用户 ID。批准和发布审计记在该用户下。
-3. 在「动态定价控制」里把要自动发布的模型策略设为 `default` 档，并把「自动发布涨幅（基点）」设为大于 0（最大 5000，即 50%）。0 仍走人工审批。
-4. 重启主进程。同步间隔是 `PRICING_OFFER_SYNC_INTERVAL_MINUTES`（默认 60，最少 15）。
+主节点默认每 8 小时同步一次渠道报价；独立的模型清单每天巡检一次。调度间隔从上一轮结束后计算。按渠道和启用的凭据取整份报价，同渠道的多个模型共享这次采集。已有显式配置优先。同步与目录检测均不调用付费推理。
 
-下列方案会留在待审列表，不会自动发布：建议价低于现售价；输入或输出涨幅超过带宽；预期毛利低于 `minimum_margin_bps`；还没有可比较的现售价；表达式不是空也不是 `tier("base", p * … + c * …)`，或带有缓存/音频/图像倍率；策略锁定、禁用、非 default 档或报价已过期。建议价与现售价相同时不改写。`pricing_recalculate` 不会自动发布。
+手动和定时同步都先采集，再重算待审方案。单个渠道失败时保留其上次成功记录及原到期时间，成功渠道可以更新。超过报价有效期或已审核的采购条件变化，该候选须重新满足选路条件才能接单。历史方案和用户售价分别保留。报价无法说明周期内尚未观测到的临时涨价。
 
-**手动「同步上游价格」与定时任务走同一条流水线**（同一函数、同一结果），是否自动发布只看 `PRICING_AUTO_PUBLISH`。任务结果在 `system_tasks.result.auto_publish`（`published` / `skipped`），页面同步摘要也会显示本轮发布/跳过数。操作者无效或写库失败时该轮任务为 failed，导入统计仍留在 result 里。
-
-#### 每日自动流水线（每天 1–2 次，产物是待审方案）
-
-按 S13 的推荐值配置后，主节点每 12 小时自动执行：
-
-```
-model_update      → 检测上游 /v1/models（只检测，不自动上架）
-pricing_offer_sync → 采集 50 个模型的价格 + 分组倍率（事务写入）
-                    → 自动重算，生成/更新 pending 方案
-pricing_retention  → 每天清理 30 天前的成本快照、7 天前过期的报价
-人工               → 上班后看「待审核方案」→ 批准 → 发布（唯一写售价的路径）
-```
-
-时序不固定钟点，按上一轮完成时间顺延。`pricing_offer_sync` 成功后已经自带重算，`pricing_recalculate` 只是兜底，两者同频即可。
-单渠道失败不影响其它渠道；整轮失败不写报价，旧报价仍在 TTL 内。**连续两轮失败**才会让报价过期、风险列表变红——这也是 TTL 取 14h 而不是 24h 的原因：要留出可见的告警窗口。
-
-`model_update` 与 `pricing_offer_sync` 没有强制先后：模型检测只影响渠道白名单，不参与成本计算，所以不需要串成一个任务。
+上游实扣另走账单增量任务，平时每日核对，有消费、异常请求或报价变化时最快每 6 小时核对。运营复核已服务渠道的实扣；备用渠道仍显示估算。
 
 ---
 

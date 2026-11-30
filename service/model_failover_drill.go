@@ -18,6 +18,7 @@ import (
 // A drill is read-only. The order is supplied by the operator and belongs to
 // this public model. It never changes the gateway's active routing decisions.
 type ModelFailoverDrill struct {
+	profileOutputLimit   int
 	liveFacts            *billingexpr.RequestInput
 	EvaluatedAt          time.Time `json:"evaluated_at"`
 	PublicModel          string    `json:"public_model"`
@@ -45,15 +46,20 @@ type ModelFailoverDrill struct {
 // PurchaseScenario binds a route-specific usage projection and realized purchasing
 // power to its evidence. The ceiling is the approved maximum for this profile.
 type PurchaseScenario struct {
-	Rounding          string           `json:"charge_rounding"`
-	IncrementUSD      *decimal.Decimal `json:"charge_increment_usd,omitempty"`
-	MinimumUSD        *decimal.Decimal `json:"minimum_charge_usd"`
-	RejectionEvidence string           `json:"uncharged_429_evidence,omitempty"`
-	Usage             dto.Usage        `json:"usage"`
-	USDPerQuoteUSD    decimal.Decimal  `json:"usd_per_quote_usd"`
-	CeilingUSD        decimal.Decimal  `json:"ceiling_usd"`
-	Evidence          string           `json:"evidence"`
-	CatalogDigest     string           `json:"catalog_digest"`
+	// Documented bounds must include upstream-added input, caches and billable
+	// output (including reasoning) across the entire approved request class.
+	MaxBilledInputTokens  int              `json:"max_billed_input_tokens,omitempty"`
+	MaxBilledOutputTokens int              `json:"max_billed_output_tokens,omitempty"`
+	UsageLimitEvidence    string           `json:"usage_limit_evidence,omitempty"`
+	Rounding              string           `json:"charge_rounding"`
+	IncrementUSD          *decimal.Decimal `json:"charge_increment_usd,omitempty"`
+	MinimumUSD            *decimal.Decimal `json:"minimum_charge_usd"`
+	RejectionEvidence     string           `json:"uncharged_429_evidence,omitempty"`
+	Usage                 dto.Usage        `json:"usage"`
+	USDPerQuoteUSD        decimal.Decimal  `json:"usd_per_quote_usd"`
+	CeilingUSD            decimal.Decimal  `json:"ceiling_usd"`
+	Evidence              string           `json:"evidence"`
+	CatalogDigest         string           `json:"catalog_digest"`
 }
 
 // Apply the supplier's verified per-request rounding in cash-equivalent USD.
@@ -108,6 +114,8 @@ type DrillResult struct {
 	Candidates       []DrillAssessment `json:"candidates"`
 }
 type DrillAssessment struct {
+	ApprovedCeilingUSD *decimal.Decimal `json:"approved_ceiling_usd,omitempty"`
+	BoundUSD           *decimal.Decimal `json:"calculated_cost_bound_usd,omitempty"`
 	ProjectedProfitUSD *decimal.Decimal `json:"projected_profit_usd,omitempty"`
 	UserQuota          *int             `json:"estimated_user_quota,omitempty"`
 	QuotaDelta         *int             `json:"user_quota_delta_from_primary,omitempty"`
@@ -236,6 +244,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			if v == nil || !boundedQuoteNumber(v.USDPerQuoteUSD) || !v.USDPerQuoteUSD.IsPositive() || !boundedQuoteNumber(v.CeilingUSD) || !v.CeilingUSD.IsPositive() || strings.TrimSpace(v.Evidence) == "" || v.CatalogDigest == "" {
 				a.Blocker = "purchase_terms_unverified"
 			} else {
+				a.ApprovedCeilingUSD = &v.CeilingUSD
 				a.RetryRejected429 = strings.TrimSpace(v.RejectionEvidence) != ""
 				usage = &v.Usage
 				if usage.PromptTokensDetails.CachedTokens > 0 {
@@ -331,7 +340,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 							primaryQuota = a.UserQuota
 						}
 					}
-					a.assessEconomics(input, c, int64(policy.MinimumMarginBPS))
+					a.assessEconomics(input, c, view, lines[0].Line, int64(policy.MinimumMarginBPS))
 				}
 			}
 		}
@@ -383,7 +392,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 
 // Procurement can be measured before a customer's payment is attributable.
 // Only the margin assessment can make a measured candidate executable.
-func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate DrillCandidate, floorBPS int64) {
+func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate DrillCandidate, view CatalogObservation, invoice model.SupplierCharge, floorBPS int64) {
 	if a.Estimate.USD == nil {
 		a.Blocker = "cost_unverified"
 		return
@@ -412,6 +421,17 @@ func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate Dr
 		a.Blocker = "purchase_ceiling_exceeded"
 		return
 	}
+	if input.profileOutputLimit > 0 {
+		a.BoundUSD = candidate.Purchase.textCostBound(view, invoice, input.profileOutputLimit)
+		if a.BoundUSD == nil {
+			a.Blocker = "usage_bound_unverified"
+			return
+		}
+		if a.BoundUSD.GreaterThan(risk) {
+			a.Blocker = "purchase_ceiling_exceeded"
+			return
+		}
+	}
 	if !validRevenue {
 		a.Blocker = "net_revenue_unverified"
 		return
@@ -422,6 +442,66 @@ func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate Dr
 	if gross.Mul(decimal.NewFromInt(10000)).LessThan(revenue.Mul(decimal.NewFromInt(floorBPS))) {
 		a.Blocker = "below_margin_floor"
 	}
+}
+
+// This is an admission bound, separate from the likely cost used for ranking.
+func (v *PurchaseScenario) textCostBound(view CatalogObservation, invoice model.SupplierCharge, outputLimit int) *decimal.Decimal {
+	claude := v.Usage.UsageSemantic == dto.BillingUsageSemanticAnthropic
+	params := BuildTieredTokenParams(&v.Usage, claude, nil)
+	maxInput := float64(v.MaxBilledInputTokens)
+	if len(view.Prices) != 1 || strings.TrimSpace(v.UsageLimitEvidence) == "" ||
+		maxInput <= 0 || max(params.Len, params.CR, params.CC, params.CC1h) > maxInput ||
+		v.MaxBilledOutputTokens < max(outputLimit, v.Usage.CompletionTokens) {
+		return nil
+	}
+	if invoice.PromptTokens == nil || invoice.CompletionTokens == nil || *invoice.CompletionTokens > float64(v.MaxBilledOutputTokens) {
+		return nil
+	}
+	invoiceInput := *invoice.PromptTokens
+	if invoice.CacheReadTokens != nil {
+		if *invoice.CacheReadTokens > maxInput {
+			return nil
+		}
+		if claude {
+			invoiceInput += *invoice.CacheReadTokens
+		}
+	}
+	if invoiceInput > maxInput {
+		return nil
+	}
+	item := view.Prices[0]
+	factor, _, ok := view.highestVerifiedMultiplier()
+	if !ok || item.QuotaType != 0 {
+		return nil
+	}
+	var raw float64
+	switch item.BillingMode {
+	case "tiered_expr":
+		raw, ok = billingexpr.TextCostUpperBound(item.BillingExpr, v.MaxBilledInputTokens, v.MaxBilledOutputTokens)
+		if !ok {
+			return nil
+		}
+	case "", "ratio":
+		// Without an explicit price a dimension cannot be bounded.
+		inputRate := 1.0
+		for _, rate := range []*float64{item.CacheRatio, item.CacheCreationRatio, item.CacheCreation1hRatio} {
+			if rate == nil || !validPriceNumber(*rate) {
+				return nil
+			}
+			inputRate += *rate
+		}
+		raw = (float64(v.MaxBilledInputTokens)*inputRate + float64(v.MaxBilledOutputTokens)*item.CompletionRatio) * item.ModelRatio * 2
+	default:
+		return nil
+	}
+	if !validPriceNumber(raw) {
+		return nil
+	}
+	cash, ok := v.cashCost(decimal.NewFromFloat(raw).Mul(decimal.NewFromFloat(factor)).Shift(-6))
+	if !ok {
+		return nil
+	}
+	return &cash
 }
 
 // projectedTextQuota evaluates a candidate's own usage with OB's retail terms.

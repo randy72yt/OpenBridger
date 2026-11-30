@@ -69,6 +69,8 @@ const sourceLabels: Record<string, string> = {
 }
 
 const reasons: Record<string, string> = {
+  usage_bound_unverified: 'Supplier usage limit unverified',
+  purchase_ceiling_exceeded: 'Purchase cost exceeds approved ceiling',
   outside_group: 'Channel unavailable for this group',
   not_configured: 'No channel configured',
   routing_unverified: 'Routing not verified',
@@ -145,6 +147,8 @@ export function ModelFallbackPreviewCard({
                   projected_profit_usd?: string
                   estimated_user_quota?: number
                   user_quota_delta_from_primary?: number
+                  calculated_cost_bound_usd?: string
+                  approved_ceiling_usd?: string
                   cash_cost_usd?: string
                   estimated_margin?: string
                   estimate: { cost_group?: string }
@@ -342,6 +346,18 @@ export function ModelFallbackPreviewCard({
                       header: t('Estimated request cost (USD)'),
                       cell: (row) =>
                         row.cash_cost_usd ?? t('Pending verification'),
+                    },
+                    {
+                      id: 'bound',
+                      header: t('Calculated upper cost (USD)'),
+                      cell: (row) =>
+                        row.calculated_cost_bound_usd ?? t('Pending verification'),
+                    },
+                    {
+                      id: 'ceiling',
+                      header: t('Approved cost ceiling (USD)'),
+                      cell: (row) =>
+                        row.approved_ceiling_usd ?? t('Pending verification'),
                     },
                     {
                       id: 'userQuota',

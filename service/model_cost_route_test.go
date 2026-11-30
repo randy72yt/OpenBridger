@@ -41,6 +41,27 @@ func TestCostRouteRequestScopesAndRecovery(t *testing.T) {
 	assert.True(t, health.available(route, probe, true))
 }
 
+func TestTextRouteBoundsCoverCacheAndTierChanges(t *testing.T) {
+	for _, tc := range []struct {
+		expr string
+		want float64
+		ok   bool
+	}{
+		{`len <= 100 ? tier("std", p + cr * 0.1 + c) : tier("long", p * 2 + c * 3)`, 115, true},
+		{`len < 100 ? tier("std", p + cr * 0.1 + c) : tier("long", p * 2 + c * 3)`, 215, true},
+		{`len < 100 ? tier("short", p * 8) : tier("long", p)`, 800, true},
+		{`tier("std",p+cc+cc1h+c)*(param("service_tier")=="priority"?2:1)`, 610, true},
+		{`tier("std", p - cr)`, 0, false},
+		{`tier("image", img * 2)`, 0, false},
+	} {
+		got, ok := billingexpr.TextCostUpperBound(tc.expr, 100, 5)
+		assert.Equal(t, tc.ok, ok, tc.expr)
+		if tc.ok {
+			assert.InDelta(t, tc.want, got, 1e-12, tc.expr)
+		}
+	}
+}
+
 func TestSupplierChargeRoundingChangesWholeRequestCost(t *testing.T) {
 	step := decimal.RequireFromString("0.000002")
 	minimum := step

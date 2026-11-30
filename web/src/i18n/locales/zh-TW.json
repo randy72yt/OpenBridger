@@ -1,5 +1,9 @@
 {
   "translation": {
+    "Calculated upper cost (USD)": "測算採購成本上界（USD）",
+    "Approved cost ceiling (USD)": "已核准成本上限（USD）",
+    "Supplier usage limit unverified": "上游計費用量上限待核實",
+    "Purchase cost exceeds approved ceiling": "採購成本超出已核准上限",
     "Verified purchase routes": "已核驗的採購路線",
     "Shadow routing": "影子選路",
     "Active routing": "已啟用選路",

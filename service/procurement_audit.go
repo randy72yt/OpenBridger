@@ -470,7 +470,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 	if err := common.UnmarshalJsonStr(row.Payload, &catalog); err != nil {
 		return out, err
 	}
-	out = CatalogObservation{ResolvedGroupPricing: catalog.ResolvedGroupPricing[upstreamModel], MediaPricing: catalog.MediaPricing[upstreamModel], Currency: catalog.Currency, ID: row.ID, KeyRef: key, CollectedAt: row.ObservedAt, ExpiresAt: row.ExpiresAt, Status: "settlement_groups_unverified", GroupRatio: catalog.GroupRatio, AutoGroups: catalog.AutoGroups, ModelGroupRatio: catalog.ModelGroupRatio[upstreamModel]}
+	out = CatalogObservation{ResolvedGroupPricing: catalog.ResolvedGroupPricing[upstreamModel], MediaPricing: catalog.MediaPricing[upstreamModel], Currency: catalog.Currency, ID: row.ID, KeyRef: key, CollectedAt: row.ObservedAt, ExpiresAt: supplierCatalogExpiry(row), Status: "settlement_groups_unverified", GroupRatio: catalog.GroupRatio, AutoGroups: catalog.AutoGroups, ModelGroupRatio: catalog.ModelGroupRatio[upstreamModel]}
 	for _, item := range catalog.Data {
 		if item.ModelName == upstreamModel {
 			out.Prices = append(out.Prices, item)
@@ -506,7 +506,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 	if len(out.Prices) == 0 {
 		out.Status = "model_missing"
 	}
-	if row.ExpiresAt <= common.GetTimestamp() {
+	if out.ExpiresAt <= common.GetTimestamp() {
 		out.Status = "expired"
 		out.VerifiedGroups = nil
 	}
