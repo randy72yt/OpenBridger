@@ -542,17 +542,8 @@ func currentOfferWithDB(db *gorm.DB, publicModel string, channelID int, now int6
 		if channel.ChannelInfo.IsMultiKey {
 			return nil, fmt.Errorf("%w: multi-key route requires complete coverage", ErrPricingCostInvalid)
 		}
-		currentName := publicModel
-		if mapping := strings.TrimSpace(channel.GetModelMapping()); mapping != "" {
-			var names map[string]string
-			if err := common.UnmarshalJsonStr(mapping, &names); err != nil {
-				return nil, err
-			}
-			if mapped := names[publicModel]; mapped != "" {
-				currentName = mapped
-			}
-		}
-		if currentName != offer.UpstreamModel {
+		currentName, _, mappingErr := model.ResolveChannelModel(publicModel, channel.GetModelMapping())
+		if mappingErr != nil || currentName != offer.UpstreamModel {
 			return nil, fmt.Errorf("%w: model mapping changed", ErrPricingCostInvalid)
 		}
 		view, err := readSupplierCatalog(db, channelID, supplierKeyRef(channel.Key), currentName)

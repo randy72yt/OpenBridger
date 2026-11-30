@@ -27,6 +27,7 @@ type ModelFailoverDrill struct {
 	// Request facts for e.g. service_tier. Do not persist request bodies.
 	RequestParams map[string]any `json:"request_params"`
 	Funding       string         `json:"funding"`
+	PlanID        int            `json:"plan_id,omitempty"`
 	// Attributable net revenue for this usage and plan in comparable USD.
 	// Wallet quota face value is displayed separately.
 	NetRevenueUSD   *decimal.Decimal `json:"net_revenue_usd"`
@@ -90,6 +91,23 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	if group == nil || group.Multiplier == nil {
 		return out, errors.New("sales group or billing multiplier unavailable")
 	}
+	if !IsUserSelectableGroup(input.UserGroup, input.SalesGroup) {
+		return out, errors.New("sales group unavailable to this user group")
+	}
+	if input.Funding == "subscription" {
+		if input.PlanID <= 0 {
+			return out, errors.New("subscription scenario requires a plan")
+		}
+		plan, err := model.GetSubscriptionPlanById(input.PlanID)
+		if err != nil {
+			return out, err
+		}
+		// This preview evaluates the selected plan as sold to the given user group.
+		// A fixed upgrade group determines pricing and rights after purchase.
+		if !plan.Enabled || (plan.UpgradeGroup != "" && plan.UpgradeGroup != input.UserGroup) {
+			return out, errors.New("plan unavailable for this effective user group")
+		}
+	}
 	ratio := *group.Multiplier
 	if override, ok := group.UserOverrides[input.UserGroup]; ok {
 		ratio = override
@@ -118,6 +136,14 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	}
 	out.Quota = quota
 	out.RetailVersion = retail.Entries[0].Version
+	if input.Usage.PromptTokensDetails.CachedTokens > 0 && !slices.Contains(input.RequiredCapabilities, "cache_read") {
+		input.RequiredCapabilities = append(slices.Clone(input.RequiredCapabilities), "cache_read")
+	}
+	if input.Usage.PromptTokensDetails.CacheCreationTokensTotal() > 0 || input.Usage.ClaudeCacheCreation5mTokens > 0 || input.Usage.ClaudeCacheCreation1hTokens > 0 {
+		if !slices.Contains(input.RequiredCapabilities, "cache_write") {
+			input.RequiredCapabilities = append(slices.Clone(input.RequiredCapabilities), "cache_write")
+		}
+	}
 	seen := map[int]bool{}
 	for _, c := range input.Candidates {
 		if seen[c.ChannelID] {
@@ -126,6 +152,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		seen[c.ChannelID] = true
 		a := DrillAssessment{ChannelID: c.ChannelID}
 		switch {
+		case slices.Contains(input.RequiredCapabilities, "cache_write"):
+			// SupplierCharge does not retain cache-write counters for both sides yet.
+			a.Blocker = "invoice_cache_write_unverified"
 		case !slices.Contains(group.ChannelIDs, c.ChannelID):
 			a.Blocker = "outside_group"
 		case c.InvoiceLineID <= 0:
@@ -145,17 +174,8 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			if err != nil {
 				return out, err
 			}
-			name := input.PublicModel
-			if raw := strings.TrimSpace(channel.GetModelMapping()); raw != "" {
-				var mapped map[string]string
-				if err := common.UnmarshalJsonStr(raw, &mapped); err != nil {
-					return out, err
-				}
-				if mapped[name] != "" {
-					name = mapped[name]
-				}
-			}
-			if name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
+			name, _, mappingErr := model.ResolveChannelModel(input.PublicModel, channel.GetModelMapping())
+			if mappingErr != nil || name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
 				a.Blocker = "mapping_or_key_unverified"
 			}
 		}
@@ -166,7 +186,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			}
 			if len(lines) != 1 || lines[0].Match != "request_id" || lines[0].Line.UpstreamModel != c.UpstreamModel || lines[0].OBModel != input.PublicModel || lines[0].OBLogType != model.LogTypeConsume {
 				a.Blocker = "invoice_unconfirmed"
-			} else if lines[0].Line.PromptTokens == nil || lines[0].Line.CompletionTokens == nil || lines[0].UsageCheck == "mismatch" || (slices.Contains(c.Capabilities, "cache_read") && lines[0].UsageCheck != "matched") {
+			} else if lines[0].Line.PromptTokens == nil || lines[0].Line.CompletionTokens == nil || lines[0].UsageCheck == "mismatch" || (slices.Contains(input.RequiredCapabilities, "cache_read") && (lines[0].UsageCheck != "matched" || *lines[0].Line.CacheReadTokens <= 0)) {
 				a.Blocker = "invoice_usage_unverified"
 			} else {
 				view, err := ReadSupplierCatalog(c.ChannelID, c.KeyRef, c.UpstreamModel)

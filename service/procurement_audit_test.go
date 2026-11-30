@@ -69,6 +69,25 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	effective, err := currentOffer(modelName, channelID, common.GetTimestamp())
 	require.NoError(t, err)
 	assert.Equal(t, 1.1, *effective.UpstreamGroupRatio)
+	aliasChannel := *channel
+	aliasChannel.Models = "audit-public"
+	aliases := `{"audit-public":"intermediate","intermediate":"audit-luna"}`
+	aliasChannel.ModelMapping = &aliases
+	synced, _, err := fetchPricingOffersForChannel(context.Background(), &aliasChannel)
+	require.NoError(t, err)
+	require.Len(t, synced, 1)
+	assert.Equal(t, "audit-public", synced[0].PublicModel)
+	assert.Equal(t, modelName, synced[0].UpstreamModel)
+	require.NoError(t, ValidateAndImportPricingOffers(synced))
+	require.NoError(t, model.DB.Model(channel).Update("model_mapping", aliases).Error)
+	syncedOffer, err := currentOffer("audit-public", channelID, common.GetTimestamp())
+	require.NoError(t, err)
+	assert.Equal(t, modelName, syncedOffer.UpstreamModel)
+	cycle := `{"audit-public":"intermediate","intermediate":"audit-public"}`
+	require.NoError(t, model.DB.Model(channel).Update("model_mapping", cycle).Error)
+	_, err = currentOffer("audit-public", channelID, common.GetTimestamp())
+	require.ErrorIs(t, err, ErrPricingCostInvalid)
+	require.NoError(t, model.DB.Model(channel).Update("model_mapping", "").Error)
 	client, err := newUpstreamUsageLogClient(context.Background(), channel)
 	require.NoError(t, err)
 	raw, _, err := client.fetchPageOnce(1, 0, 0, "")
@@ -98,10 +117,12 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionOrder{}))
 	const userID = 912004
 	subID := 910033
-	order := model.SubscriptionOrder{UserId: userID, UserSubscriptionID: &subID, TradeNo: "funding-evidence-regression", Money: 29, ProviderPayload: `{"event_type":"checkout.session.completed","amount_total":"1200","currency":"usd"}`, Status: common.TopUpStatusSuccess, PaymentProvider: model.PaymentProviderStripe}
+	termQuota := int64(12000)
+	order := model.SubscriptionOrder{UserId: userID, UserSubscriptionID: &subID, ScheduledTermQuota: &termQuota, TradeNo: "funding-evidence-regression", Money: 29, ProviderPayload: `{"event_type":"checkout.session.completed","amount_total":"1200","currency":"usd"}`, Status: common.TopUpStatusSuccess, PaymentProvider: model.PaymentProviderStripe}
 	require.NoError(t, model.DB.Create(&order).Error)
 	other.SetPublic("billing_source", "subscription")
 	other.SetPublic("subscription_id", subID)
+	other.SetPublic("subscription_consumed", 38)
 	logRow := model.LOG_DB.Model(&model.Log{}).Where("channel_id = ? AND request_id = ?", channelID, "ob-id")
 	require.NoError(t, logRow.Updates(map[string]any{"user_id": userID, "other": other.JSONString()}).Error)
 	linked, err := ReconcileSupplierCharges(channelID, keyRef, 1)
@@ -112,6 +133,15 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	assert.Equal(t, "subscription_order_linked", linked[0].OBFunding.Status)
 	require.NotNil(t, linked[0].OBFunding.OrderReceipt)
 	assert.Equal(t, model.PaymentReceipt{Amount: "12", Currency: "USD"}, *linked[0].OBFunding.OrderReceipt)
+	require.NotNil(t, linked[0].OBFunding.FullUseEstimate)
+	assert.Equal(t, "0.038", linked[0].OBFunding.FullUseEstimate.Amount.String())
+	assert.Equal(t, "USD", linked[0].OBFunding.FullUseEstimate.Currency)
+	require.NoError(t, model.DB.Model(&order).Update("scheduled_term_quota", nil).Error)
+	historical, err := ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, historical, 1)
+	require.NotNil(t, historical[0].OBFunding.OrderReceipt)
+	assert.Nil(t, historical[0].OBFunding.FullUseEstimate)
 	require.NoError(t, logRow.Update("user_id", userID+1).Error)
 	linked, err = ReconcileSupplierCharges(channelID, keyRef, 1)
 	require.NoError(t, err)
@@ -164,6 +194,35 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	drilled, err := PreviewFailoverDrill(drill)
 	require.NoError(t, err)
 	assert.Equal(t, second.Id, drilled.SelectedChannel)
+	assert.NotEmpty(t, drilled.RetailVersion)
+	chained := `{"audit-luna":"middle","middle":"other-model"}`
+	require.NoError(t, model.DB.Model(&second).Update("model_mapping", chained).Error)
+	wrong, err := PreviewFailoverDrill(drill)
+	require.NoError(t, err)
+	assert.Zero(t, wrong.SelectedChannel)
+	assert.Equal(t, "mapping_or_key_unverified", wrong.Candidates[1].Blocker)
+	require.NoError(t, model.DB.Model(&second).Update("model_mapping", "").Error)
+	noHits := 0
+	other.SetPublic("cache_tokens", noHits)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "ob-second").Update("other", other.JSONString()).Error)
+	require.NoError(t, model.DB.Model(&model.SupplierCharge{}).Where("channel_id = ? AND line_id = ?", second.Id, 1).Update("cache_read_tokens", noHits).Error)
+	ordinary, err := PreviewFailoverDrill(drill)
+	require.NoError(t, err)
+	assert.Zero(t, ordinary.SelectedChannel)
+	assert.Equal(t, "invoice_usage_unverified", ordinary.Candidates[1].Blocker)
+	other.SetPublic("cache_tokens", 4224)
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "ob-second").Update("other", other.JSONString()).Error)
+	require.NoError(t, model.DB.Model(&model.SupplierCharge{}).Where("channel_id = ? AND line_id = ?", second.Id, 1).Update("cache_read_tokens", 4224).Error)
+	subDrill := drill
+	subDrill.Funding = "subscription"
+	_, err = PreviewFailoverDrill(subDrill)
+	require.ErrorContains(t, err, "requires a plan")
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}))
+	plan := model.SubscriptionPlan{Id: 910039, Title: "fixed group", Enabled: true, UpgradeGroup: "other"}
+	require.NoError(t, model.DB.Create(&plan).Error)
+	subDrill.PlanID = plan.Id
+	_, err = PreviewFailoverDrill(subDrill)
+	require.ErrorContains(t, err, "effective user group")
 	drill.OutputStarted = true
 	stopped, err := PreviewFailoverDrill(drill)
 	require.NoError(t, err)

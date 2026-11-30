@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/reasoning"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -527,6 +528,46 @@ func (channel *Channel) GetBaseURL() string {
 		url = constant.GetChannelBaseURL(channel.Type)
 	}
 	return url
+}
+
+type ChannelModelMapping map[string]string
+
+// ResolveChannelModel follows the same aliases for relay requests and pricing
+// reviews. Explicit identity mappings are distinguished from absent mappings.
+func ResolveChannelModel(origin, raw string) (string, bool, error) {
+	if raw == "" || raw == "{}" {
+		return origin, false, nil
+	}
+	var aliases ChannelModelMapping
+	if err := common.UnmarshalJsonStr(raw, &aliases); err != nil {
+		return "", false, errors.New("unmarshal_model_mapping_failed")
+	}
+	return aliases.Resolve(origin)
+}
+
+func (aliases ChannelModelMapping) Resolve(origin string) (string, bool, error) {
+	if len(aliases) == 0 {
+		return origin, false, nil
+	}
+	current := origin
+	seen := map[string]bool{origin: true}
+	for {
+		next := aliases[current]
+		if next == "" {
+			next = aliases[reasoning.BaseModelName(current)]
+		}
+		if next == "" {
+			return current, current != origin, nil
+		}
+		if next == current {
+			return current, true, nil
+		}
+		if seen[next] {
+			return "", false, errors.New("model_mapping_contains_cycle")
+		}
+		seen[next] = true
+		current = next
+	}
 }
 
 func (channel *Channel) GetModelMapping() string {

@@ -145,13 +145,43 @@ func supplierLogKeyRef(other string) string {
 // The order receipt is the gross payment for the whole subscription. It
 // cannot establish the cash income from a single request or a net margin.
 type RequestFundingEvidence struct {
-	OrderReceipt    *model.PaymentReceipt `json:"order_receipt,omitempty"`
-	Source          string                `json:"source"`
-	Status          string                `json:"status"`
-	SubscriptionID  int                   `json:"subscription_id,omitempty"`
-	OrderID         int                   `json:"order_id,omitempty"`
-	TradeNo         string                `json:"trade_no,omitempty"`
-	PaymentProvider string                `json:"payment_provider,omitempty"`
+	FullUseEstimate *SubscriptionFullUseEstimate `json:"full_utilization_estimate,omitempty"`
+	OrderReceipt    *model.PaymentReceipt        `json:"order_receipt,omitempty"`
+	Source          string                       `json:"source"`
+	Status          string                       `json:"status"`
+	SubscriptionID  int                          `json:"subscription_id,omitempty"`
+	OrderID         int                          `json:"order_id,omitempty"`
+	TradeNo         string                       `json:"trade_no,omitempty"`
+	PaymentProvider string                       `json:"payment_provider,omitempty"`
+}
+
+// A gross receipt allocation at full use of the originally scheduled allowance.
+// Refunds, fees, manual resets and unused quota are not settled by this estimate.
+type SubscriptionFullUseEstimate struct {
+	Amount             decimal.Decimal `json:"gross_amount"`
+	Currency           string          `json:"currency"`
+	ConsumedQuota      int64           `json:"subscription_consumed"`
+	ScheduledTermQuota int64           `json:"scheduled_term_quota"`
+}
+
+func estimateSubscriptionFullUse(receipt *model.PaymentReceipt, consumed, scheduled *int64) *SubscriptionFullUseEstimate {
+	if receipt == nil || consumed == nil || scheduled == nil {
+		return nil
+	}
+	if *scheduled <= 0 || *consumed < 0 || *consumed > *scheduled {
+		return nil
+	}
+	gross, err := decimal.NewFromString(receipt.Amount)
+	if err != nil {
+		return nil
+	}
+	// Quota is int64 and receipts may have eight decimal places.
+	return &SubscriptionFullUseEstimate{
+		Amount:             gross.Mul(decimal.NewFromInt(*consumed)).DivRound(decimal.NewFromInt(*scheduled), 28),
+		Currency:           receipt.Currency,
+		ConsumedQuota:      *consumed,
+		ScheduledTermQuota: *scheduled,
+	}
 }
 
 // Read the successful provider callback already saved with the order.
@@ -210,6 +240,7 @@ func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 	var fields struct {
 		Source         string `json:"billing_source"`
 		SubscriptionID int    `json:"subscription_id"`
+		ConsumedQuota  *int64 `json:"subscription_consumed"`
 	}
 	result := &RequestFundingEvidence{Status: "funding_unrecorded"}
 	if err := common.UnmarshalJsonStr(log.Other, &fields); err != nil {
@@ -226,7 +257,7 @@ func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 		}
 		result.SubscriptionID = fields.SubscriptionID
 		var order model.SubscriptionOrder
-		err := model.DB.Select("id", "trade_no", "payment_provider", "payment_method", "status", "provider_payload", "paid_receipt").
+		err := model.DB.Select("id", "trade_no", "payment_provider", "payment_method", "status", "provider_payload", "paid_receipt", "scheduled_term_quota").
 			Where("user_subscription_id = ? AND user_id = ? AND status = ?", fields.SubscriptionID, log.UserId, common.TopUpStatusSuccess).
 			Take(&order).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -241,6 +272,7 @@ func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 		} else {
 			result.Status = "subscription_order_linked"
 			result.OrderReceipt = subscriptionOrderReceipt(&order)
+			result.FullUseEstimate = estimateSubscriptionFullUse(result.OrderReceipt, fields.ConsumedQuota, order.ScheduledTermQuota)
 		}
 	}
 	return result, nil
@@ -725,16 +757,10 @@ func CaptureSupplierTerms(c *gin.Context, channel *model.Channel, publicName, ke
 	if !strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true") {
 		return
 	}
-	name := publicName
-	if raw := strings.TrimSpace(channel.GetModelMapping()); raw != "" {
-		var mapping map[string]string
-		if err := common.UnmarshalJsonStr(raw, &mapping); err != nil {
-			c.Set("supplier_catalog_terms", CatalogObservation{Status: "model_mapping_unverified"})
-			return
-		}
-		if mapped := mapping[name]; mapped != "" {
-			name = mapped
-		}
+	name, _, err := model.ResolveChannelModel(publicName, channel.GetModelMapping())
+	if err != nil {
+		c.Set("supplier_catalog_terms", CatalogObservation{Status: "model_mapping_unverified"})
+		return
 	}
 	ck := supplierCacheKey{channel.Id, supplierKeyRef(key), name}
 	now := time.Now().Unix()

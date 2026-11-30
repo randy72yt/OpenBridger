@@ -280,27 +280,40 @@ func fetchSingleSupplierCatalog(ctx context.Context, channel *model.Channel) ([]
 			allowedModels[name] = struct{}{}
 		}
 	}
-	modelMapping := make(map[string]string)
+	var modelMapping model.ChannelModelMapping
 	if raw := strings.TrimSpace(channel.GetModelMapping()); raw != "" {
 		if err := common.UnmarshalJsonStr(raw, &modelMapping); err != nil {
 			return nil, nil, fmt.Errorf("invalid channel model mapping: %w", err)
 		}
 	}
 	publicByUpstream := make(map[string][]string, len(modelMapping))
-	for publicName, upstream := range modelMapping {
-		if _, enabled := allowedModels[publicName]; len(allowedModels) == 0 || enabled {
-			publicByUpstream[upstream] = append(publicByUpstream[upstream], publicName)
+	warnings := make([]string, 0)
+	publicNames := allowedModels
+	if len(allowedModels) == 0 {
+		publicNames = make(map[string]struct{}, len(modelMapping))
+		for name := range modelMapping {
+			publicNames[name] = struct{}{}
 		}
 	}
+	for publicName := range publicNames {
+		upstream, _, err := modelMapping.Resolve(publicName)
+		if err != nil {
+			warnings = append(warnings, publicName+": "+err.Error())
+			continue
+		}
+		publicByUpstream[upstream] = append(publicByUpstream[upstream], publicName)
+	}
+	sort.Strings(warnings)
 	policy := pricingGroupRatioPolicy()
 	offers := make([]model.UpstreamModelOffer, 0, len(payload.Data))
-	warnings := make([]string, 0)
 	for i := range payload.Data {
 		item := payload.Data[i]
 		names := publicByUpstream[item.ModelName]
-		_, listed := allowedModels[item.ModelName]
-		if mapped := modelMapping[item.ModelName]; mapped == "" && (listed || len(allowedModels) == 0 && len(names) == 0) {
-			names = append(names, item.ModelName)
+		if len(allowedModels) == 0 && len(names) == 0 {
+			// Unlisted upstream IDs are candidates only when the relay would use that ID.
+			if target, _, err := modelMapping.Resolve(item.ModelName); err == nil && target == item.ModelName {
+				names = []string{item.ModelName}
+			}
 		}
 		if len(names) == 0 {
 			continue

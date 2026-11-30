@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,7 +231,10 @@ func (p *SubscriptionPlan) NormalizeDefaults() {
 
 // Subscription order (payment -> webhook -> create UserSubscription)
 type SubscriptionOrder struct {
-	PaidReceipt *PaymentReceipt `json:"paid_receipt,omitempty" gorm:"serializer:json;type:text"`
+	// ScheduledTermQuota is the full-use denominator at grant time, including
+	// scheduled renewals of quota within this order's term.
+	ScheduledTermQuota *int64          `json:"scheduled_term_quota,omitempty" gorm:"type:bigint"`
+	PaidReceipt        *PaymentReceipt `json:"paid_receipt,omitempty" gorm:"serializer:json;type:text"`
 	// Older orders and pending checkouts have no proven subscription instance.
 	UserSubscriptionID *int    `json:"user_subscription_id,omitempty" gorm:"uniqueIndex:idx_sub_order_instance"`
 	Id                 int     `json:"id"`
@@ -401,6 +405,50 @@ func calcNextResetTime(base time.Time, plan *SubscriptionPlan, endUnix int64) in
 		return 0
 	}
 	return next.Unix()
+}
+
+// scheduledTermQuota projects the granted allowance using an exclusive end time.
+// Count calendar boundaries in the grant's local time, including DST changes.
+func scheduledTermQuota(plan *SubscriptionPlan, sub *UserSubscription) *int64 {
+	if sub.StartTime <= 0 || sub.EndTime <= sub.StartTime || sub.AmountTotal <= 0 {
+		return nil
+	}
+	start := time.Unix(sub.StartTime, 0)
+	last := time.Unix(sub.EndTime-1, 0)
+	periods := int64(1)
+	period := strings.TrimSpace(plan.QuotaResetPeriod)
+	switch period {
+	case "", SubscriptionResetNever:
+	case SubscriptionResetCustom:
+		if plan.QuotaResetCustomSeconds <= 0 || plan.QuotaResetCustomSeconds > math.MaxInt64/int64(time.Second) {
+			return nil
+		}
+		periods += (last.Unix() - start.Unix()) / plan.QuotaResetCustomSeconds
+	case SubscriptionResetDaily, SubscriptionResetWeekly, SubscriptionResetMonthly:
+		next := calcNextResetTime(start, plan, sub.EndTime)
+		if next > start.Unix() && next < sub.EndTime {
+			first := time.Unix(next, 0)
+			periods++ // The allowance renewed at the first boundary.
+			if period == SubscriptionResetMonthly {
+				periods += int64(last.Year()-first.Year())*12 + int64(last.Month()-first.Month())
+			} else {
+				firstDate := time.Date(first.Year(), first.Month(), first.Day(), 0, 0, 0, 0, time.UTC)
+				lastDate := time.Date(last.Year(), last.Month(), last.Day(), 0, 0, 0, 0, time.UTC)
+				days := (lastDate.Unix() - firstDate.Unix()) / 86400
+				if period == SubscriptionResetWeekly {
+					days /= 7
+				}
+				periods += days
+			}
+		}
+	default:
+		return nil
+	}
+	if periods <= 0 || sub.AmountTotal > math.MaxInt64/periods {
+		return nil
+	}
+	quota := periods * sub.AmountTotal
+	return &quota
 }
 
 func GetSubscriptionPlanById(id int) (*SubscriptionPlan, error) {
@@ -638,6 +686,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 			return err
 		}
 		order.UserSubscriptionID = &subscription.Id
+		order.ScheduledTermQuota = scheduledTermQuota(plan, subscription)
 		if len(receipt) == 1 && receipt[0] != nil {
 			order.PaidReceipt = receipt[0]
 		}
@@ -844,6 +893,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		tradeNo := fmt.Sprintf("SUBBALUSR%dNO%s%d", userId, common.GetRandomString(6), time.Now().UnixNano())
 		order := &SubscriptionOrder{
 			UserSubscriptionID: &subscription.Id,
+			ScheduledTermQuota: scheduledTermQuota(plan, subscription),
 			UserId:             userId,
 			PlanId:             plan.Id,
 			Money:              plan.PriceAmount,
