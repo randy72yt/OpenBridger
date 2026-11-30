@@ -120,8 +120,119 @@ err=$(cd "$tmp" && gate_git_ref HEAD 2>&1) && fail "脏工作区加 ref 应拒�
 assert_grep "$err" "不干净"
 
 remote_calls=$(grep -n 'remote_ssh' "$REL")
-assert_grep "$remote_calls" "docker load"
+assert_grep "$remote_calls" 'remote_ssh "$load_command"'
 assert_absent "$remote_calls" "deploy"
 assert_absent "$remote_calls" "compose"
 
+# Stage a real compressed byte stream into a fixture daemon. The remote shell
+# executes the same check-and-load code, with only its lock path relocated.
+(
+  tag=123456789
+  image_id="sha256:$(printf '%064d' 1)"
+  other_id="sha256:$(printf '%064d' 2)"
+  stage_root="$tmp/stage"
+  mkdir "$stage_root"
+  docker() {
+    case "$1 $2" in
+      'save openbridger:123456789') echo "$image_id" ;;
+      'image ls') if [ -f "$stage_root/id" ]; then cat "$stage_root/id"; fi ;;
+      'load ') cat > "$stage_root/id"; echo loaded >> "$stage_root/actions" ;;
+      'image inspect') echo "${INSPECT_ID:-$(cat "$stage_root/id")} linux/amd64" ;;
+      *) return 1 ;;
+    esac
+  }
+  flock() { return 0; }
+  export -f docker flock
+  export stage_root image_id
+  remote_ssh() {
+    local command="$1"
+    if [[ "$command" == *'flock -n 9'* ]]; then
+      if [[ -n "${RACE_ID:-}" ]]; then echo "$RACE_ID" > "$stage_root/id"; fi
+      command=${command//\/srv\/openbridger\/\.deploy.lock/$stage_root\/lock}
+    fi
+    bash -c "$command"
+  }
+  (stage_image "$tag" "$image_id") >/dev/null || fail "传入镜像失败"
+  (stage_image "$tag" "$image_id") >/dev/null || fail "同一镜像无法重复核验"
+  [[ "$(cat "$stage_root/actions")" == loaded ]] || fail "重复上传镜像"
+  export INSPECT_ID="$other_id"
+  (stage_image "$tag" "$image_id") >/dev/null 2>&1 && fail "服务器镜像 ID 错误仍通过"
+  unset INSPECT_ID
+  echo "$other_id" > "$stage_root/id"
+  (stage_image "$tag" "$image_id") >/dev/null 2>&1 && fail "覆盖已有同名镜像"
+  rm "$stage_root/id"
+  (RACE_ID="$other_id" stage_image "$tag" "$image_id") >/dev/null 2>&1 && fail "覆盖并发加载的镜像"
+  [[ "$(cat "$stage_root/id")" == "$other_id" ]] || fail "并发加载的镜像已被修改"
+)
+
+# Exercise the actual deploy/rollback functions against an isolated Docker
+# command fixture. Distinct image IDs deliberately share a health version.
+(
+  source "$OBCTL"
+  OB="$tmp/ops"
+  mkdir -p "$OB"
+  old_id="sha256:$(printf '%064d' 1)"
+  new_id="sha256:$(printf '%064d' 2)"
+  wrong_id="sha256:$(printf '%064d' 3)"
+  fixture_reset() {
+    printf '%s\n' old > "$OB/tag"
+    printf '%s\n' "$old_id" > "$OB/id"
+    printf '%s\n' "$old_id" > "$OB/old-image"
+    : > "$OB/calls"
+    rm -f "$OB/.prev-tag" "$OB/.prev-release"
+  }
+  flock() { [[ "${LOCK_BUSY:-0}" == 0 ]]; }
+  sleep() { SECONDS=$((SECONDS + 91)); }
+  cmd_smoke() { return 0; }
+  docker() {
+    case "$1 $2" in
+      'image inspect')
+        case "${!#}" in
+          openbridger:old) cat "$OB/old-image" ;;
+          openbridger:new) printf '%s\n' "$new_id" ;;
+          *) return 1 ;;
+        esac ;;
+      'container ls') echo "$APP_CONTAINER" ;;
+      'inspect --format') cat "$OB/id" ;;
+      "inspect $APP_CONTAINER") printf 'openbridger:%s\n' "$(cat "$OB/tag")" ;;
+      'ps --format') printf '%s\n' "$APP_CONTAINER" openbridger-mysql-1 openbridger-redis-1 ;;
+      *) return 1 ;;
+    esac
+  }
+  compose() {
+    [[ "$*" == 'up -d --no-build --pull never' ]] || return 1
+    echo "$OBTAG" >> "$OB/calls"
+    echo "$OBTAG" > "$OB/tag"
+    case "$OBTAG" in
+      new) printf '%s\n' "$new_id" > "$OB/id"
+           case "${FAULT:-}" in partial) return 1 ;; wrong) echo "$wrong_id" > "$OB/id" ;; esac ;;
+      old) echo "$old_id" > "$OB/id" ;;
+      *) return 1 ;;
+    esac
+  }
+  STATUS_BODY='{"success":true,"data":{"version":"0.1.5"}}'
+  curl() { printf '%s\n' "$STATUS_BODY"; }
+  fixture_reset
+  (cmd_deploy new) >/dev/null || fail "部署有效候选失败"
+  (cmd_deploy new) >/dev/null || fail "相同候选重复部署失败"
+  [[ "$(cat "$OB/.prev-release")" == "old $old_id" ]] || fail "覆盖了回滚目标"
+  (cmd_rollback) >/dev/null || fail "默认回滚失败"
+  [[ "$(cat "$OB/id")" == "$old_id" ]] || fail "未恢复上一镜像"
+  for FAULT in partial wrong; do
+    fixture_reset
+    (cmd_deploy new) >/dev/null && fail "$FAULT 被判定成功"
+    [[ "$(cat "$OB/calls")" == $'new\nold' && "$(cat "$OB/id")" == "$old_id" ]] || fail "$FAULT 未恢复原镜像"
+  done
+  unset FAULT
+  fixture_reset
+  (cmd_deploy new) >/dev/null
+  echo "$wrong_id" > "$OB/old-image"
+  (cmd_rollback) >/dev/null && fail "接受了已替换的回滚镜像"
+  [[ "$(cat "$OB/id")" == "$new_id" ]] || fail "回滚标签检查改变了运行镜像"
+  fixture_reset
+  (LOCK_BUSY=1 cmd_deploy new) >/dev/null && fail "并发发布未被阻止"
+  [[ ! -s "$OB/calls" ]] || fail "发布锁未生效"
+  STATUS_BODY='{"success":false,"data":{"version":"0.1.5"}}'
+  [[ "$(app_version)" == unreachable ]] || fail "业务失败状态被判定健康"
+)
 printf 'ok\n'

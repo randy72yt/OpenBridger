@@ -24,8 +24,15 @@ cur_tag() {
 http_code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$1" 2>/dev/null || echo 000; }
 
 app_version() {
-  curl -s -m 10 http://127.0.0.1:3000/api/status 2>/dev/null \
-    | python3 -c "import json,sys; d=json.load(sys.stdin)['data']; print(d.get('version','?'))" 2>/dev/null || echo "unreachable"
+  curl -fsS -m 10 http://127.0.0.1:3000/api/status 2>/dev/null \
+    | python3 -c "
+import json, sys
+status = json.load(sys.stdin)
+version = (status.get('data') or {}).get('version')
+if status.get('success') is not True or not isinstance(version, str) or not version.strip():
+    sys.exit(1)
+print(version)
+" 2>/dev/null || echo "unreachable"
 }
 
 cmd_status() {
@@ -207,10 +214,16 @@ cmd_pull() {
     (cd "$REPO" && git fetch -q origin "$ref") || die "git fetch $ref 失败"
     short=$(cd "$REPO" && git rev-parse --short FETCH_HEAD)
   fi
+  [[ "$short" =~ ^[0-9a-f]{7,40}$ ]] || die "无法解析目标提交"
+  lock_release
   hdr "Pull $GHCR_IMAGE:$short"
   docker pull "$GHCR_IMAGE:$short" \
     || die "拉取失败：若 GHCR 包为私有，需在 GitHub → Packages 将 openbridger 设为 public，或在服务器 docker login ghcr.io"
-  docker tag "$GHCR_IMAGE:$short" "openbridger:$short"
+  local source_id existing
+  source_id=$(docker image inspect --format '{{.Id}}' "$GHCR_IMAGE:$short") || die "无法读取 GHCR 镜像 ID"
+  existing=$(docker image ls --no-trunc --quiet "openbridger:$short") || die "无法核实本地镜像"
+  [[ -z "$existing" || "$existing" == "$source_id" ]] || die "同名发布标签已指向不同镜像"
+  docker tag "$source_id" "openbridger:$short" || die "无法保存本地镜像标签"
   c_grn "已就绪 openbridger:$short → obctl deploy $short"
 }
 
@@ -225,37 +238,90 @@ smoke_l1() {
   return 0
 }
 
+# Compose uses the canonical image name. Older builds sometimes used the
+# repo-openbridger name. Resolve that alias locally before a switch.
+release_image_id() {
+  local tag="$1" id
+  [[ "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || return 1
+  if ! id=$(docker image inspect --format '{{.Id}}' "openbridger:$tag" 2>/dev/null); then
+    id=$(docker image inspect --format '{{.Id}}' "repo-openbridger:$tag" 2>/dev/null) || return 1
+    docker tag "$id" "openbridger:$tag" || return 1
+  fi
+  [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$id"
+}
+
+lock_release() {
+  exec 9>"$OB/.deploy.lock" || die "无法打开发布锁"
+  flock -n 9 || die "另一项发布或回滚正在执行"
+}
+
+switch_image() {
+  local tag="$1" expected="$2" actual deadline
+  actual=$(release_image_id "$tag") || return 1
+  [[ "$actual" == "$expected" ]] || { c_red "目标镜像标签已变更: $tag"; return 1; }
+  OBTAG="$tag" compose up -d --no-build --pull never || return 1
+  deadline=$((SECONDS + 90))
+  while (( SECONDS < deadline )); do
+    actual=$(docker inspect --format '{{.Image}}' "$APP_CONTAINER" 2>/dev/null) || actual=""
+    if [[ "$actual" == "$expected" ]] && smoke_l1; then
+      if ! cmd_smoke; then
+        smoke_l1 || return 1
+        c_ylw "本机健康，公网探测仍需从外网核实"
+      fi
+      [[ "$(docker inspect --format '{{.Image}}' "$APP_CONTAINER")" == "$expected" ]]
+      return $?
+    fi
+    sleep 2
+  done
+  c_red "目标 $tag 在等待期内未通过镜像 ID 和本机健康检查"
+  return 1
+}
+
 cmd_deploy() {
-  local tag="${1:-}"
-  [ -n "$tag" ] || die "用法: obctl deploy <image-tag>   （Mac scripts/release-image.sh 或 obctl pull 的产物，docker images 可查）"
-  docker image inspect "openbridger:$tag" >/dev/null 2>&1 || docker image inspect "repo-openbridger:$tag" >/dev/null 2>&1 \
-    || die "镜像不存在: $tag（先在运维 Mac 上 scripts/release-image.sh 构建并 docker load，或 obctl pull）"
-  local prev; prev=$(cur_tag)
-  echo "$prev" > "$OB/.prev-tag"
-  hdr "Deploy $prev → $tag"
-  OBTAG="$tag" compose up -d || die "compose up 失败"
-  sleep 10
-  if ! smoke_l1; then
-    c_red "L1 本地冒烟未过（容器/本机 API），自动回滚到 $prev"
-    OBTAG="$prev" compose up -d; sleep 10
-    smoke_l1 && c_ylw "已回滚到 $prev，请排查后再发" || die "回滚后仍异常！立即 obctl diag"
+  local tag="${1:-}" prev prev_id="" target_id running old record
+  [ -n "$tag" ] || die "用法: obctl deploy <image-tag>"
+  lock_release
+  target_id=$(release_image_id "$tag") || die "缺少有效本地镜像: $tag"
+  running=$(docker container ls -a --format '{{.Names}}') || die "无法读取现有容器"
+  prev=""
+  if grep -Fxq "$APP_CONTAINER" <<< "$running"; then
+    prev=$(cur_tag)
+    prev_id=$(release_image_id "$prev") || die "现有镜像标签不可用于回滚: $prev"
+    old=$(docker inspect --format '{{.Image}}' "$APP_CONTAINER") || die "无法读取当前镜像 ID"
+    [[ "$old" == "$prev_id" ]] || die "运行镜像与本地回滚标签不一致，请先核实"
+    if [[ "$prev" != "$tag" ]]; then
+      record=$(mktemp "$OB/.prev-release.XXXXXX") || die "无法创建回滚记录"
+      printf '%s %s\n' "$prev" "$prev_id" > "$record" && mv -f "$record" "$OB/.prev-release" || die "无法保存回滚记录"
+      printf '%s\n' "$prev" > "$OB/.prev-tag" || die "无法保存回滚标签"
+    fi
+  fi
+  hdr "Deploy ${prev:-首次安装} → $tag"
+  if ! switch_image "$tag" "$target_id"; then
+    [[ -n "$prev" && "$prev" != "$tag" ]] || die "启动或健康检查失败，无本次切换可恢复的上一镜像"
+    c_red "部署失败，正在恢复 $prev"
+    switch_image "$prev" "$prev_id" || die "回滚失败，请立即 obctl diag"
+    c_ylw "已确认上一镜像 $prev 正在运行且 L1 健康"
     return 1
   fi
-  if cmd_smoke >/dev/null 2>&1; then
-    c_grn "DEPLOY OK ($prev → $tag)；旧 tag $prev 已记录可回滚: obctl rollback"
-  else
-    c_grn "DEPLOY OK ($prev → $tag)（L1 通过）"
-    c_ylw "L2 边缘自检未过——源站经 CF 自测常被 Bot Fight 拦 403（假失败，11-03 起不再自动回滚）。请从非源站外网验证三域名 200；异常再 obctl rollback $prev"
-  fi
+  c_grn "DEPLOY OK ($tag, $target_id)"
 }
 
 cmd_rollback() {
-  local tag="${1:-$(cat "$OB/.prev-tag" 2>/dev/null)}"
-  [ -n "$tag" ] || die "无回滚目标（$OB/.prev-tag 不存在且未传参）"
+  local tag="${1:-}" expected="" actual_id
+  lock_release
+  if [[ -z "$tag" && -f "$OB/.prev-release" ]]; then
+    read -r tag expected < "$OB/.prev-release" || die "无法读取回滚记录"
+    [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]] || die "回滚记录缺少有效镜像 ID"
+  elif [[ -z "$tag" ]]; then
+    tag=$(cat "$OB/.prev-tag" 2>/dev/null)
+  fi
+  [ -n "$tag" ] || die "无回滚目标"
+  actual_id=$(release_image_id "$tag") || die "缺少回滚镜像: $tag"
+  [[ -z "$expected" || "$actual_id" == "$expected" ]] || die "回滚标签已指向其他镜像"
   hdr "Rollback → $tag"
-  OBTAG="$tag" compose up -d || die "compose up 失败"
-  sleep 10
-  cmd_smoke && c_grn "ROLLBACK OK → $tag" || die "回滚后冒烟未过，立即 obctl diag"
+  switch_image "$tag" "$actual_id" || die "回滚未通过镜像 ID 和 L1 验证，立即 obctl diag"
+  c_grn "ROLLBACK OK ($tag, $actual_id)"
 }
 
 cmd_accept() {
@@ -337,6 +403,8 @@ obctl — OpenBridger 一键运维
 完整方案见 docs/openbridger/ops-handbook.md
 EOF
 }
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 
 case "${1:-help}" in
   status) cmd_status ;; restart) shift; cmd_restart "$@" ;; diag) cmd_diag ;; smoke) cmd_smoke ;;

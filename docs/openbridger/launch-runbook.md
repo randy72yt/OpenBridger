@@ -164,7 +164,11 @@ ob-prod 是 2 vCPU / ~1.6GB。2026-11-10 在服务器上构建打挂整机。`ob
 scripts/release-image.sh <发布 commit 的 sha>
 ```
 
-通过标准：服务器上 `docker image inspect openbridger:<sha> --format '{{.Os}}/{{.Architecture}}'` 为 `linux/amd64`。脚本不执行 deploy。切换仍走后面的 `obctl deploy`（或当时的 compose up），且只使用已经 load 的镜像。
+通过标准：`scripts/release-image.sh` 输出的本地和服务器镜像 ID 一致，平台为 `linux/amd64`。同名标签已指向不同镜像时会停止。此步骤只加载镜像。
+
+影子发布前，在部署机比对本次检出的 `docs/openbridger/scripts/obctl.sh` 与 `/srv/openbridger/obctl`，以及 `compose.release.yml` 与运维环境实际使用的 Compose 文件。保留生产挂载、环境配置和其他运维定制，核实首批策略文件为影子模式。完成备份后再切换。新部署脚本核对运行容器的镜像 ID 和本机健康接口；即使两个版本均显示 0.1.5，也能区分。启动部分失败或实际镜像不符时回到上一镜像并复核。重复部署同一标签保留先前的回滚目标。镜像回滚涉及的数据库兼容性须另行核对，恢复数据库按备份流程执行。
+
+运行 `bash scripts/release-image_test.sh` 可在独立目录演练传入、重复发布、部分启动失败、同版本号错镜像与回滚，使用的是模拟 Docker/SSH。这些结果与生产连续两轮账单验收分别记录。
 
 ### S13 补全生产环境变量
 
