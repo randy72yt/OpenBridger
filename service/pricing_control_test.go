@@ -50,7 +50,7 @@ func TestPricingControlDatabaseMatrix(t *testing.T) {
 
 			models := []any{
 				&model.Option{}, &model.Channel{}, &model.UpstreamModelOffer{}, &model.UpstreamCostSnapshot{},
-				&model.UpstreamCostCalibration{}, &model.SupplierCatalog{}, &model.SupplierScope{}, &model.SupplierCharge{}, &model.SupplierLedgerCursor{},
+				&model.UpstreamCostCalibration{}, &model.SupplierCatalog{}, &model.SupplierScope{}, &model.SupplierCharge{}, &model.SupplierChargeSettlement{}, &model.SupplierLedgerCursor{},
 				&model.ModelPricePolicy{}, &model.ModelPriceProposal{},
 			}
 			require.NoError(t, database.AutoMigrate(models...))

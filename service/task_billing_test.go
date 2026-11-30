@@ -49,7 +49,7 @@ func TestMain(m *testing.M) {
 		&model.SystemTaskLock{},
 		&model.Option{},
 		&model.UpstreamModelOffer{},
-		&model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{},
+		&model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierChargeSettlement{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{},
 		&model.ModelPricePolicy{},
 		&model.ModelPriceProposal{},
 		&model.PricingSyncRun{},

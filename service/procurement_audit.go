@@ -33,15 +33,17 @@ func (r *upstreamUsageLogRecord) UnmarshalJSON(data []byte) error {
 	type record upstreamUsageLogRecord
 	var row struct {
 		record
-		Quota      json.Number `json:"quota"`
-		Prompt     *float64    `json:"prompt_tokens"`
-		Completion *float64    `json:"completion_tokens"`
-		Cache      *float64    `json:"cache_read_tokens"`
+		Quota      json.Number     `json:"quota"`
+		Prompt     *float64        `json:"prompt_tokens"`
+		Completion *float64        `json:"completion_tokens"`
+		Cache      *float64        `json:"cache_read_tokens"`
+		Other      json.RawMessage `json:"other"`
 	}
 	if err := common.Unmarshal(data, &row); err != nil {
 		return err
 	}
 	*r = upstreamUsageLogRecord(row.record)
+	r.Settlement, r.SettlementInvalid = supplierSettlementTerms(row.Other)
 	r.TokenFields.Prompt, r.TokenFields.Completion, r.TokenFields.Cache = row.Prompt, row.Completion, row.Cache
 	if row.Prompt != nil {
 		r.PromptTokens = *row.Prompt
@@ -64,8 +66,35 @@ func (r *upstreamUsageLogRecord) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// Compatible providers send "other" either as an object or a JSON-encoded
+// string. Keep only settlement fields; request metadata can contain user data.
+func supplierSettlementTerms(raw json.RawMessage) (*model.SupplierSettlementTerms, bool) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+	if raw[0] == '"' {
+		var encoded string
+		if err := common.Unmarshal(raw, &encoded); err != nil {
+			return nil, true
+		}
+		if encoded == "" {
+			return nil, false
+		}
+		raw = []byte(encoded)
+	}
+	var terms model.SupplierSettlementTerms
+	if err := common.Unmarshal(raw, &terms); err != nil {
+		return nil, true
+	}
+	if terms == (model.SupplierSettlementTerms{}) {
+		return nil, false
+	}
+	return &terms, false
+}
+
 func storeSupplierUsage(channel int, records []upstreamUsageLogRecord) error {
 	rows := make([]model.SupplierCharge, 0, len(records))
+	var evidence []model.SupplierChargeSettlement
 	for _, r := range records {
 		if r.ID <= 0 || r.OriginalQuota == "" || r.KeyRef == "" {
 			continue
@@ -79,8 +108,18 @@ func storeSupplierUsage(channel int, records []upstreamUsageLogRecord) error {
 		digest := sha256.Sum256(data)
 		line.ID = hex.EncodeToString(digest[:])
 		rows = append(rows, line)
+		if r.Settlement != nil {
+			data, err := common.Marshal(r.Settlement)
+			if err != nil {
+				return err
+			}
+			digest := sha256.Sum256(data)
+			evidence = append(evidence, model.SupplierChargeSettlement{
+				ChargeID: line.ID, Digest: hex.EncodeToString(digest[:]), Terms: *r.Settlement,
+			})
+		}
 	}
-	return model.StoreSupplierCharges(rows)
+	return model.StoreSupplierCharges(rows, evidence)
 }
 
 func supplierLogKeyRef(other string) string {
@@ -96,12 +135,13 @@ func supplierLogKeyRef(other string) string {
 }
 
 type SupplierReconciliation struct {
-	Line        model.SupplierCharge `json:"line"`
-	Match       string               `json:"match"`
-	OBRequestID string               `json:"ob_request_id,omitempty"`
-	OBQuota     *int                 `json:"ob_quota,omitempty"`
-	OBModel     string               `json:"ob_model,omitempty"`
-	OBLogType   int                  `json:"ob_log_type,omitempty"`
+	Settlements []model.SupplierChargeSettlement `json:"settlement_observations,omitempty"`
+	Line        model.SupplierCharge             `json:"line"`
+	Match       string                           `json:"match"`
+	OBRequestID string                           `json:"ob_request_id,omitempty"`
+	OBQuota     *int                             `json:"ob_quota,omitempty"`
+	OBModel     string                           `json:"ob_model,omitempty"`
+	OBLogType   int                              `json:"ob_log_type,omitempty"`
 }
 
 // Reconcile by the provider's request ID on the actual channel. Multiple local
@@ -117,8 +157,13 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 	result := make([]SupplierReconciliation, 0, len(rows))
 	for _, line := range rows {
 		r := SupplierReconciliation{Line: line, Match: "unmatched"}
+		if err := model.DB.Where("charge_id = ?", line.ID).Order("digest").Find(&r.Settlements).Error; err != nil {
+			return nil, err
+		}
 		if len(rows) > 1 {
 			r.Match = "supplier_revision_requires_review"
+		} else if len(r.Settlements) > 1 {
+			r.Match = "settlement_revision_requires_review"
 		} else if line.RequestID == "" {
 			r.Match = "no_supplier_request_id"
 		} else {

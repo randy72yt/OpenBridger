@@ -192,7 +192,11 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 			RequestID string
 			Revisions int64
 		}
-		err := model.DB.WithContext(ctx).Model(&model.SupplierCharge{}).Select("line_id, MIN(request_id) AS request_id, COUNT(*) AS revisions").Where("channel_id = ? AND key_ref = ? AND occurred_at >= ? AND occurred_at <= ? AND line_id > ?", channel, key, since, until, last).Group("line_id").Order("line_id").Limit(pageSize).Scan(&page).Error
+		err := model.DB.WithContext(ctx).Model(&model.SupplierCharge{}).
+			Joins("LEFT JOIN supplier_charge_settlements ON supplier_charge_settlements.charge_id = supplier_charges.id").
+			Select("line_id, MIN(request_id) AS request_id, COUNT(*) AS revisions").
+			Where("channel_id = ? AND key_ref = ? AND occurred_at >= ? AND occurred_at <= ? AND line_id > ?", channel, key, since, until, last).
+			Group("line_id").Order("line_id").Limit(pageSize).Scan(&page).Error
 		if err != nil {
 			return 0, err
 		}

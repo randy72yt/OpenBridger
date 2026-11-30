@@ -80,7 +80,7 @@ func qaRunOnDatabase(t *testing.T, dbType common.DatabaseType, openDB func(strin
 
 	models := []any{
 		&model.Option{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{},
-		&model.UpstreamModelOffer{}, &model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{}, &model.UpstreamCostCalibration{},
+		&model.UpstreamModelOffer{}, &model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierChargeSettlement{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{}, &model.UpstreamCostCalibration{},
 		&model.ModelPricePolicy{}, &model.ModelPriceProposal{},
 	}
 	require.NoError(t, database.Migrator().DropTable(models...))

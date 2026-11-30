@@ -55,7 +55,7 @@ func main() {
 		check(model.LOG_DB.Create(&model.Log{ModelName: "upgrade-test", RequestId: "migration-fixture", Type: model.LogTypeConsume, Quota: 38}).Error)
 		return
 	}
-	for _, table := range []string{"supplier_catalogs", "supplier_scopes", "supplier_charges", "supplier_ledger_cursors"} {
+	for _, table := range []string{"supplier_catalogs", "supplier_scopes", "supplier_charges", "supplier_charge_settlements", "supplier_ledger_cursors"} {
 		if !model.DB.Migrator().HasTable(table) {
 			panic("missing table: " + table)
 		}

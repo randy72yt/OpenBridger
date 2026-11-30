@@ -289,3 +289,55 @@ func TestSupplierModelGroupOverridesGenericRate(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, override, value)
 }
+
+func TestSupplierSettlementReimportAndCalibration(t *testing.T) {
+	const channel = 98154
+	key := supplierKeyRef("fixture")
+	const invoice = `{"id":123,"request_id":"provider-settlement-sample","created_at":200,"model_name":"fixture","group":"default","quota":2,"prompt_tokens":4389,"completion_tokens":7,"cache_read_tokens":4224}`
+	var legacy upstreamUsageLogRecord
+	require.NoError(t, common.UnmarshalJsonStr(invoice, &legacy))
+	legacy.KeyRef = key
+	require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{legacy}))
+	initial, err := ReconcileSupplierCharges(channel, key, 123)
+	require.NoError(t, err)
+	require.Len(t, initial, 1)
+	assert.Empty(t, initial[0].Settlements)
+
+	const terms = `{"group_ratio":0.23,"quota_per_unit_snapshot":500000,"quota_consumption_factor":0.14705882352941177,"matched_tier":"standard","billing_source":"wallet","irrelevant":"unrelated"}`
+	for _, wrapped := range []bool{true, false} {
+		payload := terms
+		if wrapped {
+			payload = strconv.Quote(terms)
+		}
+		var observed upstreamUsageLogRecord
+		require.NoError(t, common.UnmarshalJsonStr(invoice[:len(invoice)-1]+`,"other":`+payload+"}", &observed))
+		observed.KeyRef = key
+		require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{observed}))
+	}
+	result, err := ReconcileSupplierCharges(channel, key, 123)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, initial[0].Line.ID, result[0].Line.ID)
+	require.Len(t, result[0].Settlements, 1)
+	seen := result[0].Settlements[0].Terms
+	assert.Equal(t, "0.14705882352941177", seen.ConsumptionFactor.String())
+	assert.Equal(t, "500000", seen.QuotaPerUnit.String())
+	assert.Equal(t, "0.23", seen.GroupRatio.String())
+	offer := map[string]model.UpstreamModelOffer{"fixture": {PublicModel: "fixture", InputCost: 0.2, OutputCost: 1.2, CacheReadCost: 0.02}}
+	legacy.Settlement = &seen
+	samples, skipped := buildCalibrationSamples([]upstreamUsageLogRecord{legacy}, offer, 999)
+	assert.Empty(t, samples)
+	assert.Equal(t, 1, skipped)
+	seen.ConsumptionFactor = "1"
+	samples, skipped = buildCalibrationSamples([]upstreamUsageLogRecord{legacy}, offer, 999)
+	require.Len(t, samples, 1)
+	assert.Zero(t, skipped)
+	assert.InDelta(t, 0.000004, samples[0].BilledUSD, 1e-14)
+	require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{legacy}))
+	result, err = ReconcileSupplierCharges(channel, key, 123)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "settlement_revision_requires_review", result[0].Match)
+	require.Len(t, result[0].Settlements, 2)
+	assert.Equal(t, "2", result[0].Line.SupplierQuota)
+}

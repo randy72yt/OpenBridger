@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -50,11 +51,41 @@ type SupplierCharge struct {
 	CacheReadTokens  *float64 `json:"cache_read_tokens"`
 }
 
-func StoreSupplierCharges(rows []SupplierCharge) error {
+// Keep settlement observations separate from the identity of a charged line.
+// Re-reading an old invoice with richer data must not create a second charge.
+type SupplierSettlementTerms struct {
+	BaseGroupRatio    json.Number `json:"base_group_ratio,omitempty"`
+	GroupRatio        json.Number `json:"group_ratio,omitempty"`
+	ConsumptionFactor json.Number `json:"quota_consumption_factor,omitempty"`
+	QuotaPerUnit      json.Number `json:"quota_per_unit_snapshot,omitempty"`
+	TimeFactor        json.Number `json:"time_factor,omitempty"`
+	TierFactor        json.Number `json:"pricing_tier_factor,omitempty"`
+	MatchedTier       string      `json:"matched_tier,omitempty"`
+	BillingSource     string      `json:"billing_source,omitempty"`
+	BillingMode       string      `json:"billing_mode,omitempty"`
+	ExpressionBase64  string      `json:"expr_b64,omitempty"`
+	EvaluatedAt       json.Number `json:"price_evaluated_at,omitempty"`
+}
+
+type SupplierChargeSettlement struct {
+	ChargeID string                  `gorm:"type:char(64);primaryKey" json:"-"`
+	Digest   string                  `gorm:"type:char(64);primaryKey" json:"-"`
+	Terms    SupplierSettlementTerms `gorm:"serializer:json;type:text" json:"terms"`
+}
+
+func StoreSupplierCharges(rows []SupplierCharge, evidence []SupplierChargeSettlement) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	return DB.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 50).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 50).Error; err != nil {
+			return err
+		}
+		if len(evidence) == 0 {
+			return nil
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(evidence, 50).Error
+	})
 }
 
 func LatestSupplierCatalog(db *gorm.DB, channel int, key string) (*SupplierCatalog, error) {

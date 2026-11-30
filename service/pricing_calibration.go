@@ -115,18 +115,20 @@ type PricingCalibrationResult struct {
 // Quota is what the provider actually charged; the token columns let us rebuild
 // what our own price table would have charged for the same request.
 type upstreamUsageLogRecord struct {
-	ID               int64                                        `json:"id"`
-	RequestID        string                                       `json:"request_id,omitempty"`
-	OriginalQuota    string                                       `json:"-"`
-	TokenFields      struct{ Prompt, Completion, Cache *float64 } `json:"-"`
-	KeyRef           string                                       `json:"-"`
-	CreatedAt        int64                                        `json:"created_at"`
-	ModelName        string                                       `json:"model_name"`
-	Quota            float64                                      `json:"quota"`
-	PromptTokens     float64                                      `json:"prompt_tokens"`
-	CompletionTokens float64                                      `json:"completion_tokens"`
-	CacheReadTokens  float64                                      `json:"cache_read_tokens"`
-	Group            string                                       `json:"group"`
+	ID                int64                                        `json:"id"`
+	RequestID         string                                       `json:"request_id,omitempty"`
+	OriginalQuota     string                                       `json:"-"`
+	Settlement        *model.SupplierSettlementTerms               `json:"-"`
+	SettlementInvalid bool                                         `json:"-"`
+	TokenFields       struct{ Prompt, Completion, Cache *float64 } `json:"-"`
+	KeyRef            string                                       `json:"-"`
+	CreatedAt         int64                                        `json:"created_at"`
+	ModelName         string                                       `json:"model_name"`
+	Quota             float64                                      `json:"quota"`
+	PromptTokens      float64                                      `json:"prompt_tokens"`
+	CompletionTokens  float64                                      `json:"completion_tokens"`
+	CacheReadTokens   float64                                      `json:"cache_read_tokens"`
+	Group             string                                       `json:"group"`
 }
 
 // Some providers return a page object and older providers return the list directly.
@@ -745,7 +747,7 @@ func buildCalibrationSamples(records []upstreamUsageLogRecord, offers map[string
 	samples := make([]calibrationSample, 0, len(records))
 	skipped := 0
 	for _, record := range records {
-		if record.Quota <= 0 || record.ModelName == "" {
+		if record.Quota <= 0 || record.ModelName == "" || record.SettlementInvalid {
 			skipped++
 			continue
 		}
@@ -766,11 +768,31 @@ func buildCalibrationSamples(records []upstreamUsageLogRecord, offers map[string
 			skipped++
 			continue
 		}
+		units := quotaPerUnit
+		if terms := record.Settlement; terms != nil {
+			// Vendor wallet units subject to another conversion cannot calibrate
+			// a USD quote. Preserve the invoice separately for reconciliation.
+			if terms.ConsumptionFactor != "" {
+				factor, err := terms.ConsumptionFactor.Float64()
+				if err != nil || factor != 1 {
+					skipped++
+					continue
+				}
+			}
+			if terms.QuotaPerUnit != "" {
+				snapshot, err := terms.QuotaPerUnit.Float64()
+				if err != nil || snapshot <= 0 || math.IsInf(snapshot, 0) || math.IsNaN(snapshot) {
+					skipped++
+					continue
+				}
+				units = snapshot
+			}
+		}
 		samples = append(samples, calibrationSample{
 			PublicModel:   offer.PublicModel,
 			UpstreamModel: record.ModelName,
 			Group:         strings.TrimSpace(record.Group),
-			BilledUSD:     record.Quota / quotaPerUnit,
+			BilledUSD:     record.Quota / units,
 			TheoryUSD:     theory,
 		})
 	}
