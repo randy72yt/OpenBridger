@@ -210,20 +210,26 @@ func TestSupplierLedgerReplayAndIncompletePages(t *testing.T) {
 	key := supplierKeyRef(ch.Key)
 	for _, m := range []int32{1, 2, 3} {
 		mode.Store(m)
-		ran, err := collectSupplierLedger(context.Background(), &ch, now)
+		pass, err := collectSupplierLedger(context.Background(), &ch, now)
 		require.Error(t, err)
-		require.False(t, ran)
+		require.False(t, pass.Completed)
 		var n int64
 		require.NoError(t, model.DB.Model(&model.SupplierLedgerCursor{}).Where("channel_id = ?", chID).Count(&n).Error)
 		require.Zero(t, n)
 	}
 	mode.Store(0)
-	ran, err := collectSupplierLedger(context.Background(), &ch, now)
+	// The initial fetch covers a week. A six-day-old OB-only request still
+	// belongs to this reconciliation even though the next pass overlaps one day.
+	proof := model.NewLogOther()
+	proof.SetAdmin("supplier_key_ref", key)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Type: model.LogTypeConsume, CreatedAt: now - 6*86400, ChannelId: chID, RequestId: "backfill-ob", UpstreamRequestId: "backfill-supplier", Other: proof.JSONString()}).Error)
+	pass, err := collectSupplierLedger(context.Background(), &ch, now)
 	require.NoError(t, err)
-	require.True(t, ran)
-	ran, err = collectSupplierLedger(context.Background(), &ch, now+300)
+	require.True(t, pass.Completed)
+	require.EqualValues(t, 1, pass.Unbilled)
+	pass, err = collectSupplierLedger(context.Background(), &ch, now+300)
 	require.NoError(t, err)
-	require.False(t, ran)
+	require.False(t, pass.Completed)
 	require.NoError(t, model.AdvanceSupplierLedgerCursor(context.Background(), chID, key, now-100))
 	var cursor model.SupplierLedgerCursor
 	require.NoError(t, model.DB.Where("channel_id = ? AND key_ref = ?", chID, key).First(&cursor).Error)
@@ -505,4 +511,22 @@ func TestCatalogOrderDoesNotChangeProcurementScope(t *testing.T) {
 	require.NotEmpty(t, first)
 	require.Equal(t, first, put(b))
 	require.NotEqual(t, first, put(strings.Replace(b, `"auto_groups":["a","b"]`, `"auto_groups":["b","a"]`, 1)))
+}
+
+func TestOutboundLedgerDetectsOnlyScopedMissingInvoices(t *testing.T) {
+	const channel = 98165
+	key := supplierKeyRef("scope-A")
+	other := model.NewLogOther()
+	other.SetAdmin("supplier_key_ref", key)
+	for i, id := range []string{"has-invoice", "wrong-key-invoice", ""} {
+		require.NoError(t, model.LOG_DB.Create(&model.Log{Type: model.LogTypeConsume, ChannelId: channel, CreatedAt: 20, RequestId: fmt.Sprintf("scoped-%d", i), UpstreamRequestId: id, Other: other.JSONString()}).Error)
+	}
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Type: model.LogTypeConsume, ChannelId: channel, CreatedAt: 20, RequestId: "legacy-unscoped", UpstreamRequestId: "unknown-scope"}).Error)
+	require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{
+		{ID: 1, RequestID: "has-invoice", KeyRef: key, CreatedAt: 21, OriginalQuota: "1"},
+		{ID: 2, RequestID: "wrong-key-invoice", KeyRef: supplierKeyRef("scope-B"), CreatedAt: 21, OriginalQuota: "1"},
+	}))
+	n, err := supplierRequestsWithoutInvoices(context.Background(), channel, key, 10, 30)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, n)
 }

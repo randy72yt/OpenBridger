@@ -30,7 +30,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	err := model.DB.WithContext(ctx).Model(&model.SupplierCatalog{}).Distinct("channel_id").Pluck("channel_id", &ids).Error
 	var failures []error
 	completed := 0
-	unmatched := int64(0)
+	var unmatched, unbilled int64
 	if err != nil {
 		failures = append(failures, err)
 	}
@@ -52,20 +52,13 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 			copy := *channel
 			copy.ChannelInfo.IsMultiKey = false
 			copy.Key = key
-			ran, err := collectSupplierLedger(ctx, &copy, common.GetTimestamp())
+			pass, err := collectSupplierLedger(ctx, &copy, common.GetTimestamp())
 			if err != nil {
 				failures = append(failures, fmt.Errorf("channel %d: %w", id, err))
-			} else if ran {
+			} else if pass.Completed {
 				completed++
-				// Allow both log writers two hours to settle before raising a mismatch.
-				// The overlap covers the daily run and a delayed preceding pass.
-				now := common.GetTimestamp()
-				n, matchErr := unmatchedSupplierLines(ctx, id, supplierKeyRef(key), now-48*3600, now-2*3600)
-				if matchErr != nil {
-					failures = append(failures, fmt.Errorf("channel %d reconciliation: %w", id, matchErr))
-				} else {
-					unmatched += n
-				}
+				unmatched += pass.Unmatched
+				unbilled += pass.Unbilled
 			}
 		}
 	}
@@ -75,12 +68,12 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		state = model.SystemTaskStatusFailed
 		message = err.Error()
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "unmatched_invoice_lines": unmatched}, message); err != nil {
+	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "unmatched_invoice_lines": unmatched, "ob_requests_without_invoice": unbilled}, message); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 		return
 	}
-	if (state == model.SystemTaskStatusFailed || unmatched > 0) && ctx.Err() == nil {
-		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。有 %d 条上游账单在入账等待期后仍有身份、版本或用量差异。", unmatched))
+	if (state == model.SystemTaskStatusFailed || unmatched > 0 || unbilled > 0) && ctx.Err() == nil {
+		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。等待入账后，%d 条上游账单有身份、版本或用量差异，另有 %d 条已确认 Key 的 OB 消费缺上游账单。", unmatched, unbilled))
 	}
 }
 func init() { RegisterSystemTaskHandler(supplierLedgerHandler{}) }
@@ -101,35 +94,41 @@ func enabledSupplierKeys(ch *model.Channel) []string {
 	return keys
 }
 
-func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (bool, error) {
+type supplierLedgerPass struct {
+	Completed           bool
+	Unmatched, Unbilled int64
+}
+
+func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (supplierLedgerPass, error) {
+	var pass supplierLedgerPass
 	key := supplierKeyRef(ch.Key)
 	var cursor model.SupplierLedgerCursor
 	err := model.DB.WithContext(ctx).Where("channel_id = ? AND key_ref = ?", ch.Id, key).First(&cursor).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, err
+		return pass, err
 	}
 	const day = int64(24 * time.Hour / time.Second)
 	if cursor.Through > 0 && now-cursor.Through < day {
 		if now-cursor.Through < 6*3600 {
-			return false, nil
+			return pass, nil
 		}
 		var count int64
 		// Cutovers and normal traffic both produce consume/error log rows.
 		if err := model.LOG_DB.WithContext(ctx).Model(&model.Log{}).Where("channel_id = ? AND created_at > ? AND type IN ?", ch.Id, cursor.Through, []int{model.LogTypeConsume, model.LogTypeError}).Limit(1).Count(&count).Error; err != nil {
-			return false, err
+			return pass, err
 		}
 		if count == 0 {
 			// A new upstream quote can need review even before another model call.
 			var quotes []model.SupplierCatalog
 			if err := model.DB.WithContext(ctx).Select("id", "payload").Where("channel_id = ? AND key_ref = ?", ch.Id, key).Order("observed_at DESC, id DESC").Limit(2).Find(&quotes).Error; err != nil {
-				return false, err
+				return pass, err
 			}
 			if len(quotes) == 2 && !sameSupplierQuotes(quotes[0].Payload, quotes[1].Payload) {
 				count = 1
 			}
 		}
 		if count == 0 {
-			return false, nil
+			return pass, nil
 		}
 	}
 	since := cursor.Through - day // overlap catches late postings and is idempotent
@@ -138,12 +137,27 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (b
 	}
 	client, err := newUpstreamUsageLogClient(ctx, ch)
 	if err != nil {
-		return false, err
+		return pass, err
 	}
 	if err := importSupplierWindow(ctx, client, ch.Id, since, now); err != nil {
-		return false, err
+		return pass, err
 	}
-	return true, model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, now)
+	// Allow both systems two hours to finish writing, and reconcile the
+	// entire imported range before checkpointing even after a long outage.
+	cutoff := now - 2*3600
+	pass.Unmatched, err = unmatchedSupplierLines(ctx, ch.Id, key, since, cutoff)
+	if err != nil {
+		return pass, err
+	}
+	pass.Unbilled, err = supplierRequestsWithoutInvoices(ctx, ch.Id, key, since, cutoff)
+	if err != nil {
+		return pass, err
+	}
+	if err = model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, now); err != nil {
+		return pass, err
+	}
+	pass.Completed = true
+	return pass, nil
 }
 
 // Preserve every raw pricing field, including unknown media specifications.
@@ -299,5 +313,54 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 			return unresolved, nil
 		}
 		last = page[len(page)-1].LineID
+	}
+}
+
+// Look in the opposite direction as well: starting only from supplier charges
+// cannot detect a billed OB request that the supplier never included.
+// Historical requests without a captured key remain unattributed.
+func supplierRequestsWithoutInvoices(ctx context.Context, channel int, key string, since, until int64) (int64, error) {
+	const pageSize = 200
+	var missing int64
+	for offset := 0; ; offset += pageSize {
+		var logs []model.Log
+		err := model.LOG_DB.WithContext(ctx).Select("upstream_request_id", "other").
+			Where("channel_id = ? AND type = ? AND created_at >= ? AND created_at <= ?", channel, model.LogTypeConsume, since, until).
+			Order("created_at, request_id, upstream_request_id").Limit(pageSize).Offset(offset).Find(&logs).Error
+		if err != nil {
+			return 0, err
+		}
+		var ids []string
+		for _, log := range logs {
+			if supplierLogKeyRef(log.Other) != key {
+				continue
+			}
+			if log.UpstreamRequestId == "" {
+				missing++
+				continue
+			}
+			ids = append(ids, log.UpstreamRequestId)
+		}
+		if len(ids) > 0 {
+			var found []string
+			err := model.DB.WithContext(ctx).Model(&model.SupplierCharge{}).Distinct("request_id").
+				Where("channel_id = ? AND key_ref = ? AND request_id IN ?", channel, key, ids).
+				Pluck("request_id", &found).Error
+			if err != nil {
+				return 0, err
+			}
+			invoiced := make(map[string]bool, len(found))
+			for _, id := range found {
+				invoiced[id] = true
+			}
+			for _, id := range ids {
+				if !invoiced[id] {
+					missing++
+				}
+			}
+		}
+		if len(logs) < pageSize {
+			return missing, nil
+		}
 	}
 }
