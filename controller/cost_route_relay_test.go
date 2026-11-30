@@ -59,6 +59,7 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	var rejected, served atomic.Int32
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rejected.Add(1)
+		w.Header().Set(common.RequestIdKey, "rejected-supplier-attempt")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(429)
 		fmt.Fprint(w, `{"error":{"message":"rejected"}}`)
@@ -66,6 +67,8 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	t.Cleanup(slow.Close)
 	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		call := served.Add(1)
+		w.Header().Set(common.RequestIdKey, fmt.Sprintf("supplier-bill-%d", call))
+		w.Header().Set("X-Request-Id", "upstream-inference-trace")
 		cached := 0
 		if call == 2 {
 			cached = 16
@@ -112,6 +115,7 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	var log model.Log
 	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).First(&log).Error)
 	require.Equal(t, drill.Candidates[1].ChannelID, log.ChannelId)
+	require.Equal(t, "supplier-bill-1", log.UpstreamRequestId)
 	require.Equal(t, 215, log.Quota)
 	require.Equal(t, textRelayBillingStartQuota-log.Quota, reloadTextRelayQuota(t, user.Id))
 	require.Equal(t, textRelayBillingStartQuota-log.Quota, reloadTextRelayTokenQuota(t, token.Id))
@@ -125,7 +129,19 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	require.EqualValues(t, 2, countTextRelayConsumeLogs(t, user.Id))
 	var hit model.Log
 	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Last(&hit).Error)
+	require.Equal(t, "supplier-bill-2", hit.UpstreamRequestId)
 	require.Equal(t, 143, hit.Quota)
+	// Reconcile on the supplier billing ID retained by the live relay. Both
+	// the inference trace header and the JSON completion ID differ from it.
+	keyRef := proposal.Policy.Profiles[0].Candidates[1].KeyRef
+	line := model.SupplierCharge{ID: "cached-invoice", ChannelID: hit.ChannelId, KeyRef: keyRef, LineID: 2, RequestID: "supplier-bill-2", UpstreamModel: name, SettlementGroup: "default", SupplierQuota: "12", PromptTokens: common.GetPointer(18.0), CompletionTokens: common.GetPointer(5.0), CacheReadTokens: common.GetPointer(16.0)}
+	require.NoError(t, db.Create(&line).Error)
+	matched, err := service.ReconcileSupplierCharges(hit.ChannelId, keyRef, line.LineID)
+	require.NoError(t, err)
+	require.Len(t, matched, 1)
+	require.Equal(t, "request_id", matched[0].Match)
+	require.Equal(t, "matched", matched[0].UsageCheck)
+	require.Equal(t, &hit.Quota, matched[0].OBQuota)
 	require.Equal(t, drill.Candidates[1].ChannelID, hit.ChannelId)
 	require.Equal(t, textRelayBillingStartQuota-215-143, reloadTextRelayQuota(t, user.Id))
 	require.Equal(t, textRelayBillingStartQuota-215-143, reloadTextRelayTokenQuota(t, token.Id))
