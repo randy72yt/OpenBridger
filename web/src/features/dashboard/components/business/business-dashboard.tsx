@@ -300,6 +300,7 @@ export function BusinessDashboard() {
         value: formatUSD(summary.consumption_usd),
         subtitle: t('business.kpi.consumptionSub', {
           requests: formatCompactInt(summary.total_requests),
+          tests: formatCompactInt(summary.channel_test_requests ?? 0),
           tokens: formatCompactInt(summary.total_tokens),
         }),
         icon: Activity,

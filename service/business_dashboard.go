@@ -15,7 +15,9 @@ import (
 
 const (
 	MaxBusinessDashboardRangeSeconds int64 = 366 * 86400
-	maxDirectDailyLogScan            int64 = 100000
+	// Use all three fields so a real API key named 模型测试 still counts.
+	channelTestLogSQL = "token_id = 0 AND token_name = '" + model.ChannelTestLogLabel + "' AND content = '" + model.ChannelTestLogLabel + "'"
+	customerQuotaSQL  = "COALESCE(SUM(CASE WHEN " + channelTestLogSQL + " THEN 0 ELSE quota END), 0)"
 )
 
 type BusinessDashboardRates struct {
@@ -41,6 +43,7 @@ type BusinessDashboardSummary struct {
 	EstimatedGrossProfitUSD float64  `json:"estimated_gross_profit_usd"`
 	EstimatedGrossMarginPct *float64 `json:"estimated_gross_margin_pct"`
 	CostCoveragePct         float64  `json:"cost_coverage_pct"`
+	ChannelTestRequests     int64    `json:"channel_test_requests"`
 	TotalRequests           int64    `json:"total_requests"`
 	TotalTokens             int64    `json:"total_tokens"`
 	TotalUsers              int64    `json:"total_users"`
@@ -527,8 +530,8 @@ func ComputeBusinessDashboard(
 	var activeLogUsers int64
 	if err := logDB.Model(&model.Log{}).
 		Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
-		Distinct("user_id").
-		Count(&activeLogUsers).Error; err != nil {
+		Select("COUNT(DISTINCT CASE WHEN " + channelTestLogSQL + " THEN NULL ELSE user_id END)").
+		Scan(&activeLogUsers).Error; err != nil {
 		return nil, err
 	}
 
@@ -536,12 +539,13 @@ func ComputeBusinessDashboard(
 		ChannelID        int    `gorm:"column:channel_id"`
 		ModelName        string `gorm:"column:model_name"`
 		Requests         int64  `gorm:"column:requests"`
+		ChannelTests     int64  `gorm:"column:channel_tests"`
 		Quota            int64  `gorm:"column:quota"`
 		PromptTokens     int64  `gorm:"column:prompt_tokens"`
 		CompletionTokens int64  `gorm:"column:completion_tokens"`
 	}
 	if err := logDB.Model(&model.Log{}).
-		Select("channel_id, model_name, COUNT(*) AS requests, COALESCE(SUM(quota), 0) AS quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens").
+		Select("channel_id, model_name, COUNT(*) AS requests, SUM(CASE WHEN "+channelTestLogSQL+" THEN 1 ELSE 0 END) AS channel_tests, "+customerQuotaSQL+" AS quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens").
 		Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
 		Group("channel_id, model_name").
 		Scan(&logGroupRows).Error; err != nil {
@@ -550,6 +554,7 @@ func ComputeBusinessDashboard(
 
 	var (
 		totalRequests          int64
+		totalChannelTests      int64
 		totalTokens            int64
 		totalConsumptionUSD    float64
 		costedConsumptionUSD   float64
@@ -563,6 +568,7 @@ func ComputeBusinessDashboard(
 
 	for _, row := range logGroupRows {
 		totalRequests += row.Requests
+		totalChannelTests += row.ChannelTests
 		totalTokens += row.PromptTokens + row.CompletionTokens
 		consUSD := float64(row.Quota) / quotaPerUnit
 		totalConsumptionUSD += consUSD
@@ -626,14 +632,16 @@ func ComputeBusinessDashboard(
 		ModelName string `gorm:"column:model_name"`
 		Quota     int64  `gorm:"column:quota"`
 	}
-	if err := db.Model(&model.QuotaData{}).
-		Select("created_at, channel_id, model_name, COALESCE(SUM(quota), 0) AS quota").
-		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
-		Group("created_at, channel_id, model_name").
-		Scan(&quotaHourlyRows).Error; err != nil {
-		return nil, err
-	}
+	if totalChannelTests == 0 {
+		if err := db.Model(&model.QuotaData{}).
+			Select("created_at, channel_id, model_name, COALESCE(SUM(quota), 0) AS quota").
+			Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
+			Group("created_at, channel_id, model_name").
+			Scan(&quotaHourlyRows).Error; err != nil {
+			return nil, err
+		}
 
+	}
 	if len(quotaHourlyRows) > 0 {
 		for _, qRow := range quotaHourlyRows {
 			pt := ensureDay(qRow.CreatedAt)
@@ -647,7 +655,7 @@ func ComputeBusinessDashboard(
 				pt.EstimatedCostUSD += consUSD * ratio
 			}
 		}
-	} else if totalRequests > 0 && totalRequests <= maxDirectDailyLogScan {
+	} else if totalRequests > 0 {
 		var rawLogs []struct {
 			CreatedAt        int64  `gorm:"column:created_at"`
 			ChannelID        int    `gorm:"column:channel_id"`
@@ -656,20 +664,24 @@ func ComputeBusinessDashboard(
 			PromptTokens     int64  `gorm:"column:prompt_tokens"`
 			CompletionTokens int64  `gorm:"column:completion_tokens"`
 		}
+		// Hourly quota rows combine paid usage and test quotes. Read both
+		// amounts and tokens from the same log rows for these UTC days.
+		const dayBucket = "(created_at - (created_at % 86400))"
 		if err := logDB.Model(&model.Log{}).
-			Select("created_at, channel_id, model_name, quota, prompt_tokens, completion_tokens").
+			Select(dayBucket+" AS created_at, channel_id, model_name, "+customerQuotaSQL+" AS quota, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens").
 			Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
-			Find(&rawLogs).Error; err == nil {
-			for _, rl := range rawLogs {
-				pt := ensureDay(rl.CreatedAt)
-				if pt == nil {
-					continue
-				}
-				pt.ConsumptionUSD += float64(rl.Quota) / quotaPerUnit
-				if unitCost, ok := offerUnitCostMap[offerMapKey(rl.ChannelID, rl.ModelName)]; ok {
-					pt.EstimatedCostUSD += (float64(rl.PromptTokens)*unitCost.inputUSDPerMillion +
-						float64(rl.CompletionTokens)*unitCost.outputUSDPerMillion) / 1e6
-				}
+			Group(dayBucket + ", channel_id, model_name").Scan(&rawLogs).Error; err != nil {
+			return nil, err
+		}
+		for _, rl := range rawLogs {
+			pt := ensureDay(rl.CreatedAt)
+			if pt == nil {
+				continue
+			}
+			pt.ConsumptionUSD += float64(rl.Quota) / quotaPerUnit
+			if unitCost, ok := offerUnitCostMap[offerMapKey(rl.ChannelID, rl.ModelName)]; ok {
+				pt.EstimatedCostUSD += (float64(rl.PromptTokens)*unitCost.inputUSDPerMillion +
+					float64(rl.CompletionTokens)*unitCost.outputUSDPerMillion) / 1e6
 			}
 		}
 	}
@@ -734,6 +746,7 @@ func ComputeBusinessDashboard(
 		EstimatedGrossMarginPct: grossMarginPct,
 		CostCoveragePct:         costCoveragePct,
 		TotalRequests:           totalRequests,
+		ChannelTestRequests:     totalChannelTests,
 		TotalTokens:             totalTokens,
 		TotalUsers:              userSnapshot.TotalUsers,
 		NewUsers:                int64(len(newUserCreatedTimes)),

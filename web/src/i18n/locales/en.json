@@ -908,7 +908,7 @@
     "business.kpi.channelBalance": "Upstream Balance",
     "business.kpi.channelBalanceSub": "Redeemed vouchers {{promo}} ({{count}})",
     "business.kpi.consumption": "Quota Consumption",
-    "business.kpi.consumptionSub": "{{requests}} reqs · {{tokens}} tokens",
+    "business.kpi.consumptionSub": "{{requests}} requests ({{tests}} channel tests) · {{tokens}} tokens",
     "business.kpi.estimatedCost": "Est. Upstream Cost",
     "business.kpi.estimatedCostSub": "Coverage {{coverage}} · Uncosted {{uncosted}}",
     "business.kpi.grossProfit": "Quota face value less quoted cost",

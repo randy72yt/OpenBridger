@@ -147,6 +147,7 @@ type SupplierReconciliation struct {
 	Match              string                           `json:"match"`
 	OBRequestID        string                           `json:"ob_request_id,omitempty"`
 	OBQuota            *int                             `json:"ob_quota,omitempty"`
+	OBChannelTestQuote *int                             `json:"ob_channel_test_quote,omitempty"`
 	OBModel            string                           `json:"ob_model,omitempty"`
 	OBPromptTokens     *int                             `json:"ob_prompt_tokens,omitempty"`
 	OBCompletionTokens *int                             `json:"ob_completion_tokens,omitempty"`
@@ -233,7 +234,12 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 				r.OBModel = logs[0].ModelName
 				r.OBLogType = logs[0].Type
 				if logs[0].Type == model.LogTypeConsume {
-					r.OBQuota = &logs[0].Quota
+					log := &logs[0]
+					r.OBQuota = &log.Quota
+					if log.TokenId == 0 && log.TokenName == model.ChannelTestLogLabel && log.Content == model.ChannelTestLogLabel {
+						r.OBChannelTestQuote = &log.Quota
+						r.OBQuota = new(int) // channel tests do not settle user quota
+					}
 					r.OBPromptTokens = &logs[0].PromptTokens
 					r.OBCompletionTokens = &logs[0].CompletionTokens
 					r.OBCacheReadTokens = supplierLogCacheRead(logs[0])

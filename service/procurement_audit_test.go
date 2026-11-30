@@ -150,6 +150,18 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, noRoute.SelectedChannel)
 	assert.Equal(t, "below_margin_floor", noRoute.Candidates[1].Blocker)
+	// A historical channel test still matches its supplier invoice and usage.
+	// Its logged quote was never settled against a user.
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("channel_id = ? AND request_id = ?", channelID, "ob-id").
+		Updates(map[string]any{"token_name": model.ChannelTestLogLabel, "content": model.ChannelTestLogLabel}).Error)
+	testRows, err := ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, testRows, 1)
+	assert.Equal(t, "request_id", testRows[0].Match)
+	require.NotNil(t, testRows[0].OBQuota)
+	assert.Zero(t, *testRows[0].OBQuota)
+	require.NotNil(t, testRows[0].OBChannelTestQuote)
+	assert.Equal(t, 38, *testRows[0].OBChannelTestQuote)
 	scope.Groups = nil
 	require.NoError(t, ReviewSupplierScope(scope, 1))
 	_, err = currentOffer(modelName, channelID, common.GetTimestamp())

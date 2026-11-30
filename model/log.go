@@ -56,6 +56,10 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 	return input, nil
 }
 
+// ChannelTestLogLabel is written by the channel test handler, which records
+// a quoted quota without settling a user's wallet or subscription.
+const ChannelTestLogLabel = "模型测试"
+
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`

@@ -200,6 +200,7 @@ export interface BusinessDashboardSummary {
   estimated_gross_profit_usd: number
   estimated_gross_margin_pct: number | null
   cost_coverage_pct: number
+  channel_test_requests?: number
   total_requests: number
   total_tokens: number
   total_users: number

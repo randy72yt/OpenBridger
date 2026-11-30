@@ -908,7 +908,7 @@
     "business.kpi.channelBalance": "上游渠道總餘額",
     "business.kpi.channelBalanceSub": "兌換碼核銷 {{promo}}（{{count}} 張）",
     "business.kpi.consumption": "帳面消耗總額",
-    "business.kpi.consumptionSub": "{{requests}} 次呼叫 · {{tokens}} Tokens",
+    "business.kpi.consumptionSub": "{{requests}} 次呼叫（含 {{tests}} 次渠道測試）· {{tokens}} Tokens",
     "business.kpi.estimatedCost": "預估上游成本",
     "business.kpi.estimatedCostSub": "報價覆蓋率 {{coverage}} · 未關聯 {{uncosted}}",
     "business.kpi.grossProfit": "帳面消耗減報價成本",

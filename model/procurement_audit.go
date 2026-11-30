@@ -99,7 +99,7 @@ func SupplierChargeLogs(channel int, requestID string) ([]Log, error) {
 	if requestID == "" {
 		return rows, nil
 	}
-	err := LOG_DB.Select("id", "type", "request_id", "quota", "model_name", "created_at", "other", "prompt_tokens", "completion_tokens").
+	err := LOG_DB.Select("id", "type", "request_id", "quota", "token_id", "token_name", "content", "model_name", "created_at", "other", "prompt_tokens", "completion_tokens").
 		Where("channel_id = ? AND upstream_request_id = ? AND type IN ?", channel, requestID, []int{LogTypeConsume, LogTypeError}).Limit(2).Find(&rows).Error
 	return rows, err
 }

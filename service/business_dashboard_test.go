@@ -127,9 +127,16 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	//    -> Billed user quota = 5,000,000 ($10.00) -> Gross Profit = $5.20 (52.00% margin)
 	// 2) Channel 2, custom-llm (uncosted): billed user quota = 1,000,000 ($2.00)
 	logs := []model.Log{
-		{UserId: 101, CreatedAt: day1, Type: model.LogTypeConsume, ModelName: "gpt-4o", ChannelId: 1, Quota: 5000000, PromptTokens: 1000000, CompletionTokens: 500000, RequestId: "req-1"},
+		{UserId: 101, CreatedAt: day1, Type: model.LogTypeConsume, ModelName: "gpt-4o", ChannelId: 1, TokenId: 42, TokenName: model.ChannelTestLogLabel, Content: model.ChannelTestLogLabel, Quota: 5000000, PromptTokens: 1000000, CompletionTokens: 500000, RequestId: "req-1"},
 		{UserId: 102, CreatedAt: day2, Type: model.LogTypeConsume, ModelName: "custom-llm", ChannelId: 2, Quota: 1000000, PromptTokens: 200000, CompletionTokens: 100000, RequestId: "req-2"},
 	}
+	// A paid key can have the same name as the internal test marker.
+	// Only the test with token_id=0 is unbilled. Its upstream cost is $1.60.
+	logs = append(logs, model.Log{UserId: 103, CreatedAt: day1, Type: model.LogTypeConsume,
+		ModelName: "gpt-4o", ChannelId: 1, TokenName: model.ChannelTestLogLabel, Content: model.ChannelTestLogLabel,
+		Quota: 4000000, PromptTokens: 1000000, RequestId: "channel-test"})
+	// Legacy hourly data contains the nominal test quota and cannot distinguish it.
+	require.NoError(t, db.Create(&model.QuotaData{ChannelID: 1, ModelName: "gpt-4o", CreatedAt: day1, Quota: 9000000}).Error)
 	for i := range logs {
 		require.NoError(t, db.Create(&logs[i]).Error)
 	}
@@ -160,14 +167,16 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	assert.InDelta(t, 15.0, result.Summary.WalletLiabilityUSD, 1e-4)
 	assert.InDelta(t, 100.0, result.Summary.ChannelBalanceUSD, 1e-4)
 
+	assert.EqualValues(t, 1, result.Summary.ChannelTestRequests)
+	assert.EqualValues(t, 3, result.Summary.TotalRequests)
 	// Verify Consumption, Cost, Gross Profit & Coverage
 	assert.InDelta(t, 12.0, result.Summary.ConsumptionUSD, 1e-4)
 	assert.InDelta(t, 10.0, result.Summary.CostedConsumptionUSD, 1e-4)
 	assert.InDelta(t, 2.0, result.Summary.UncostedConsumptionUSD, 1e-4)
-	assert.InDelta(t, 4.8, result.Summary.EstimatedCostUSD, 1e-4)
-	assert.InDelta(t, 5.2, result.Summary.EstimatedGrossProfitUSD, 1e-4)
+	assert.InDelta(t, 6.4, result.Summary.EstimatedCostUSD, 1e-4)
+	assert.InDelta(t, 3.6, result.Summary.EstimatedGrossProfitUSD, 1e-4)
 	require.NotNil(t, result.Summary.EstimatedGrossMarginPct)
-	assert.InDelta(t, 52.0, *result.Summary.EstimatedGrossMarginPct, 1e-2)
+	assert.InDelta(t, 36.0, *result.Summary.EstimatedGrossMarginPct, 1e-2)
 	assert.InDelta(t, 83.33, result.Summary.CostCoveragePct, 1e-2)
 
 	// Verify Daily Trend (2 UTC days)
@@ -176,7 +185,7 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	assert.InDelta(t, 20.0, result.DailyTrend[0].CashRevenueUSD, 1e-4)
 	assert.InDelta(t, 5.0, result.DailyTrend[0].RedemptionUSD, 1e-4)
 	assert.InDelta(t, 10.0, result.DailyTrend[0].ConsumptionUSD, 1e-4)
-	assert.InDelta(t, 4.8, result.DailyTrend[0].EstimatedCostUSD, 1e-4)
+	assert.InDelta(t, 6.4, result.DailyTrend[0].EstimatedCostUSD, 1e-4)
 	assert.EqualValues(t, 1, result.DailyTrend[0].NewUsers)
 
 	assert.Equal(t, "2026-11-21", result.DailyTrend[1].Date)
@@ -189,7 +198,7 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, "gpt-4o", result.ModelMargins[0].ModelName)
 	assert.True(t, result.ModelMargins[0].CostCovered)
 	require.NotNil(t, result.ModelMargins[0].EstimatedCostUSD)
-	assert.InDelta(t, 4.8, *result.ModelMargins[0].EstimatedCostUSD, 1e-4)
+	assert.InDelta(t, 6.4, *result.ModelMargins[0].EstimatedCostUSD, 1e-4)
 
 	assert.Equal(t, "custom-llm", result.ModelMargins[1].ModelName)
 	assert.False(t, result.ModelMargins[1].CostCovered)
