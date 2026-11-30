@@ -4209,7 +4209,7 @@
     "Performance Settings": "Performance Settings",
     "Performed {{action}} on user {{username}} (ID: {{id}})": "Performed {{action}} on user {{username}} (ID: {{id}})",
     "Period": "Period",
-    "Periodically check for upstream model changes": "Periodically check for upstream model changes",
+    "Review additions and removals detected by scheduled upstream checks": "Review additions and removals detected by scheduled upstream checks",
     "Periodically checks all channels except manually disabled ones to detect failures and recover channels automatically.": "Periodically checks all channels except manually disabled ones to detect failures and recover channels automatically.",
     "Periodically checks only channels with auto-disable enabled, excluding manually disabled channels.": "Periodically checks only channels with auto-disable enabled, excluding manually disabled channels.",
     "Periodically send ping frames to keep streaming connections active.": "Periodically send ping frames to keep streaming connections active.",

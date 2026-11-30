@@ -4209,7 +4209,7 @@
     "Performance Settings": "性能设置",
     "Performed {{action}} on user {{username}} (ID: {{id}})": "对用户 {{username}}（ID: {{id}}）执行 {{action}}",
     "Period": "时间范围",
-    "Periodically check for upstream model changes": "定期检查上游模型是否有变更",
+    "Review additions and removals detected by scheduled upstream checks": "定期检查上游目录，新增及移除模型均须审核后生效",
     "Periodically checks all channels except manually disabled ones to detect failures and recover channels automatically.": "定时检查除手动禁用外的全部渠道，用于主动发现故障并自动恢复渠道。",
     "Periodically checks only channels with auto-disable enabled, excluding manually disabled channels.": "只定时检查已开启“自动禁用”的渠道；未开启该选项和手动禁用的渠道不会被检查。",
     "Periodically send ping frames to keep streaming connections active.": "定期发送 ping 帧以保持流连接处于活动状态。",

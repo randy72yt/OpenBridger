@@ -1079,8 +1079,6 @@ func (channel *Channel) GetOtherSettings() dto.ChannelOtherSettings {
 		err := common.UnmarshalJsonStr(channel.OtherSettings, &setting)
 		if err != nil {
 			common.SysLog(fmt.Sprintf("failed to unmarshal setting: channel_id=%d, error=%v", channel.Id, err))
-			channel.OtherSettings = "{}" // 清空设置以避免后续错误
-			_ = channel.Save()           // 保存修改
 		}
 	}
 	return setting
@@ -1093,6 +1091,64 @@ func (channel *Channel) SetOtherSettings(setting dto.ChannelOtherSettings) {
 		return
 	}
 	channel.OtherSettings = string(settingBytes)
+}
+
+// SaveUpstreamModelReview stages a catalogue diff or applies explicitly approved
+// model changes together with their routable abilities. An older scan or review
+// must not overwrite a newer decision.
+func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSettings, approvedModels *string) error {
+	fields := make(map[string]json.RawMessage)
+	if channel.OtherSettings != "" {
+		if err := common.UnmarshalJsonStr(channel.OtherSettings, &fields); err != nil || fields == nil {
+			return errors.New("channel settings must be a JSON object to save a review")
+		}
+	}
+	// Preserve all other channel settings verbatim, including vendor extensions.
+	for key, value := range map[string]any{
+		"upstream_model_update_last_check_time":      settings.UpstreamModelUpdateLastCheckTime,
+		"upstream_model_update_last_detected_models": settings.UpstreamModelUpdateLastDetectedModels,
+		"upstream_model_update_last_removed_models":  settings.UpstreamModelUpdateLastRemovedModels,
+		"upstream_model_update_ignored_models":       settings.UpstreamModelUpdateIgnoredModels,
+	} {
+		raw, err := common.Marshal(value)
+		if err != nil {
+			return err
+		}
+		fields[key] = raw
+	}
+	data, err := common.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	encoded := string(data)
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var current Channel
+		if err := lockForUpdate(tx).First(&current, channel.Id).Error; err != nil {
+			return err
+		}
+		if current.Models != channel.Models || current.OtherSettings != channel.OtherSettings {
+			return errors.New("channel models or settings changed; refresh the review")
+		}
+		updates := map[string]any{"settings": encoded}
+		if approvedModels != nil {
+			current.Models = *approvedModels
+			updates["models"] = current.Models
+		}
+		if err := tx.Model(&current).Updates(updates).Error; err != nil {
+			return err
+		}
+		if approvedModels != nil {
+			return current.UpdateAbilities(tx)
+		}
+		return nil
+	})
+	if err == nil {
+		channel.OtherSettings = encoded
+		if approvedModels != nil {
+			channel.Models = *approvedModels
+		}
+	}
+	return err
 }
 
 func (channel *Channel) GetParamOverride() map[string]interface{} {
