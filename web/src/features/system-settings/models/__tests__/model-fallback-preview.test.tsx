@@ -38,7 +38,39 @@ describe('model fallback price preview', () => {
           data: {
             groups: [{ group: 'campus', multiplier: 0.8, channel_ids: [1] }],
             pricing: [],
-            plans: [],
+            plans: [
+              {
+                id: 1,
+                title: 'Campus pass',
+                price_amount: 9,
+                currency: 'CNY',
+                access: 'eligible',
+                eligible_groups: ['campus'],
+                upgrade_group: 'campus',
+                total_amount: 5000,
+                quota_reset_period: 'weekly',
+              },
+              {
+                id: 2,
+                title: 'Faculty pass',
+                price_amount: 19,
+                currency: 'CNY',
+                access: 'unavailable',
+                upgrade_group: 'faculty',
+                total_amount: 1000,
+                quota_reset_period: 'never',
+              },
+              {
+                id: 3,
+                title: 'Wallet plan',
+                price_amount: 5,
+                currency: 'CNY',
+                access: 'depends_on_user_group',
+                upgrade_group: '',
+                total_amount: 200,
+                quota_reset_period: 'never',
+              },
+            ],
           },
         },
       })
@@ -113,6 +145,14 @@ describe('model fallback price preview', () => {
     expect(
       within(screen.getByRole('table')).getByText('(-50%)')
     ).toBeInTheDocument()
+    fireEvent.click(screen.getByText('Plan scope and revenue'))
+    expect(screen.getByText(/Campus pass/)).toHaveTextContent('Weekly')
+    expect(screen.getByText(/Faculty pass/)).toHaveTextContent(
+      'No eligible route for this model'
+    )
+    expect(screen.getByText(/Wallet plan/)).toHaveTextContent(
+      'Depends on the buyer’s current group'
+    )
     fireEvent.change(screen.getByLabelText('Sales group'), {
       target: { value: JSON.stringify(['campus']) },
     })

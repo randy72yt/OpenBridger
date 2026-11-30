@@ -43,7 +43,11 @@ func (r *upstreamUsageLogRecord) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*r = upstreamUsageLogRecord(row.record)
-	r.Settlement, r.SettlementInvalid = supplierSettlementTerms(row.Other)
+	terms, cache, invalid := supplierLogDetails(row.Other)
+	r.Settlement, r.SettlementInvalid = terms, invalid
+	if row.Cache == nil {
+		row.Cache = cache
+	}
 	r.TokenFields.Prompt, r.TokenFields.Completion, r.TokenFields.Cache = row.Prompt, row.Completion, row.Cache
 	if row.Prompt != nil {
 		r.PromptTokens = *row.Prompt
@@ -68,35 +72,38 @@ func (r *upstreamUsageLogRecord) UnmarshalJSON(data []byte) error {
 
 // Compatible providers send "other" either as an object or a JSON-encoded
 // string. Keep only settlement fields; request metadata can contain user data.
-func supplierSettlementTerms(raw json.RawMessage) (*model.SupplierSettlementTerms, bool) {
+func supplierLogDetails(raw json.RawMessage) (*model.SupplierSettlementTerms, *float64, bool) {
 	if len(raw) == 0 || string(raw) == "null" {
-		return nil, false
+		return nil, nil, false
 	}
 	if raw[0] == '"' {
 		var encoded string
 		if err := common.Unmarshal(raw, &encoded); err != nil {
-			return nil, true
+			return nil, nil, true
 		}
 		if encoded == "" {
-			return nil, false
+			return nil, nil, false
 		}
 		raw = []byte(encoded)
 	}
-	var terms model.SupplierSettlementTerms
-	if err := common.Unmarshal(raw, &terms); err != nil {
-		return nil, true
+	var details struct {
+		model.SupplierSettlementTerms
+		Cache *float64 `json:"cache_tokens"`
 	}
-	if terms == (model.SupplierSettlementTerms{}) {
-		return nil, false
+	if err := common.Unmarshal(raw, &details); err != nil {
+		return nil, nil, true
 	}
-	return &terms, false
+	if details.SupplierSettlementTerms == (model.SupplierSettlementTerms{}) {
+		return nil, details.Cache, false
+	}
+	return &details.SupplierSettlementTerms, details.Cache, false
 }
 
 func storeSupplierUsage(channel int, records []upstreamUsageLogRecord) error {
 	rows := make([]model.SupplierCharge, 0, len(records))
 	var evidence []model.SupplierChargeSettlement
 	for _, r := range records {
-		if r.ID <= 0 || r.OriginalQuota == "" || r.KeyRef == "" {
+		if (r.Type != 0 && r.Type != model.LogTypeConsume) || r.ID <= 0 || r.OriginalQuota == "" || r.KeyRef == "" {
 			continue
 		}
 		line := model.SupplierCharge{ChannelID: channel, KeyRef: r.KeyRef, LineID: r.ID, RequestID: r.RequestID, OccurredAt: r.CreatedAt, UpstreamModel: r.ModelName,
@@ -135,13 +142,47 @@ func supplierLogKeyRef(other string) string {
 }
 
 type SupplierReconciliation struct {
-	Settlements []model.SupplierChargeSettlement `json:"settlement_observations,omitempty"`
-	Line        model.SupplierCharge             `json:"line"`
-	Match       string                           `json:"match"`
-	OBRequestID string                           `json:"ob_request_id,omitempty"`
-	OBQuota     *int                             `json:"ob_quota,omitempty"`
-	OBModel     string                           `json:"ob_model,omitempty"`
-	OBLogType   int                              `json:"ob_log_type,omitempty"`
+	Settlements        []model.SupplierChargeSettlement `json:"settlement_observations,omitempty"`
+	Line               model.SupplierCharge             `json:"line"`
+	Match              string                           `json:"match"`
+	OBRequestID        string                           `json:"ob_request_id,omitempty"`
+	OBQuota            *int                             `json:"ob_quota,omitempty"`
+	OBModel            string                           `json:"ob_model,omitempty"`
+	OBPromptTokens     *int                             `json:"ob_prompt_tokens,omitempty"`
+	OBCompletionTokens *int                             `json:"ob_completion_tokens,omitempty"`
+	OBCacheReadTokens  *float64                         `json:"ob_cache_read_tokens,omitempty"`
+	UsageCheck         string                           `json:"usage_check,omitempty"`
+	OBLogType          int                              `json:"ob_log_type,omitempty"`
+}
+
+// Compare the values each party recorded. Different counts call for review
+// even if each ledger reproduces its own charge. Missing cache evidence never
+// confirms a cache match. A token discrepancy is not an instruction to rebill.
+func supplierUsageCheck(prompt, completion, cache *float64, log model.Log) string {
+	if log.Type != model.LogTypeConsume {
+		return "no_consumption"
+	}
+	if prompt != nil && *prompt != float64(log.PromptTokens) || completion != nil && *completion != float64(log.CompletionTokens) {
+		return "mismatch"
+	}
+	logCache := supplierLogCacheRead(log)
+	if cache != nil && logCache != nil && *cache != *logCache {
+		return "mismatch"
+	}
+	if prompt == nil || completion == nil || cache == nil || logCache == nil {
+		return "incomplete"
+	}
+	return "matched"
+}
+
+func supplierLogCacheRead(log model.Log) *float64 {
+	var other struct {
+		Cache *float64 `json:"cache_tokens"`
+	}
+	if err := common.UnmarshalJsonStr(log.Other, &other); err != nil {
+		return nil
+	}
+	return other.Cache
 }
 
 // Reconcile by the provider's request ID on the actual channel. Multiple local
@@ -167,6 +208,15 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 		} else if line.RequestID == "" {
 			r.Match = "no_supplier_request_id"
 		} else {
+			var otherLines int64
+			if err := model.DB.Model(&model.SupplierCharge{}).Where("channel_id = ? AND key_ref = ? AND request_id = ? AND line_id <> ?", channel, key, line.RequestID, lineID).Count(&otherLines).Error; err != nil {
+				return nil, err
+			}
+			if otherLines > 0 {
+				r.Match = "multiple_invoice_lines_require_review"
+				result = append(result, r)
+				continue
+			}
 			logs, err := model.SupplierChargeLogs(channel, line.RequestID)
 			if err != nil {
 				return nil, err
@@ -178,11 +228,15 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 					break
 				}
 				r.Match = "request_id"
+				r.UsageCheck = supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, logs[0])
 				r.OBRequestID = logs[0].RequestId
 				r.OBModel = logs[0].ModelName
 				r.OBLogType = logs[0].Type
 				if logs[0].Type == model.LogTypeConsume {
 					r.OBQuota = &logs[0].Quota
+					r.OBPromptTokens = &logs[0].PromptTokens
+					r.OBCompletionTokens = &logs[0].CompletionTokens
+					r.OBCacheReadTokens = supplierLogCacheRead(logs[0])
 				}
 			case 2:
 				r.Match = "ambiguous"
@@ -211,6 +265,15 @@ type CatalogObservation struct {
 	AutoGroups           []string                         `json:"catalog_auto_groups"`
 }
 
+func (v CatalogObservation) termsDigest() (string, error) {
+	terms, err := common.Marshal([]any{v.Prices, v.Currency, v.GroupRatio, v.ModelGroupRatio, v.ResolvedGroupPricing, v.MediaPricing, v.AutoGroups})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(terms)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func ReadSupplierCatalog(channel int, key, upstreamModel string) (CatalogObservation, error) {
 	return readSupplierCatalog(model.DB, channel, key, upstreamModel)
 }
@@ -236,18 +299,21 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 	// Bind permission evidence to pricing terms, including group multipliers
 	// and the candidate order. Re-observing identical terms retains evidence.
 	if len(out.Prices) == 1 {
-		terms, err := common.Marshal([]any{out.Prices, out.Currency, out.GroupRatio, out.ModelGroupRatio, out.ResolvedGroupPricing, out.MediaPricing, out.AutoGroups})
+		legacyDigest, err := out.termsDigest()
 		if err != nil {
 			return out, err
 		}
-		digest := sha256.Sum256(terms)
-		out.Digest = hex.EncodeToString(digest[:])
+		sort.Strings(out.Prices[0].EnableGroups)
+		out.Digest, err = out.termsDigest()
+		if err != nil {
+			return out, err
+		}
 		var scope model.SupplierScope
 		err = db.Where("channel_id = ? AND key_ref = ? AND upstream_model = ?", channel, key, upstreamModel).Order("id DESC").First(&scope).Error
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return out, err
 		}
-		if err == nil && scope.CatalogDigest == out.Digest && scope.ExpiresAt > common.GetTimestamp() {
+		if err == nil && (scope.CatalogDigest == out.Digest || scope.CatalogDigest == legacyDigest) && scope.ExpiresAt > common.GetTimestamp() {
 			if err := common.UnmarshalJsonStr(scope.GroupsJSON, &out.VerifiedGroups); err != nil {
 				return out, err
 			}
@@ -400,6 +466,28 @@ func ModelSalesInventory(name string) ([]ModelSalesGroup, error) {
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Group < result[j].Group })
 	return result, nil
+}
+
+// PlanModelAccess evaluates group-level eligibility. Token-level restrictions
+// and quota availability remain specific to each request.
+func PlanModelAccess(upgradeGroup string, routes []ModelSalesGroup) (string, []string) {
+	if len(routes) == 0 {
+		return "unavailable", nil
+	}
+	userGroup := strings.TrimSpace(upgradeGroup)
+	if userGroup == "" {
+		return "depends_on_user_group", nil
+	}
+	var groups []string
+	for _, route := range routes {
+		if route.Group == userGroup || IsUserSelectableGroup(userGroup, route.Group) {
+			groups = append(groups, route.Group)
+		}
+	}
+	if len(groups) == 0 {
+		return "unavailable", nil
+	}
+	return "eligible", groups
 }
 
 type SupplierEstimate struct {

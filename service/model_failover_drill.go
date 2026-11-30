@@ -166,6 +166,8 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			}
 			if len(lines) != 1 || lines[0].Match != "request_id" || lines[0].Line.UpstreamModel != c.UpstreamModel || lines[0].OBModel != input.PublicModel || lines[0].OBLogType != model.LogTypeConsume {
 				a.Blocker = "invoice_unconfirmed"
+			} else if lines[0].Line.PromptTokens == nil || lines[0].Line.CompletionTokens == nil || lines[0].UsageCheck == "mismatch" || (slices.Contains(c.Capabilities, "cache_read") && lines[0].UsageCheck != "matched") {
+				a.Blocker = "invoice_usage_unverified"
 			} else {
 				view, err := ReadSupplierCatalog(c.ChannelID, c.KeyRef, c.UpstreamModel)
 				if err != nil {

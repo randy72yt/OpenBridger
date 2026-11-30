@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -116,6 +118,7 @@ type PricingCalibrationResult struct {
 // what our own price table would have charged for the same request.
 type upstreamUsageLogRecord struct {
 	ID                int64                                        `json:"id"`
+	Type              int                                          `json:"type"`
 	RequestID         string                                       `json:"request_id,omitempty"`
 	OriginalQuota     string                                       `json:"-"`
 	Settlement        *model.SupplierSettlementTerms               `json:"-"`
@@ -327,6 +330,9 @@ func newUpstreamUsageLogClient(ctx context.Context, channel *model.Channel) (*up
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSuffix(endpoint.Path, "/") == "/api/log/self" {
+		return nil, errors.New("account-wide usage logs cannot establish the channel credential for each charge")
+	}
 	key, _, keyErr := channel.GetNextEnabledKey()
 	if keyErr != nil || strings.TrimSpace(key) == "" {
 		return nil, errors.New("channel has no enabled API key")
@@ -471,10 +477,27 @@ func (c *upstreamUsageLogClient) fetchPageOnce(page int, since, until int64, mod
 		return nil, 0, err
 	}
 	keyRef := supplierKeyRef(c.key)
+	host := strings.ToLower(c.endpoint.Hostname())
+	dddaiTokenLog := (host == "dddai.dev" || host == "api.dddai.dev") && strings.TrimSuffix(c.endpoint.Path, "/") == defaultUpstreamUsageLogPath
 	for i := range rows {
 		rows[i].KeyRef = keyRef
+		if dddaiTokenLog {
+			rows[i].ID = supplierRequestLineID(rows[i].RequestID)
+		}
 	}
 	return rows, 0, nil
+}
+
+// The supplier's user-facing log uses a position in the current result set.
+// A positive local reference fits exactly in JavaScript. The full request ID
+// is retained in the charge digest; a hash collision becomes a visible
+// revision and cannot certify a route or overwrite another charge.
+func supplierRequestLineID(requestID string) int64 {
+	if strings.TrimSpace(requestID) == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(requestID))
+	return int64(binary.BigEndian.Uint64(sum[:8])>>12) | (1 << 52)
 }
 
 func (c *upstreamUsageLogClient) tailWalk(since int64) ([]upstreamUsageLogRecord, error) {
@@ -747,7 +770,7 @@ func buildCalibrationSamples(records []upstreamUsageLogRecord, offers map[string
 	samples := make([]calibrationSample, 0, len(records))
 	skipped := 0
 	for _, record := range records {
-		if record.Quota <= 0 || record.ModelName == "" || record.SettlementInvalid {
+		if (record.Type != 0 && record.Type != model.LogTypeConsume) || record.Quota <= 0 || record.ModelName == "" || record.SettlementInvalid {
 			skipped++
 			continue
 		}

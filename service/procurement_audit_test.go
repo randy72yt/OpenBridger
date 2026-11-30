@@ -2,10 +2,13 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -81,8 +84,9 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 1, missing)
 	other := model.NewLogOther()
+	other.SetPublic("cache_tokens", 4224)
 	other.SetAdmin("supplier_key_ref", keyRef)
-	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: channelID, ModelName: modelName, Type: model.LogTypeConsume, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-id", Quota: 38}).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: channelID, ModelName: modelName, Type: model.LogTypeConsume, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-id", PromptTokens: 4389, CompletionTokens: 7, Quota: 38}).Error)
 	logs, err = ReconcileSupplierCharges(channelID, keyRef, 1)
 	require.NoError(t, err)
 	require.Len(t, logs, 1)
@@ -115,7 +119,7 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	rows2[0].KeyRef = secondRef
 	require.NoError(t, storeSupplierUsage(second.Id, rows2[:1]))
 	other.SetAdmin("supplier_key_ref", secondRef)
-	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: second.Id, Type: model.LogTypeConsume, ModelName: modelName, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-second", Quota: 38}).Error)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{ChannelId: second.Id, Type: model.LogTypeConsume, ModelName: modelName, Other: other.JSONString(), UpstreamRequestId: "ob-provider-test", RequestId: "ob-second", PromptTokens: 4389, CompletionTokens: 7, Quota: 38}).Error)
 	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
 	for _, id := range []int{channelID, second.Id} {
 		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: id, Model: modelName, Group: "default", Enabled: true}).Error)
@@ -340,4 +344,165 @@ func TestSupplierSettlementReimportAndCalibration(t *testing.T) {
 	assert.Equal(t, "settlement_revision_requires_review", result[0].Match)
 	require.Len(t, result[0].Settlements, 2)
 	assert.Equal(t, "2", result[0].Line.SupplierQuota)
+}
+
+func TestSupplierRequestIdentityAcrossWindowsAndPageDrift(t *testing.T) {
+	const channel = 98162
+	const name = "ledger-fixture-model"
+	var phase atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, _ := strconv.Atoi(r.URL.Query().Get("p"))
+		var items []map[string]any
+		add := func(position int, req string, tokens int) {
+			items = append(items, map[string]any{"id": position, "type": 2, "request_id": req, "created_at": 103, "model_name": name, "prompt_tokens": tokens, "completion_tokens": 5, "quota": 1, "other": `{"cache_tokens":0}`})
+		}
+		switch phase.Load() {
+		case 0:
+			if page == 1 {
+				add(41, "one", 14)
+			}
+			if page == 2 {
+				add(42, "one", 14)
+				add(43, "two", 7)
+			}
+		case 1:
+			if page == 1 {
+				add(1, "two", 7)
+				add(2, "one", 14)
+			}
+		case 2:
+			if page == 1 {
+				add(1, "", 14)
+			}
+		case 3:
+			if page == 1 {
+				add(1, "one", 15)
+			}
+		}
+		if items == nil {
+			items = []map[string]any{}
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"items": items}}))
+	}))
+	defer server.Close()
+	ctx := context.Background()
+	base := "http://api.dddai.dev"
+	ch := &model.Channel{Id: channel, Key: "fixture", BaseURL: &base}
+	client, err := newUpstreamUsageLogClient(ctx, ch)
+	require.NoError(t, err)
+	dialer := net.Dialer{}
+	tr := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, server.Listener.Addr().String())
+	}}
+	defer tr.CloseIdleConnections()
+	client.client = &http.Client{Transport: tr}
+	key := supplierKeyRef(ch.Key)
+	require.ErrorContains(t, importSupplierWindow(ctx, client, channel, 100, 120), "overlapping")
+	phase.Store(1)
+	require.NoError(t, importSupplierWindow(ctx, client, channel, 90, 120))
+	var lines []model.SupplierCharge
+	require.NoError(t, model.DB.Where("channel_id = ?", channel).Order("request_id").Find(&lines).Error)
+	require.Len(t, lines, 2)
+	r := lines[0]
+	require.Equal(t, "one", r.RequestID)
+	require.Greater(t, r.LineID, int64(43))
+	require.Less(t, r.LineID, int64(1<<53))
+	other := model.NewLogOther()
+	other.SetAdmin("supplier_key_ref", key)
+	other.SetPublic("cache_tokens", 0)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{RequestId: "local-one", UpstreamRequestId: "one", ChannelId: channel, Type: model.LogTypeConsume, PromptTokens: 9, CompletionTokens: 1, Quota: 1, Other: other.JSONString()}).Error)
+	result, err := ReconcileSupplierCharges(channel, key, r.LineID)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	assert.Equal(t, "request_id", result[0].Match)
+	assert.Equal(t, "mismatch", result[0].UsageCheck)
+	require.NotNil(t, result[0].OBPromptTokens)
+	require.Equal(t, 9, *result[0].OBPromptTokens)
+	require.NotNil(t, result[0].OBCompletionTokens)
+	require.Equal(t, 1, *result[0].OBCompletionTokens)
+	require.NotNil(t, result[0].OBCacheReadTokens)
+	require.Zero(t, *result[0].OBCacheReadTokens)
+	count, err := unmatchedSupplierLines(ctx, channel, key, 90, 120)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, count)
+	phase.Store(2)
+	require.ErrorContains(t, importSupplierWindow(ctx, client, channel, 90, 120), "lacks an id")
+	phase.Store(3)
+	require.NoError(t, importSupplierWindow(ctx, client, channel, 90, 120))
+	result, err = ReconcileSupplierCharges(channel, key, r.LineID)
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+	assert.Equal(t, "supplier_revision_requires_review", result[0].Match)
+}
+
+func TestHistoricalDisplayLineCannotCertifySameChargeTwice(t *testing.T) {
+	const channel = 98163
+	const request = "overlap-legacy"
+	key := supplierKeyRef("fixture")
+	entry := upstreamUsageLogRecord{ID: 1, RequestID: request, KeyRef: key, CreatedAt: 10, OriginalQuota: "1"}
+	require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{entry}))
+	entry.ID = supplierRequestLineID(request)
+	require.NoError(t, storeSupplierUsage(channel, []upstreamUsageLogRecord{entry}))
+	other := model.NewLogOther()
+	other.SetAdmin("supplier_key_ref", key)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{Type: model.LogTypeConsume, ChannelId: channel, RequestId: "local-legacy", UpstreamRequestId: request, Other: other.JSONString()}).Error)
+	for _, id := range []int64{1, entry.ID} {
+		r, err := ReconcileSupplierCharges(channel, key, id)
+		require.NoError(t, err)
+		require.Len(t, r, 1)
+		require.Equal(t, "multiple_invoice_lines_require_review", r[0].Match)
+	}
+	n, err := unmatchedSupplierLines(context.Background(), channel, key, 1, 50)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, n)
+}
+
+func TestSupplierTokenComparisonsKeepMissingCacheUnknown(t *testing.T) {
+	p, c, cache := 14.0, 5.0, 0.0
+	log := model.Log{Type: model.LogTypeConsume, PromptTokens: 14, CompletionTokens: 5, Other: `{"cache_tokens":0}`}
+	assert.Equal(t, "matched", supplierUsageCheck(&p, &c, &cache, log))
+	assert.Equal(t, "incomplete", supplierUsageCheck(&p, &c, nil, log))
+	log.Other = `{}`
+	assert.Equal(t, "incomplete", supplierUsageCheck(&p, &c, &cache, log))
+	log.Other = `{"cache_tokens":7}`
+	assert.Equal(t, "mismatch", supplierUsageCheck(&p, &c, &cache, log))
+}
+
+func TestPlanAccessUsesActualModelGroups(t *testing.T) {
+	configureRequestAutoGroupsTest(t)
+	routes := []ModelSalesGroup{{Group: "campus-audit"}, {Group: "faculty-audit"}}
+	s, g := PlanModelAccess("", routes)
+	require.Equal(t, "depends_on_user_group", s)
+	require.Empty(t, g)
+	s, g = PlanModelAccess("faculty-audit", routes)
+	require.Equal(t, "eligible", s)
+	require.Equal(t, []string{"faculty-audit"}, g)
+	s, g = PlanModelAccess("other-audit", routes)
+	require.Equal(t, "unavailable", s)
+	require.Empty(t, g)
+	s, _ = PlanModelAccess("", nil)
+	require.Equal(t, "unavailable", s)
+	s, g = PlanModelAccess("faculty-audit", []ModelSalesGroup{{Group: "vip"}, {Group: "inaccessible-audit"}})
+	require.Equal(t, "eligible", s)
+	require.Equal(t, []string{"vip"}, g)
+}
+
+func TestCatalogOrderDoesNotChangeProcurementScope(t *testing.T) {
+	const channel = 98164
+	key := supplierKeyRef("order-credential")
+	a := `{"auto_groups":["a","b"],"data":[{"model_name":"x","enable_groups":["b","a"]},{"model_name":"y"}],"media":{"amount":0.100000000000000001}}`
+	b := `{"data":[{"model_name":"y"},{"enable_groups":["a","b"],"model_name":"x"}],"auto_groups":["a","b"],"media":{"amount":0.100000000000000001}}`
+	require.True(t, sameSupplierQuotes(a, b))
+	require.False(t, sameSupplierQuotes(a, strings.Replace(b, `"auto_groups":["a","b"]`, `"auto_groups":["b","a"]`, 1)))
+	require.False(t, sameSupplierQuotes(a, strings.Replace(b, "000001", "000002", 1)))
+	put := func(raw string) string {
+		require.NoError(t, model.PutSupplierCatalog(channel, key, common.GetTimestamp()+7200, json.RawMessage(raw)))
+		view, e := ReadSupplierCatalog(channel, key, "x")
+		require.NoError(t, e)
+		return view.Digest
+	}
+	first := put(a)
+	require.NotEmpty(t, first)
+	require.Equal(t, first, put(b))
+	require.NotEqual(t, first, put(strings.Replace(b, `"auto_groups":["a","b"]`, `"auto_groups":["b","a"]`, 1)))
 }

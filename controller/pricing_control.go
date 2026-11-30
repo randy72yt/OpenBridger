@@ -76,17 +76,24 @@ func GetModelSalesInventory(c *gin.Context) {
 		return
 	}
 	var plans []struct {
-		ID               int     `json:"id"`
-		Title            string  `json:"title"`
-		UpgradeGroup     string  `json:"upgrade_group"`
-		PriceAmount      float64 `json:"price_amount"`
-		Currency         string  `json:"currency"`
-		QuotaResetPeriod string  `json:"quota_reset_period"`
+		ID                      int      `json:"id"`
+		Title                   string   `json:"title"`
+		UpgradeGroup            string   `json:"upgrade_group"`
+		PriceAmount             float64  `json:"price_amount"`
+		Currency                string   `json:"currency"`
+		QuotaResetPeriod        string   `json:"quota_reset_period"`
+		QuotaResetCustomSeconds int64    `json:"quota_reset_custom_seconds"`
+		TotalAmount             int64    `json:"total_amount"`
+		Access                  string   `gorm:"-" json:"access"`
+		EligibleGroups          []string `gorm:"-" json:"eligible_groups,omitempty"`
 	}
-	err = model.DB.Model(&model.SubscriptionPlan{}).Select("id, title, upgrade_group, price_amount, currency, quota_reset_period").Where("enabled = ?", true).Order("id").Find(&plans).Error
+	err = model.DB.Model(&model.SubscriptionPlan{}).Select("id, title, upgrade_group, price_amount, currency, quota_reset_period, quota_reset_custom_seconds, total_amount").Where("enabled = ?", true).Order("id").Find(&plans).Error
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	for i := range plans {
+		plans[i].Access, plans[i].EligibleGroups = service.PlanModelAccess(plans[i].UpgradeGroup, rows)
 	}
 	common.ApiSuccess(c, gin.H{"groups": rows, "pricing": prices.Entries, "plans": plans})
 }

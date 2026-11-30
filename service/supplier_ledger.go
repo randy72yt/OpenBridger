@@ -2,9 +2,12 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -77,7 +80,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		return
 	}
 	if (state == model.SystemTaskStatusFailed || unmatched > 0) && ctx.Err() == nil {
-		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。等待入账后仍未能唯一匹配的上游账单行有 %d 条。", unmatched))
+		NotifyRootUser("supplier_ledger", "上游账单采集需要复核", fmt.Sprintf("请查看后台账单任务。有 %d 条上游账单在入账等待期后仍有身份、版本或用量差异。", unmatched))
 	}
 }
 func init() { RegisterSystemTaskHandler(supplierLedgerHandler{}) }
@@ -121,7 +124,7 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (b
 			if err := model.DB.WithContext(ctx).Select("id", "payload").Where("channel_id = ? AND key_ref = ?", ch.Id, key).Order("observed_at DESC, id DESC").Limit(2).Find(&quotes).Error; err != nil {
 				return false, err
 			}
-			if len(quotes) == 2 && quotes[0].Payload != quotes[1].Payload {
+			if len(quotes) == 2 && !sameSupplierQuotes(quotes[0].Payload, quotes[1].Payload) {
 				count = 1
 			}
 		}
@@ -143,6 +146,53 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (b
 	return true, model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, now)
 }
 
+// Preserve every raw pricing field, including unknown media specifications.
+// Catalog listing order and the order of membership in enable_groups carry
+// no priority. The separate auto_groups array is an ordered routing rule.
+func sameSupplierQuotes(left, right string) bool {
+	if left == right {
+		return true
+	}
+	var normalized [2]map[string]any
+	for i, raw := range []string{left, right} {
+		d := json.NewDecoder(strings.NewReader(raw))
+		d.UseNumber()
+		if err := d.Decode(&normalized[i]); err != nil {
+			return false
+		}
+		items, ok := normalized[i]["data"].([]any)
+		if !ok {
+			return false
+		}
+		byName := make(map[string]any, len(items))
+		for _, item := range items {
+			model, ok := item.(map[string]any)
+			if !ok {
+				return false
+			}
+			name, ok := model["model_name"].(string)
+			if !ok || name == "" || byName[name] != nil {
+				return false
+			}
+			if groups, ok := model["enable_groups"].([]any); ok {
+				names := make([]string, 0, len(groups))
+				for _, g := range groups {
+					group, ok := g.(string)
+					if !ok {
+						return false
+					}
+					names = append(names, group)
+				}
+				sort.Strings(names)
+				model["enable_groups"] = names
+			}
+			byName[name] = model
+		}
+		normalized[i]["data"] = byName
+	}
+	return reflect.DeepEqual(normalized[0], normalized[1])
+}
+
 func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, channel int, since, until int64) error {
 	// Never advance the checkpoint for a truncated, ambiguous, or failed window.
 	seen := map[int64]bool{}
@@ -158,24 +208,30 @@ func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, c
 			return nil
 		}
 		data := make([]upstreamUsageLogRecord, 0, len(rows))
-		fresh := 0
+		overlap := false
 		for _, row := range rows {
+			if row.Type != 0 && row.Type != model.LogTypeConsume {
+				if row.OriginalQuota == "" || row.Quota != 0 {
+					return errors.New("unexpected non-consumption line with an unverified charge")
+				}
+				continue
+			}
 			if row.ID <= 0 || row.CreatedAt <= 0 || row.OriginalQuota == "" {
 				return errors.New("provider line lacks an id, time or precise amount")
 			}
-			if !seen[row.ID] {
-				fresh++
-				seen[row.ID] = true
+			if seen[row.ID] {
+				overlap = true
 			}
+			seen[row.ID] = true
 			if row.CreatedAt >= since && row.CreatedAt <= until {
 				data = append(data, row)
 			}
 		}
-		if fresh == 0 {
-			return errors.New("provider repeated a page; reconciliation window is incomplete")
-		}
 		if err := storeSupplierUsage(channel, data); err != nil {
 			return err
+		}
+		if overlap {
+			return errors.New("overlapping supplier lines; retry the window before advancing its checkpoint")
 		}
 	}
 	return errors.New("upstream page budget exhausted; reconciliation window is incomplete")
@@ -188,13 +244,14 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 	var unresolved, last int64
 	for {
 		var page []struct {
-			LineID    int64
-			RequestID string
-			Revisions int64
+			LineID                                          int64
+			RequestID                                       string
+			Revisions                                       int64
+			PromptTokens, CompletionTokens, CacheReadTokens *float64
 		}
 		err := model.DB.WithContext(ctx).Model(&model.SupplierCharge{}).
 			Joins("LEFT JOIN supplier_charge_settlements ON supplier_charge_settlements.charge_id = supplier_charges.id").
-			Select("line_id, MIN(request_id) AS request_id, COUNT(*) AS revisions").
+			Select("line_id, MIN(request_id) AS request_id, COUNT(*) AS revisions, MIN(prompt_tokens) AS prompt_tokens, MIN(completion_tokens) AS completion_tokens, MIN(cache_read_tokens) AS cache_read_tokens").
 			Where("channel_id = ? AND key_ref = ? AND occurred_at >= ? AND occurred_at <= ? AND line_id > ?", channel, key, since, until, last).
 			Group("line_id").Order("line_id").Limit(pageSize).Scan(&page).Error
 		if err != nil {
@@ -209,21 +266,32 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 				ids = append(ids, line.RequestID)
 			}
 		}
+		var splitIDs []string
 		var logs []model.Log
 		if len(ids) > 0 {
-			err = model.LOG_DB.WithContext(ctx).Select("upstream_request_id", "other").Where("channel_id = ? AND upstream_request_id IN ? AND type IN ?", channel, ids, []int{model.LogTypeConsume, model.LogTypeError}).Find(&logs).Error
+			err = model.DB.WithContext(ctx).Model(&model.SupplierCharge{}).
+				Where("channel_id = ? AND key_ref = ? AND request_id IN ?", channel, key, ids).
+				Group("request_id").Having("COUNT(DISTINCT line_id) > 1").Pluck("request_id", &splitIDs).Error
+			if err != nil {
+				return 0, err
+			}
+			err = model.LOG_DB.WithContext(ctx).Select("type", "upstream_request_id", "other", "prompt_tokens", "completion_tokens").Where("channel_id = ? AND upstream_request_id IN ? AND type IN ?", channel, ids, []int{model.LogTypeConsume, model.LogTypeError}).Find(&logs).Error
 			if err != nil {
 				return 0, err
 			}
 		}
 		counts := map[string]int{}
-		verified := map[string]bool{}
+		matched := map[string]model.Log{}
+		for _, id := range splitIDs {
+			counts[id]++
+		}
 		for _, log := range logs {
 			counts[log.UpstreamRequestId]++
-			verified[log.UpstreamRequestId] = supplierLogKeyRef(log.Other) == key
+			matched[log.UpstreamRequestId] = log
 		}
 		for _, line := range page {
-			if line.Revisions != 1 || line.RequestID == "" || counts[line.RequestID] != 1 || !verified[line.RequestID] {
+			log := matched[line.RequestID]
+			if line.Revisions != 1 || line.RequestID == "" || counts[line.RequestID] != 1 || supplierLogKeyRef(log.Other) != key || log.Type != model.LogTypeConsume || supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, log) == "mismatch" {
 				unresolved++
 			}
 		}

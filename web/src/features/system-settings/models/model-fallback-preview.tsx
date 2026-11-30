@@ -20,6 +20,8 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { formatResetPeriod } from '@/features/subscriptions/lib/format'
+import type { SubscriptionPlan } from '@/features/subscriptions/types'
 import { api } from '@/lib/api'
 
 import { SettingsCard } from '../components/settings-card'
@@ -127,6 +129,11 @@ export function ModelFallbackPreviewCard({
             upgrade_group: string
             currency: string
             price_amount: number
+            total_amount: number
+            quota_reset_period: SubscriptionPlan['quota_reset_period']
+            quota_reset_custom_seconds: number
+            access: 'eligible' | 'unavailable' | 'depends_on_user_group'
+            eligible_groups?: string[]
           }[]
         }>
       >('/api/pricing-control/sales-inventory', {
@@ -259,12 +266,29 @@ export function ModelFallbackPreviewCard({
           <details>
             <summary>{t('Plan scope and revenue')}</summary>
             <ul>
-              {inventory.data.plans.map((plan) => (
-                <li key={plan.id}>
-                  {plan.title} · {plan.price_amount} {plan.currency} ·{' '}
-                  {plan.upgrade_group || t('Existing user group')}
-                </li>
-              ))}
+              {inventory.data.plans.map((plan) => {
+                let scope = '—'
+                if (plan.access === 'depends_on_user_group') {
+                  scope = t('Depends on the buyer’s current group')
+                } else if (plan.access === 'unavailable') {
+                  scope = t('No eligible route for this model')
+                } else if (plan.access === 'eligible') {
+                  scope = plan.eligible_groups?.join(', ') || '—'
+                }
+                return (
+                  <li key={plan.id}>
+                    {plan.title} · {plan.price_amount} {plan.currency} ·{' '}
+                    {plan.upgrade_group || t('Existing user group')} · {scope}
+                    <div className='text-muted-foreground'>
+                      {t('Total Quota')}{' '}
+                      {plan.total_amount === 0
+                        ? t('Unlimited')
+                        : (plan.total_amount?.toLocaleString() ?? '—')}{' '}
+                      · {formatResetPeriod(plan, t)}
+                    </div>
+                  </li>
+                )
+              })}
             </ul>
             <p>{t('Per-request plan revenue requires an allocation basis.')}</p>
           </details>
