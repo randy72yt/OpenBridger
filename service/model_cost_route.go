@@ -106,6 +106,9 @@ func (cfg *CostRoutePolicy) validate() error {
 		}
 		seen := map[int]bool{}
 		for _, v := range p.Candidates {
+			if cfg.Mode == "active" && v.ObservationOnly {
+				return errors.New("observation-only channel requires a new routing approval")
+			}
 			if v.ChannelID <= 0 || seen[v.ChannelID] || len(v.KeyRef) != 64 || v.InvoiceLineID <= 0 || v.Purchase == nil || len(v.Purchase.CatalogDigest) != 64 || len(v.RouteDigest) != 64 || v.ModelVersion != p.ModelVersion || v.UpstreamModel == "" {
 				return fmt.Errorf("invalid cost routing candidate for %q", p.PublicModel)
 			}
@@ -532,6 +535,9 @@ func PrepareCostRouteProposal(cfg CostRoutePolicy) (CostRouteProposal, error) {
 			if err != nil {
 				return out, err
 			}
+			if ch.Status == common.ChannelStatusManuallyDisabled {
+				c.ObservationOnly = true
+			}
 			mapped, _, err := model.ResolveChannelModel(p.PublicModel, ch.GetModelMapping())
 			if err != nil || ch.ChannelInfo.IsMultiKey || (c.UpstreamModel != "" && c.UpstreamModel != mapped) {
 				return out, fmt.Errorf("verify channel %d mapping and single key", c.ChannelID)
@@ -561,7 +567,7 @@ func PrepareCostRouteProposal(cfg CostRoutePolicy) (CostRouteProposal, error) {
 		p.GroupRatio = common.GetPointer(result.GroupRatio)
 		for _, row := range result.Candidates {
 			// A shadow policy can collect verified purchase estimates while awaiting payment evidence.
-			if row.Blocker != "" && row.Blocker != "usage_bound_unverified" && !(row.Blocker == "net_revenue_unverified" && p.NetRevenueUSD == nil) {
+			if row.Blocker != "" && row.Blocker != "usage_bound_unverified" && row.Blocker != "observation_only" && !(row.Blocker == "net_revenue_unverified" && p.NetRevenueUSD == nil) {
 				return out, fmt.Errorf("model %s channel %d: %s", p.PublicModel, row.ChannelID, row.Blocker)
 			}
 			for j := range p.Candidates {

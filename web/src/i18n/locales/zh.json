@@ -1,5 +1,15 @@
 {
   "translation": {
+    "At current OB rates, USD 1 of metered usage consumes {{amount}} quota.": "按 OB 当前计费标准，每使用 1 美元的调用额度会扣减 {{amount}} 个额度单位。",
+    "Procurement observation only": "仅观察采购成本",
+    "{{amount}} quota": "{{amount}} 额度单位",
+    "No plan quota cap": "套餐未设额度上限",
+    "{{amount}} quota for the full term": "有效期内共 {{amount}} 额度单位",
+    "{{amount}} quota per reset period": "每个重置周期 {{amount}} 额度单位",
+    "This plan blocks wallet fallback when subscription quota is exhausted.": "套餐额度不足时，此套餐禁止自动改扣钱包。",
+    "Wallet fallback requires Subscription First and all active plans to allow it.": "选择「优先订阅」且所有生效套餐均允许时，套餐额度不足才会改扣钱包。",
+    "Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.": "每次按模型价格和实际计费分组扣减额度。可用模型由你的分组和 API Key 权限决定。",
+    "View model prices": "查看模型价格",
     "View supplier charges": "查看上游扣费",
     "Supplier quota charged": "上游实扣 quota",
     "Supplier billing reconciliation": "上游账单对账",

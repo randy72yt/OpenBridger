@@ -36,7 +36,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		failures = append(failures, err)
 	}
 	var configured []model.Channel
-	if err := model.DB.WithContext(ctx).Select("id", "setting").Where("status = ? AND setting LIKE ?", common.ChannelStatusEnabled, "%supplier_ledger_source%").Find(&configured).Error; err != nil {
+	if err := model.DB.WithContext(ctx).Select("id", "setting").Where("status IN ? AND setting LIKE ?", []int{common.ChannelStatusEnabled, common.ChannelStatusManuallyDisabled}, "%supplier_ledger_source%").Find(&configured).Error; err != nil {
 		failures = append(failures, err)
 	}
 	for _, ch := range configured {
@@ -55,7 +55,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 			failures = append(failures, err)
 			continue
 		}
-		if channel.Status != common.ChannelStatusEnabled {
+		if !shouldCollectSupplierLedger(channel) {
 			continue
 		}
 		if channel.GetSetting().SupplierLedgerSource == "krill_web" {
@@ -101,6 +101,16 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	}
 }
 func init() { RegisterSystemTaskHandler(supplierLedgerHandler{}) }
+
+// An explicitly configured statement source can reconcile an isolated channel
+// before launch and after traffic stops. Automatic routing remains disabled.
+func shouldCollectSupplierLedger(ch *model.Channel) bool {
+	if ch.Status == common.ChannelStatusEnabled {
+		return true
+	}
+	source := ch.GetSetting().SupplierLedgerSource
+	return ch.Status == common.ChannelStatusManuallyDisabled && (source == "token_api" || source == "krill_web")
+}
 
 func enabledSupplierKeys(ch *model.Channel) []string {
 	if !ch.ChannelInfo.IsMultiKey {

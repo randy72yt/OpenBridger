@@ -1,3 +1,12 @@
+import { Crown, CalendarClock, Package } from 'lucide-react'
+import { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+
+import { Dialog } from '@/components/dialog'
+import { GroupBadge } from '@/components/group-badge'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -17,16 +26,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Combobox } from '@/components/ui/combobox'
-import { Crown, CalendarClock, Package } from 'lucide-react'
-import { useState, useEffect } from 'react'
-import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
-
-import { Dialog } from '@/components/dialog'
-import { GroupBadge } from '@/components/group-badge'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
-
 import { Separator } from '@/components/ui/separator'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { formatQuota } from '@/lib/format'
@@ -39,7 +38,13 @@ import {
   paySubscriptionWaffoPancake,
   paySubscriptionBalance,
 } from '../../api'
-import { formatDuration, formatResetPeriod } from '../../lib'
+import {
+  formatDuration,
+  formatResetPeriod,
+  formatPlanAllowance,
+  formatPlanPrice,
+  formatPlanWalletFallback,
+} from '../../lib'
 import type { PlanRecord } from '../../types'
 
 interface PaymentMethod {
@@ -86,10 +91,8 @@ export function SubscriptionPurchaseDialog(props: Props) {
   const hasEpay =
     props.enableOnlineTopUp && (props.epayMethods || []).length > 0
   const hasAnyPayment = hasStripe || hasCreem || hasWaffoPancake || hasEpay
-  const totalAmount = Number(plan.total_amount || 0)
   const isCNYPlan = (plan.currency || 'USD').toUpperCase() === 'CNY'
-  const currencySymbol = isCNYPlan ? '¥' : '$'
-  const price = `${currencySymbol}${Number(plan.price_amount || 0).toFixed(2)}`
+  const price = formatPlanPrice(plan)
   const quotaPerUnit =
     currency?.quotaPerUnit && currency.quotaPerUnit > 0
       ? currency.quotaPerUnit
@@ -102,9 +105,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
       : 1
   const balanceCost = Math.max(
     0,
-    Math.ceil(
-      (Number(plan.price_amount || 0) / priceRatio) * quotaPerUnit
-    )
+    Math.ceil((Number(plan.price_amount || 0) / priceRatio) * quotaPerUnit)
   )
   const userQuota = Math.max(0, Number(props.userQuota || 0))
   const allowBalancePay = plan.allow_balance_pay !== false
@@ -302,9 +303,27 @@ export function SubscriptionPurchaseDialog(props: Props) {
             </span>
             <span className='flex items-center gap-1 text-sm'>
               <Package className='h-3.5 w-3.5' />
-              {totalAmount > 0 ? formatQuota(totalAmount) : t('Unlimited')}
+              {formatPlanAllowance(plan, t)}
             </span>
           </div>
+          <p className='text-muted-foreground text-sm'>
+            {t(
+              'Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.'
+            )}
+          </p>
+          <p className='text-muted-foreground text-sm'>
+            {formatPlanWalletFallback(plan, t)}
+          </p>
+          {currency && currency.quotaPerUnit > 0 && (
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'At current OB rates, USD 1 of metered usage consumes {{amount}} quota.',
+                {
+                  amount: currency.quotaPerUnit.toLocaleString(),
+                }
+              )}
+            </p>
+          )}
           {plan.upgrade_group && (
             <div className='flex items-center justify-between'>
               <span className='text-muted-foreground text-sm'>
@@ -404,17 +423,15 @@ export function SubscriptionPurchaseDialog(props: Props) {
             {hasEpay && (
               <div className='grid grid-cols-[minmax(0,1fr)_auto] gap-2'>
                 <Combobox
-options={[
-                    ...(props.epayMethods || []).map((m) => ({
-                      value: m.type,
-                      label: m.name || m.type,
-                    })),
-                  ]}
-value={selectedEpayMethod}
-onValueChange={(v) => v !== null && setSelectedEpayMethod(v)}
-disabled={limitReached}
-className='flex-1'
-/>
+                  options={(props.epayMethods || []).map((m) => ({
+                    value: m.type,
+                    label: m.name || m.type,
+                  }))}
+                  value={selectedEpayMethod}
+                  onValueChange={(v) => v !== null && setSelectedEpayMethod(v)}
+                  disabled={limitReached}
+                  className='flex-1'
+                />
                 <Button
                   onClick={handlePayEpay}
                   disabled={paying || !selectedEpayMethod || limitReached}

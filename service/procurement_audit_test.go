@@ -920,3 +920,20 @@ func TestStableSupplierInvoiceReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestSupplierLedgerOptInWhileIsolated(t *testing.T) {
+	for _, c := range []struct {
+		status int
+		source string
+		want   bool
+	}{
+		{common.ChannelStatusEnabled, "", true},
+		{common.ChannelStatusManuallyDisabled, "", false},
+		{common.ChannelStatusManuallyDisabled, "token_api", true},
+		{common.ChannelStatusManuallyDisabled, "krill_web", true},
+		{common.ChannelStatusAutoDisabled, "token_api", false},
+	} {
+		setting := fmt.Sprintf(`{"supplier_ledger_source":%q}`, c.source)
+		require.Equal(t, c.want, shouldCollectSupplierLedger(&model.Channel{Status: c.status, Setting: &setting}))
+	}
+}

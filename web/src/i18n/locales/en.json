@@ -1,5 +1,15 @@
 {
   "translation": {
+    "At current OB rates, USD 1 of metered usage consumes {{amount}} quota.": "At current OB rates, USD 1 of metered usage consumes {{amount}} quota.",
+    "Procurement observation only": "Procurement observation only",
+    "{{amount}} quota": "{{amount}} quota",
+    "No plan quota cap": "No plan quota cap",
+    "{{amount}} quota for the full term": "{{amount}} quota for the full term",
+    "{{amount}} quota per reset period": "{{amount}} quota per reset period",
+    "This plan blocks wallet fallback when subscription quota is exhausted.": "This plan blocks wallet fallback when subscription quota is exhausted.",
+    "Wallet fallback requires Subscription First and all active plans to allow it.": "Wallet fallback requires Subscription First and all active plans to allow it.",
+    "Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.": "Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.",
+    "View model prices": "View model prices",
     "View supplier charges": "View supplier charges",
     "Supplier quota charged": "Supplier quota charged",
     "Supplier billing reconciliation": "Supplier billing reconciliation",

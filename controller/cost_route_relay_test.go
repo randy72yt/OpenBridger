@@ -206,6 +206,29 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	require.NoError(t, model.ReviewSupplierSpend(hold.ID, user.Id, "verified revised terms", true))
 	require.NoError(t, db.Where("channel_id = ? AND model_name = ?", hit.ChannelId, name).First(&after).Error)
 	require.False(t, after.Frozen)
+	// The proposal can price a manually isolated supplier without exposing it
+	// to ordinary traffic. It remains non-executable even after a status edit.
+	isolated := drill.Candidates[0].ChannelID
+	require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", isolated).Update("status", common.ChannelStatusManuallyDisabled).Error)
+	require.NoError(t, model.UpdateAbilityStatus(isolated, false))
+	shadowProposal, err := service.PrepareCostRouteProposal(service.CostRoutePolicy{Version: "isolated", ExpiresAt: expiry, Profiles: []service.CostRouteProfile{{ModelFailoverDrill: drill, MaxBodyBytes: 512, MaxOutputTokens: 200}}})
+	require.NoError(t, err)
+	require.True(t, shadowProposal.Policy.Profiles[0].Candidates[0].ObservationOnly)
+	require.False(t, model.IsChannelEnabledForGroupModel("default", name, isolated))
+	var found bool
+	for _, assessment := range shadowProposal.Reviews[0].Candidates {
+		if assessment.ChannelID == isolated {
+			found = true
+			require.Equal(t, "observation_only", assessment.Blocker)
+			require.NotNil(t, assessment.CashCostUSD)
+		}
+	}
+	require.True(t, found)
+	shadowProposal.Policy.Mode = "active"
+	blockedPolicy, err := common.Marshal(shadowProposal.Policy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, blockedPolicy, 0600))
+	require.ErrorContains(t, service.LoadCostRoutes(file), "observation-only")
 	// Historical traffic may have no attributable cash receipt. Shadow still
 	// observes purchase costs and leaves the real dispatch and debit untouched.
 	drill.NetRevenueUSD = nil

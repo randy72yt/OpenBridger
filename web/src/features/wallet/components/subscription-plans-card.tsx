@@ -21,14 +21,8 @@ import {
   RefreshCw,
   Sparkles,
   Check,
-  Coins,
-  BadgePercent,
-  Wallet,
-  ArrowRightLeft,
-  CreditCard,
-  ReceiptText,
-  ChevronDown,
 } from "lucide-react";
+import { Link } from "@tanstack/react-router";
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -66,39 +60,19 @@ import {
 import { SubscriptionPurchaseDialog } from "@/features/subscriptions/components/dialogs/subscription-purchase-dialog";
 import {
   formatDuration,
+  formatPlanAllowance,
+  formatPlanPrice,
+  formatPlanWalletFallback,
   formatResetPeriod,
 } from "@/features/subscriptions/lib";
 import type {
   PlanRecord,
   UserSubscriptionRecord,
 } from "@/features/subscriptions/types";
-import { formatBillingCurrencyFromUSD } from "@/lib/currency";
-import { formatQuota } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useSystemConfig } from "@/hooks/use-system-config";
 
-import {
-  getPricing,
-} from "@/features/pricing/api";
-import {
-  formatDynamicUnitPrice,
-  getDynamicPricingSummary,
-} from "@/features/pricing/lib/dynamic-price";
-import type { PricingModel } from "@/features/pricing/types";
-
 import type { PaymentMethod, TopupInfo } from "../types";
-
-// Models whose upstream offers no channel discount: sold at cost + service
-// fee (~official list price) instead of the 60%-of-list rule. Keep in sync
-// with pricing plan §5 when the upstream offer set changes.
-const CHANNEL_PRICE_MODELS = new Set([
-  "glm-5.2",
-  "glm-5.3",
-  "deepseek-v4-pro",
-  "deepseek-v4.1-flash",
-  "kimi-k3",
-  "gpt-6-luna",
-]);
 
 interface SubscriptionPlansCardProps {
   topupInfo: TopupInfo | null;
@@ -111,32 +85,6 @@ function getEpayMethods(payMethods: PaymentMethod[] = []): PaymentMethod[] {
   return payMethods.filter(
     (m) => m?.type && m.type !== "stripe" && m.type !== "creem",
   );
-}
-
-type RateCell = {
-  label: string;
-  price: number;
-  currency: string;
-  months: number;
-};
-
-type RateRow = {
-  title: string;
-  total: number;
-  cells: RateCell[];
-};
-
-// Convert a plan price from its settlement currency to system-USD so it can
-// be rendered in whatever display currency the site is configured for.
-function planAmountToDisplayUSD(
-  amount: number,
-  planCurrency: string | undefined,
-  usdExchangeRate: number,
-): number {
-  const rate = usdExchangeRate > 0 ? usdExchangeRate : 1;
-  return (planCurrency || "USD").toUpperCase() === "CNY"
-    ? amount / rate
-    : amount;
 }
 
 function getBillingPreferenceLabel(
@@ -165,11 +113,6 @@ export function SubscriptionPlansCard({
 }: SubscriptionPlansCardProps) {
   const { t } = useTranslation();
   const { currency } = useSystemConfig();
-  const usdExchangeRate =
-    currency?.usdExchangeRate && currency.usdExchangeRate > 0
-      ? currency.usdExchangeRate
-      : 1;
-
   const [plans, setPlans] = useState<PlanRecord[]>([]);
   const [activeSubscriptions, setActiveSubscriptions] = useState<
     UserSubscriptionRecord[]
@@ -183,54 +126,6 @@ export function SubscriptionPlansCard({
   const [refreshing, setRefreshing] = useState(false);
 
   const [purchaseOpen, setPurchaseOpen] = useState(false);
-  const [ratesOpen, setRatesOpen] = useState(false);
-  const [pricingModels, setPricingModels] = useState<PricingModel[] | null>(
-    null,
-  );
-
-  useEffect(() => {
-    if (!ratesOpen || pricingModels) return;
-    getPricing()
-      .then((d) => setPricingModels(d?.data || []))
-      .catch(() => setPricingModels([]));
-  }, [ratesOpen, pricingModels]);
-
-  // Per-model rate rows: our input/output price in USD per 1M tokens, plus
-  // the official list price implied by the 60%-of-list rule.
-  const modelRateRows = useMemo(() => {
-    if (!pricingModels) return [];
-    const rows = pricingModels
-      .map((m) => {
-        const isDynamic =
-          m.billing_mode === "tiered_expr" && Boolean(m.billing_expr);
-        let inputUsd = Number.NaN;
-        let outputUsd = Number.NaN;
-        if (isDynamic) {
-          const summary = getDynamicPricingSummary(m, {
-            tokenUnit: "M",
-            usdExchangeRate,
-          });
-          const entries = summary?.entries || [];
-          const input = entries.find((e) => e.key === "p");
-          const output = entries.find((e) => e.key === "c");
-          inputUsd = input?.value ?? Number.NaN;
-          outputUsd = output?.value ?? Number.NaN;
-        } else if (Number(m.model_ratio) > 0) {
-          inputUsd = Number(m.model_ratio) * 2;
-          outputUsd = inputUsd * Number(m.completion_ratio || 1);
-        }
-        if (!Number.isFinite(inputUsd) || inputUsd <= 0) return null;
-        return {
-          name: m.model_name,
-          inputUsd,
-          outputUsd,
-          channel: CHANNEL_PRICE_MODELS.has(m.model_name),
-        };
-      })
-      .filter((r): r is NonNullable<typeof r> => !!r)
-      .sort((a, b) => a.inputUsd - b.inputUsd);
-    return rows;
-  }, [pricingModels, usdExchangeRate]);
   const [selectedPlan, setSelectedPlan] = useState<PlanRecord | null>(null);
   const [periodKey, setPeriodKey] = useState("");
 
@@ -309,7 +204,6 @@ export function SubscriptionPlansCard({
   const hasActive = activeSubscriptions.length > 0;
   const hasAny = allSubscriptions.length > 0;
   const isAvailable = loading || plans.length > 0 || hasAny;
-  const disablePref = !hasActive;
   const isSubPref =
     billingPreference === "subscription_first" ||
     billingPreference === "subscription_only";
@@ -338,33 +232,6 @@ export function SubscriptionPlansCard({
     return map;
   }, [plans]);
 
-  // Match the same tier across billing periods (e.g. 体验月付 vs 体验半年付).
-  // Titles may carry period suffixes and quota totals differ when reset
-  // periods differ, so pair by tier rank: position in sort_order within each
-  // period group.
-  const matchTier = useCallback(
-    (candidates: PlanRecord[], p: PlanRecord): PlanRecord | undefined => {
-      // Rank within the plan's own billing-period group, then pick the same
-      // rank from the candidates group (each sorted by sort_order).
-      const groupKey = (item: PlanRecord) =>
-        `${item?.plan?.duration_unit || "month"}:${item?.plan?.duration_value || 1}`;
-      const ownGroup = plans.filter((m) => groupKey(m) === groupKey(p));
-      const wanted = [...ownGroup]
-        .sort(
-          (a, b) =>
-            Number(a?.plan?.sort_order || 0) - Number(b?.plan?.sort_order || 0),
-        )
-        .findIndex((m) => m?.plan?.id === p?.plan?.id);
-      if (wanted < 0) return undefined;
-      const sorted = [...candidates].sort(
-        (a, b) =>
-          Number(a?.plan?.sort_order || 0) - Number(b?.plan?.sort_order || 0),
-      );
-      return sorted[wanted];
-    },
-    [plans],
-  );
-
   // Group plans by billing period (e.g. monthly vs semi-annual) so each
   // cycle is shown on its own tab, mirroring the plan list layout.
   const periodGroups = useMemo(() => {
@@ -379,7 +246,6 @@ export function SubscriptionPlansCard({
       list.push(p);
       map.set(key, list);
     }
-    const monthlyPlans = map.get("month:1") || [];
     const groups = [...map.entries()]
       .sort(([a], [b]) => {
         if (a === "month:1") return -1;
@@ -398,67 +264,14 @@ export function SubscriptionPlansCard({
         } else if (unit === "year" && value === 1) {
           label = t("Yearly");
         }
-        // Savings vs paying monthly: match tiers by identical total quota.
-        let discountPercent: number | null = null;
-        if (unit === "month" && value > 1 && monthlyPlans.length > 0) {
-          for (const p of groupPlans) {
-            const match = matchTier(monthlyPlans, p);
-            if (!match) continue;
-            const full = Number(match.plan.price_amount || 0) * value;
-            const price = Number(p.plan.price_amount || 0);
-            if (full > 0 && price > 0 && price < full) {
-              const pct = Math.round((1 - price / full) * 100);
-              if (discountPercent === null || pct > discountPercent) {
-                discountPercent = pct;
-              }
-            }
-          }
-        }
-        return { key, label, discountPercent, groupPlans };
+        return { key, label, groupPlans };
       });
     return groups;
-  }, [plans, matchTier, t]);
+  }, [plans, t]);
 
   const activePeriodKey = periodGroups.some((g) => g.key === periodKey)
     ? periodKey
     : periodGroups[0]?.key || "";
-
-  // Rows for the rate details table: one per tier (matched across billing
-  // periods by identical total quota), with each period's price.
-  const rateRows = useMemo(() => {
-    if (periodGroups.length === 0) return [];
-    const monthlyGroup = periodGroups.find((g) => g.key === "month:1");
-    const monthly = monthlyGroup?.groupPlans || [];
-    const others = periodGroups.filter((g) => g.key !== "month:1");
-    const base = monthly.length > 0 ? monthly : periodGroups[0].groupPlans;
-    const rows = base.map((m): RateRow | null => {
-      const plan = m?.plan;
-      if (!plan) return null;
-      const total = Number(plan.total_amount || 0);
-      const cells = [
-        {
-          label: monthlyGroup ? monthlyGroup.label : periodGroups[0].label,
-          price: Number(plan.price_amount || 0),
-          currency: plan.currency,
-          months: 1,
-        },
-      ];
-      for (const g of others) {
-        const match = matchTier(g.groupPlans, m);
-        if (!match) continue;
-        const [unit, valueStr] = g.key.split(":");
-        const months = Number(valueStr || 1) * (unit === "year" ? 12 : 1);
-        cells.push({
-          label: g.label,
-          price: Number(match.plan.price_amount || 0),
-          currency: match.plan.currency,
-          months,
-        });
-      }
-      return { title: plan.title || "", total, cells };
-    });
-    return rows.filter((r): r is RateRow => !!r && r.total > 0);
-  }, [periodGroups, matchTier]);
 
   const getRemainingDays = (sub: UserSubscriptionRecord) => {
     const endTime = sub?.subscription?.end_time || 0;
@@ -486,14 +299,7 @@ export function SubscriptionPlansCard({
         {gridPlans.map((p, index) => {
           const plan = p?.plan;
           if (!plan) return null;
-          const totalAmount = Number(plan.total_amount || 0);
-          const displayPrice = formatBillingCurrencyFromUSD(
-            planAmountToDisplayUSD(
-              Number(plan.price_amount || 0),
-              plan.currency,
-              usdExchangeRate,
-            ),
-          );
+          const displayPrice = formatPlanPrice(plan);
           const isMonthly =
             (plan.duration_unit || "month") === "month" &&
             Number(plan.duration_value || 1) === 1;
@@ -502,18 +308,11 @@ export function SubscriptionPlansCard({
           const count = planPurchaseCountMap.get(plan.id) || 0;
           const reached = limit > 0 && count >= limit;
 
-          const isWeeklyReset =
-            (plan.quota_reset_period || "never") === "weekly";
           const benefits = [
-            totalAmount > 0
-              ? `${t(isWeeklyReset ? "Weekly quota" : "Monthly quota")}: ${formatQuota(totalAmount)}`
-              : `${t("Total Quota")}: ${t("Unlimited")}`,
+            formatPlanAllowance(plan, t),
             `${t("Validity Period")}: ${formatDuration(plan, t)}`,
-            formatResetPeriod(plan, t) !== t("No Reset")
-              ? `${t("Quota Reset")}: ${formatResetPeriod(plan, t)}`
-              : null,
-            t("Covers all models at wallet rates"),
-            t("Falls back to wallet balance when quota runs out"),
+            `${t("Quota Reset")}: ${formatResetPeriod(plan, t)}`,
+            formatPlanWalletFallback(plan, t),
             limit > 0 ? `${t("Purchase Limit")}: ${limit}` : null,
             plan.upgrade_group
               ? `${t("Upgrade Group")}: ${plan.upgrade_group}`
@@ -679,7 +478,6 @@ export function SubscriptionPlansCard({
                     label: (
                       <>
                         {getBillingPreferenceLabel("subscription_first", t)}
-                        {disablePref ? ` (${t("No Active")})` : ""}
                       </>
                     ),
                   },
@@ -692,7 +490,6 @@ export function SubscriptionPlansCard({
                     label: (
                       <>
                         {getBillingPreferenceLabel("subscription_only", t)}
-                        {disablePref ? ` (${t("No Active")})` : ""}
                       </>
                     ),
                   },
@@ -711,22 +508,14 @@ export function SubscriptionPlansCard({
                 </SelectTrigger>
                 <SelectContent alignItemWithTrigger={false}>
                   <SelectGroup>
-                    <SelectItem
-                      value="subscription_first"
-                      disabled={disablePref}
-                    >
+                    <SelectItem value="subscription_first">
                       {getBillingPreferenceLabel("subscription_first", t)}
-                      {disablePref ? ` (${t("No Active")})` : ""}
                     </SelectItem>
                     <SelectItem value="wallet_first">
                       {getBillingPreferenceLabel("wallet_first", t)}
                     </SelectItem>
-                    <SelectItem
-                      value="subscription_only"
-                      disabled={disablePref}
-                    >
+                    <SelectItem value="subscription_only">
                       {getBillingPreferenceLabel("subscription_only", t)}
-                      {disablePref ? ` (${t("No Active")})` : ""}
                     </SelectItem>
                     <SelectItem value="wallet_only">
                       {getBillingPreferenceLabel("wallet_only", t)}
@@ -748,7 +537,7 @@ export function SubscriptionPlansCard({
             </div>
           </div>
 
-          {disablePref && isSubPref && (
+          {!hasActive && isSubPref && (
             <p className="text-muted-foreground mt-2 text-xs">
               {billingPreference === "subscription_only"
                 ? t(
@@ -849,28 +638,13 @@ export function SubscriptionPlansCard({
                         </div>
                       )}
                       <div className="text-muted-foreground mt-1">
-                        {t("Total Quota")}:{" "}
+                        {t("Used")} {t("{{amount}} quota", {amount: usedAmount.toLocaleString()})}
                         {totalAmount > 0 ? (
-                          <Tooltip>
-                            <TooltipTrigger
-                              render={<span className="cursor-help" />}
-                            >
-                              {formatQuota(usedAmount)}/
-                              {formatQuota(totalAmount)} · {t("Remaining")}{" "}
-                              {formatQuota(remainAmount)}
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              {t("Raw Quota")}: {usedAmount}/{totalAmount} ·{" "}
-                              {t("Remaining")} {remainAmount}
-                            </TooltipContent>
-                          </Tooltip>
-                        ) : (
-                          t("Unlimited")
-                        )}
-                        {totalAmount > 0 && (
-                          <span className="ml-2">
-                            {t("Used")} {usagePercent}%
+                          <span>
+                            {" / "}{totalAmount.toLocaleString()} ({usagePercent}%) · {t("Remaining")} {remainAmount.toLocaleString()}
                           </span>
+                        ) : (
+                          <span> · {t("No plan quota cap")}</span>
                         )}
                       </div>
                       {totalAmount > 0 && isActive && (
@@ -899,11 +673,6 @@ export function SubscriptionPlansCard({
                   {periodGroups.map((g) => (
                     <TabsTrigger key={g.key} value={g.key} className="relative">
                       {g.label}
-                      {g.discountPercent !== null && (
-                        <span className="pointer-events-none absolute -top-2.5 -right-2.5 z-20 rounded-full bg-red-500 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white shadow-sm">
-                          -{g.discountPercent}%
-                        </span>
-                      )}
                     </TabsTrigger>
                   ))}
                 </TabsList>
@@ -916,248 +685,22 @@ export function SubscriptionPlansCard({
             )}
             {periodGroups.length <= 1 && renderPlansGrid(plans)}
 
-            {/* Rate details */}
-            <div className="rounded-xl border bg-muted/40 p-3 sm:p-4">
-              <p className="text-sm font-medium">{t("Rate Details")}</p>
-              <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                {t(
-                  "Subscription quota covers all models on this site at the same per-token rates as wallet balance. See the pricing page for model-specific rates.",
-                )}
-              </p>
-              {rateRows.length > 0 && (
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead className="text-muted-foreground">
-                      <tr className="border-b">
-                        <th className="py-1.5 pr-3 font-medium">
-                          {t("Plan Name")}
-                        </th>
-                        <th className="py-1.5 pr-3 font-medium">
-                          {t("Monthly quota")}
-                        </th>
-                        <th className="py-1.5 pr-3 font-medium">
-                          {t("≈ Codex API value")}
-                        </th>
-                        {rateRows[0].cells.map((c) => (
-                          <th key={c.label} className="py-1.5 pr-3 font-medium">
-                            {c.label}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {rateRows.map((row) => (
-                        <tr key={row.title} className="border-b last:border-0">
-                          <td className="py-1.5 pr-3 font-medium">
-                            {row.title}
-                          </td>
-                          <td className="py-1.5 pr-3">
-                            {formatQuota(row.total)}
-                          </td>
-                          <td className="py-1.5 pr-3">
-                            {t("≈ {{price}} / month", {
-                              price: formatBillingCurrencyFromUSD(
-                                planAmountToDisplayUSD(
-                                  row.total / 500000 / 0.6,
-                                  "USD",
-                                  usdExchangeRate,
-                                ),
-                              ),
-                            })}
-                          </td>
-                          {row.cells.map((c) => (
-                            <td key={c.label} className="py-1.5 pr-3">
-                              {formatBillingCurrencyFromUSD(
-                                planAmountToDisplayUSD(
-                                  c.price,
-                                  c.currency,
-                                  usdExchangeRate,
-                                ),
-                              )}
-                              {c.months > 1 && (
-                                <span className="text-muted-foreground ml-1">
-                                  {t("≈ {{price}} / month", {
-                                    price: formatBillingCurrencyFromUSD(
-                                      planAmountToDisplayUSD(
-                                        c.price / c.months,
-                                        c.currency,
-                                        usdExchangeRate,
-                                      ),
-                                    ),
-                                  })}
-                                </span>
-                              )}
-                            </td>
-                          ))}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            {/* How credits work */}
             <div className="rounded-xl border p-3 sm:p-4">
               <p className="text-sm font-medium">{t("How credits work")}</p>
-              <div className="text-muted-foreground mt-1.5 space-y-1 text-xs leading-relaxed">
-                <p>{t("1 credit = ¥0.01. Credits are billed per token and work on every model — no per-model multipliers.")}</p>
-                <p>{t("Monthly plans come with credits for the whole month; semi-annual plans release a fresh batch of credits every week. Base-pool models are available on every plan; the full model pool unlocks from the All-You-Can-Eat tier up.")}</p>
-                <p>{t("When plan credits run out, usage continues on your wallet balance automatically — no interruption, no forced renewal.")}</p>
-              </div>
-            </div>
-
-            {/* Features & services */}
-            <div className="rounded-xl border p-3 sm:p-4">
-              <p className="text-sm font-medium">{t("Features & Services")}</p>
-              <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {[
-                  {
-                    icon: Coins,
-                    title: t("All models, one subscription"),
-                    desc: t(
-                      "One plan unlocks every model on the site through a single API key.",
-                    ),
-                  },
-                  {
-                    icon: BadgePercent,
-                    title: t("60% of official list price"),
-                    desc: t(
-                      "Standard-pool models bill at 60% of official list price. No hidden group multipliers.",
-                    ),
-                  },
-                  {
-                    icon: Wallet,
-                    title: t("Top up 1:1, never expires"),
-                    desc: t(
-                      "¥10 buys 1,000 credits. Wallet balance never expires and is never devalued.",
-                    ),
-                  },
-                  {
-                    icon: ArrowRightLeft,
-                    title: t("Seamless wallet fallback"),
-                    desc: t(
-                      "Plan credits first, wallet balance second — switching is automatic and instant.",
-                    ),
-                  },
-                  {
-                    icon: CreditCard,
-                    title: t("Alipay & WeChat Pay"),
-                    desc: t(
-                      "Pay in seconds, credits arrive instantly and stay in your account.",
-                    ),
-                  },
-                  {
-                    icon: ReceiptText,
-                    title: t("Transparent per-call billing"),
-                    desc: t(
-                      "Every request shows its token usage and cost. No minimum spend.",
-                    ),
-                  },
-                ].map(({ icon: Icon, title, desc }) => (
-                  <div key={title} className="flex items-start gap-2.5">
-                    <Icon className="text-primary mt-0.5 h-4 w-4 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-medium">{title}</p>
-                      <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
-                        {desc}
-                      </p>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Full model rate list */}
-            <div className="rounded-xl border p-3 sm:p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-sm font-medium">
-                  {t("Full model rate list")}
-                </p>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setRatesOpen((v) => !v)}
-                >
-                  {ratesOpen
-                    ? t("Collapse rate list")
-                    : t("Expand rate list", {
-                        count: modelRateRows.length || (pricingModels ? 0 : 49),
-                      })}
-                  <ChevronDown
-                    className={`h-3.5 w-3.5 transition-transform ${ratesOpen ? "rotate-180" : ""}`}
-                  />
-                </Button>
-              </div>
-              <p className="text-muted-foreground mt-1 text-xs leading-relaxed">
-                {t(
-                  "Every standard-pool model bills at 60% of its official list price — the struck-through number is what you would pay the official API, the bold number is what you pay here. Models marked with ◆ have no upstream channel discount and are offered at cost + service fee.",
-                )}
+              <p className="text-muted-foreground mt-1.5 text-xs">
+                {t("Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.")}
               </p>
-              {ratesOpen && (
-                <div className="mt-3 max-h-72 overflow-y-auto">
-                  {pricingModels === null ? (
-                    <Skeleton className="h-40 w-full" />
-                  ) : (
-                    <table className="w-full text-left text-xs">
-                      <thead className="text-muted-foreground sticky top-0 bg-background">
-                        <tr className="border-b">
-                          <th className="py-1.5 pr-3 font-medium">
-                            {t("Model")}
-                          </th>
-                          <th className="py-1.5 pr-3 font-medium">
-                            {t("Input")} / {t("per 1M tokens")}
-                          </th>
-                          <th className="py-1.5 pr-3 font-medium">
-                            {t("Output")} / {t("per 1M tokens")}
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {modelRateRows.map((row) => {
-                          const priceOpts = {
-                            tokenUnit: "M" as const,
-                            usdExchangeRate,
-                          };
-                          return (
-                            <tr
-                              key={row.name}
-                              className="border-b last:border-0"
-                            >
-                              <td className="py-1.5 pr-3 font-medium">
-                                {row.channel && (
-                                  <span className="text-warning mr-1">◆</span>
-                                )}
-                                {row.name}
-                              </td>
-                              <td className="py-1.5 pr-3">
-                                {!row.channel && (
-                                  <span className="text-muted-foreground mr-1.5 line-through">
-                                    {formatDynamicUnitPrice(
-                                      row.inputUsd / 0.6,
-                                      priceOpts,
-                                    )}
-                                  </span>
-                                )}
-                                <span className="font-semibold">
-                                  {formatDynamicUnitPrice(row.inputUsd, priceOpts)}
-                                </span>
-                              </td>
-                              <td className="py-1.5 pr-3">
-                                {Number.isFinite(row.outputUsd) &&
-                                row.outputUsd > 0
-                                  ? formatDynamicUnitPrice(row.outputUsd, priceOpts)
-                                  : "-"}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
+              {currency && currency.quotaPerUnit > 0 && (
+                <p className="text-muted-foreground text-xs">
+                  {t("At current OB rates, USD 1 of metered usage consumes {{amount}} quota.", {amount:currency.quotaPerUnit.toLocaleString()})}
+                </p>
               )}
+              <Link to="/pricing" className="text-primary text-sm underline">
+                {t("View model prices")}
+              </Link>
+              <Link to="/usage-logs" className="text-primary ml-4 text-sm underline">
+                {t("Usage Logs")}
+              </Link>
             </div>
           </div>
         ) : (

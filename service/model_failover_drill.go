@@ -93,6 +93,7 @@ func (v *PurchaseScenario) cashCost(quoted decimal.Decimal) (decimal.Decimal, bo
 const CheapestVerified = "cheapest_verified"
 
 type DrillCandidate struct {
+	ObservationOnly    bool              `json:"observation_only,omitempty"`
 	IdentityEvidence   string            `json:"identity_evidence,omitempty"`
 	RouteDigest        string            `json:"route_digest,omitempty"`
 	Purchase           *PurchaseScenario `json:"purchase,omitempty"`
@@ -262,7 +263,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		case slices.Contains(caps, "cache_write"):
 			// SupplierCharge does not retain cache-write counters for both sides yet.
 			a.Blocker = "invoice_cache_write_unverified"
-		case !slices.Contains(group.ChannelIDs, c.ChannelID):
+		// Isolated quotes use configured model/group membership below. Only enabled
+		// abilities establish eligibility for actual dispatch.
+		case !c.ObservationOnly && !slices.Contains(group.ChannelIDs, c.ChannelID):
 			a.Blocker = "outside_group"
 		case input.Selection == CheapestVerified && c.UpstreamModel != input.PublicModel && strings.TrimSpace(c.IdentityEvidence) == "":
 			a.Blocker = "alias_version_unverified"
@@ -292,8 +295,10 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			name, _, mappingErr := model.ResolveChannelModel(input.PublicModel, channel.GetModelMapping())
 			if channel.GetSetting().SupplierLedgerSource == "krill_web" {
 				a.Blocker = "statement_only_evidence"
-			} else if channel.Status != common.ChannelStatusEnabled {
+			} else if channel.Status != common.ChannelStatusEnabled && !(c.ObservationOnly && channel.Status == common.ChannelStatusManuallyDisabled) {
 				a.Blocker = "channel_disabled"
+			} else if c.ObservationOnly && (!slices.Contains(channel.GetModels(), input.PublicModel) || !slices.Contains(channel.GetGroups(), input.SalesGroup)) {
+				a.Blocker = "channel_unavailable"
 			} else if mappingErr != nil || name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
 				a.Blocker = "mapping_or_key_unverified"
 			}
@@ -347,6 +352,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 					a.assessEconomics(input, c, view, lines[0].Line, int64(policy.MinimumMarginBPS))
 				}
 			}
+		}
+		if c.ObservationOnly && a.Blocker == "" {
+			a.Blocker = "observation_only"
 		}
 		if slices.Contains(input.FailedChannels, c.ChannelID) {
 			a.Blocker = "simulated_failure"

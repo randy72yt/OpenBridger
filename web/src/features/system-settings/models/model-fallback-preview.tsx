@@ -81,6 +81,7 @@ const reasons: Record<string, string> = {
   incomplete_billing_dimensions: 'Full billing rules not verified',
   policy_disabled: 'Pricing policy disabled',
   channel_disabled: 'Channel unavailable',
+  observation_only: 'Procurement observation only',
   sell_price_unavailable: 'Comparable selling price unavailable',
   no_current_quote: 'No current offer',
   settlement_cost_unverified: 'Settlement cost not verified',
