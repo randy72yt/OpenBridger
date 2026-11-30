@@ -100,3 +100,17 @@ func newPinRetryContext() *gin.Context {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	return c
 }
+
+func TestApprovedCostRouteRetryRequiresKnownNonAcceptance(t *testing.T) {
+	ctx := newPinRetryContext()
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx.Set("cost_route_decision", &service.CostRouteDecision{Mode: "active", SelectedChannel: 2})
+	upstream := types.NewOpenAIError(errors.New("failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+	assert.False(t, shouldRetry(ctx, upstream, 1), "an upstream 502 can occur after submission")
+	ctx.Set("cost_route_upstream_status", 429)
+	assert.False(t, shouldRetry(ctx, upstream, 1), "a 429 without settlement evidence is ambiguous")
+	ctx.Set("cost_route_dial_failed", true)
+	assert.True(t, shouldRetry(ctx, upstream, 1))
+	ctx.Writer.WriteHeaderNow()
+	assert.False(t, shouldRetry(ctx, upstream, 1))
+}

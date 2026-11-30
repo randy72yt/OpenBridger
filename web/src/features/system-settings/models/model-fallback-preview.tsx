@@ -20,6 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { StaticDataTable } from '@/components/data-table'
 import { formatResetPeriod } from '@/features/subscriptions/lib/format'
 import type { SubscriptionPlan } from '@/features/subscriptions/types'
 import { api } from '@/lib/api'
@@ -122,6 +123,31 @@ export function ModelFallbackPreviewCard({
             channel_ids: number[]
             user_group_overrides?: Record<string, number>
           }[]
+          cost_routes?:
+            | {
+                user_group: string
+                sales_group: string
+                funding: string
+                plan_id?: number
+                min_bytes: number
+                max_bytes: number
+                min_output_tokens?: number
+                max_output_tokens: number
+                stream: boolean
+                mode: string
+                version: string
+                outcome: string
+                selected_channel?: number
+                candidates?: {
+                  channel_id: number
+                  upstream_model: string
+                  cash_cost_usd?: string
+                  estimated_margin?: string
+                  estimate: { cost_group?: string }
+                  blocker?: string
+                }[]
+              }[]
+            | null
           pricing: { effective: Record<string, unknown>; version: string }[]
           plans: {
             id: number
@@ -255,6 +281,86 @@ export function ModelFallbackPreviewCard({
               </li>
             ))}
           </ul>
+          {(inventory.data.cost_routes ?? []).map((route) => (
+            <details
+              key={JSON.stringify([
+                route.sales_group,
+                route.user_group,
+                route.plan_id,
+                route.funding,
+                route.min_bytes,
+                route.max_bytes,
+                route.min_output_tokens,
+                route.max_output_tokens,
+                route.stream,
+              ])}
+            >
+              <summary>
+                {t('Verified purchase routes')} · {route.user_group} →{' '}
+                {route.sales_group} ·{' '}
+                {t(
+                  route.funding === 'subscription' ? 'Subscription' : 'Wallet'
+                )}{' '}
+                {route.plan_id ? `#${route.plan_id}` : ''}
+              </summary>
+              <p>
+                {t(
+                  route.mode === 'shadow' ? 'Shadow routing' : 'Active routing'
+                )}{' '}
+                · {route.version} · {route.min_bytes}–{route.max_bytes} B ·{' '}
+                {t('Max output tokens')} {route.min_output_tokens || 1}–
+                {route.max_output_tokens} ·{' '}
+                {t(route.stream ? 'Streaming' : 'Non-streaming')}
+              </p>
+              <p>
+                {route.selected_channel
+                  ? `${t('Selected channel')} #${route.selected_channel}`
+                  : `${t('No eligible purchase route')} · ${route.outcome}`}
+              </p>
+              {route.candidates?.length ? (
+                <StaticDataTable
+                  tableProps={{ 'aria-label': t('Verified purchase routes') }}
+                  data={route.candidates}
+                  getRowKey={(row) => row.channel_id}
+                  columns={[
+                    {
+                      id: 'channel',
+                      header: t('Channel'),
+                      cell: (row) => `#${row.channel_id} ${row.upstream_model}`,
+                    },
+                    {
+                      id: 'group',
+                      header: t('Settlement group'),
+                      cell: (row) => row.estimate.cost_group ?? '—',
+                    },
+                    {
+                      id: 'cost',
+                      header: t('Estimated request cost (USD)'),
+                      cell: (row) => row.cash_cost_usd ?? '—',
+                    },
+                    {
+                      id: 'margin',
+                      header: t('Minimum estimated margin'),
+                      cell: (row) =>
+                        row.estimated_margin != null
+                          ? `${(Number(row.estimated_margin) * 100).toFixed(
+                              2
+                            )}%`
+                          : '—',
+                    },
+                    {
+                      id: 'blocker',
+                      header: t('Blockers'),
+                      cell: (row) =>
+                        row.blocker
+                          ? t(reasons[row.blocker] || row.blocker)
+                          : '—',
+                    },
+                  ]}
+                />
+              ) : null}
+            </details>
+          ))}
           {inventory.data.pricing.map((p) => (
             <details key={p.version}>
               <summary>{t('Effective billing rule')}</summary>
@@ -331,7 +437,10 @@ export function ModelFallbackPreviewCard({
             </label>
           )}
           <div className='overflow-x-auto'>
-            <table className='w-full text-left text-sm'>
+            <table
+              aria-label={t('Model fallback price preview')}
+              className='w-full text-left text-sm'
+            >
               <thead>
                 <tr className='border-b'>
                   <th scope='col' className='p-2'>

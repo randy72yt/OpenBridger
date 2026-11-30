@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Verified purchase routes": "已核驗的採購路線",
+    "Shadow routing": "影子選路",
+    "Active routing": "已啟用選路",
+    "Minimum estimated margin": "預計毛利率下限",
+    "No eligible purchase route": "無合格採購路線",
+    "Estimated request cost (USD)": "整筆預計成本（USD）",
+    "Selected channel": "選中渠道",
+    "Max output tokens": "最大輸出 token",
+    "Non-streaming": "非串流",
+    "Blockers": "阻擋原因",
     "Verified settlement terms": "已核實結算條件",
     "No pricing policy configured": "尚未設定定價策略",
     "Per-request plan revenue requires an allocation basis.": "方案單次收入待確認分攤依據。",

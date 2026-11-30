@@ -236,6 +236,22 @@ func subscriptionOrderReceipt(order *model.SubscriptionOrder) *model.PaymentRece
 	}
 }
 
+func subscriptionOrderForInstance(subscriptionID, userID int) (*model.SubscriptionOrder, error) {
+	if subscriptionID <= 0 || userID <= 0 {
+		return nil, nil
+	}
+	var order model.SubscriptionOrder
+	err := model.DB.Select("id", "plan_id", "trade_no", "payment_provider", "payment_method", "status", "provider_payload", "paid_receipt", "scheduled_term_quota").
+		Where("user_subscription_id = ? AND user_id = ? AND status = ?", subscriptionID, userID, common.TopUpStatusSuccess).Take(&order).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &order, nil
+}
+
 func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 	var fields struct {
 		Source         string `json:"billing_source"`
@@ -256,22 +272,19 @@ func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 			return result, nil
 		}
 		result.SubscriptionID = fields.SubscriptionID
-		var order model.SubscriptionOrder
-		err := model.DB.Select("id", "trade_no", "payment_provider", "payment_method", "status", "provider_payload", "paid_receipt", "scheduled_term_quota").
-			Where("user_subscription_id = ? AND user_id = ? AND status = ?", fields.SubscriptionID, log.UserId, common.TopUpStatusSuccess).
-			Take(&order).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return result, nil
-		}
+		order, err := subscriptionOrderForInstance(fields.SubscriptionID, log.UserId)
 		if err != nil {
 			return nil, err
+		}
+		if order == nil {
+			return result, nil
 		}
 		result.OrderID, result.TradeNo, result.PaymentProvider = order.Id, order.TradeNo, order.PaymentProvider
 		if order.PaymentProvider == model.PaymentProviderBalance || order.PaymentMethod == model.PaymentMethodBalance {
 			result.Status = "subscription_paid_from_wallet"
 		} else {
 			result.Status = "subscription_order_linked"
-			result.OrderReceipt = subscriptionOrderReceipt(&order)
+			result.OrderReceipt = subscriptionOrderReceipt(order)
 			result.FullUseEstimate = estimateSubscriptionFullUse(result.OrderReceipt, fields.ConsumedQuota, order.ScheduledTermQuota)
 		}
 	}

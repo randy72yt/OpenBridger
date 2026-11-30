@@ -205,7 +205,11 @@ func Distribute() func(c *gin.Context) {
 		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
-			service.RecordChannelAffinity(c, channel.Id)
+			id := channel.Id
+			if service.ActiveCostRoute(c) {
+				id = common.GetContextKeyInt(c, constant.ContextKeyChannelId)
+			}
+			service.RecordChannelAffinity(c, id)
 		}
 	}
 }
@@ -667,6 +671,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	}
 	common.SetContextKey(c, constant.ContextKeyChannelParamOverride, paramOverride)
 	common.SetContextKey(c, constant.ContextKeyChannelHeaderOverride, headerOverride)
+	common.SetContextKey(c, constant.ContextKeyChannelOrganization, "")
 	if nil != channel.OpenAIOrganization && *channel.OpenAIOrganization != "" {
 		common.SetContextKey(c, constant.ContextKeyChannelOrganization, *channel.OpenAIOrganization)
 	}

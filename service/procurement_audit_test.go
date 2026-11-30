@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/gin-gonic/gin"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -66,6 +71,23 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		assert.Equal(t, tc.want, est.USD.String())
 		assert.Equal(t, "expensive", est.CostGroup)
 	}
+	t.Run("catalog aliases and official sale status", func(t *testing.T) {
+		now := time.Now()
+		input := CatalogReviewInput{Products: []CatalogProduct{{ID: "verified-public", Version: "release", Status: "on_sale", OfficialEvidence: "verified manufacturer reference", DemandEvidence: "observed requests", ValidUntil: now.Unix() + 600}, {ID: "retired", Version: "v1", Status: "retired", OfficialEvidence: "retirement notice", ValidUntil: now.Unix() + 600}}, Sources: []CatalogSource{{ChannelID: channelID, KeyRef: keyRef}}, Bindings: []CatalogBinding{{ChannelID: channelID, UpstreamModel: modelName, PublicModel: "verified-public", Version: "release", Evidence: "supplier version confirmation", ValidUntil: now.Unix() + 600}}}
+		reviewed, err := ReviewModelCatalog(input, now)
+		require.NoError(t, err)
+		require.Equal(t, "review_listing", reviewed.Products[0].Decision)
+		require.Len(t, reviewed.Products[0].Offers, 1)
+		require.Equal(t, "review_retirement", reviewed.Products[1].Decision)
+		input.Bindings[0].Version = "unconfirmed"
+		reviewed, err = ReviewModelCatalog(input, now)
+		require.NoError(t, err)
+		require.Empty(t, reviewed.Products[0].Offers)
+		require.Len(t, reviewed.Excluded, 1)
+		input.Bindings = append(input.Bindings, input.Bindings[0])
+		_, err = ReviewModelCatalog(input, now)
+		require.ErrorContains(t, err, "ambiguous")
+	})
 	effective, err := currentOffer(modelName, channelID, common.GetTimestamp())
 	require.NoError(t, err)
 	assert.Equal(t, 1.1, *effective.UpstreamGroupRatio)
@@ -195,6 +217,83 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, second.Id, drilled.SelectedChannel)
 	assert.NotEmpty(t, drilled.RetailVersion)
+	t.Run("approved cost ranking and relay eligibility", func(t *testing.T) {
+		model.InitColumnNames()
+		ranked := drill
+		ranked.Candidates = append([]DrillCandidate(nil), drill.Candidates...)
+		ranked.Selection = CheapestVerified
+		ranked.FailedChannels = nil
+		for i := range ranked.Candidates {
+			c := &ranked.Candidates[i]
+			c.Capabilities = append(append([]string(nil), c.Capabilities...), "text")
+			c.Purchase = &PurchaseScenario{Rounding: "exact", MinimumUSD: common.GetPointer(decimal.Zero), Usage: drill.Usage, USDPerQuoteUSD: decimal.NewFromInt(1), CeilingUSD: decimal.RequireFromString("0.00025"), Evidence: "fixture paid batch", CatalogDigest: view.Digest}
+		}
+		ranked.Candidates[1].Purchase.USDPerQuoteUSD = decimal.RequireFromString("0.4")
+		decision, err := PreviewFailoverDrill(ranked)
+		require.NoError(t, err)
+		require.Equal(t, second.Id, decision.SelectedChannel)
+		require.Equal(t, drilled.Quota, decision.Quota)
+		require.Equal(t, "0.0000553872", decision.Candidates[0].CashCostUSD.String())
+		for _, a := range decision.Candidates {
+			for i := range ranked.Candidates {
+				if ranked.Candidates[i].ChannelID == a.ChannelID {
+					ranked.Candidates[i].RouteDigest = a.RouteDigest
+				}
+			}
+		}
+		ranked.Candidates[1].Purchase.CeilingUSD = decimal.NewFromInt(1)
+		guarded, err := PreviewFailoverDrill(ranked)
+		require.NoError(t, err)
+		require.Equal(t, channelID, guarded.SelectedChannel)
+		ranked.Candidates[1].Purchase.CeilingUSD = decimal.RequireFromString("0.00025")
+		ranked.OutcomeUnknown = true
+		unknown, err := PreviewFailoverDrill(ranked)
+		require.NoError(t, err)
+		require.Zero(t, unknown.SelectedChannel)
+		ranked.OutcomeUnknown = false
+		ranked.UpstreamAccepted = true
+		accepted, err := PreviewFailoverDrill(ranked)
+		require.NoError(t, err)
+		require.Zero(t, accepted.SelectedChannel)
+		ranked.UpstreamAccepted = false
+		expr := "tier(\"standard\", p * 1.2 + c * 7.2 + cr * 0.12)"
+		profile := CostRouteProfile{ModelFailoverDrill: ranked, MaxBodyBytes: 5000, MaxOutputTokens: 32, RetailVersion: decision.RetailVersion, RetailExprHash: billingexpr.ExprHashString(expr), GroupRatio: common.GetPointer(1.0)}
+		cfg := CostRoutePolicy{Version: "test", Mode: "active", ExpiresAt: common.GetTimestamp() + 1000, Profiles: []CostRouteProfile{profile}}
+		f := filepath.Join(t.TempDir(), "cost.json")
+		b, err := common.Marshal(cfg)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(f, b, 0600))
+		saved := costRoutes
+		t.Cleanup(func() { costRoutes = saved })
+		require.NoError(t, LoadCostRoutes(f))
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"audit-luna","messages":[{"role":"user","content":"four"}],"max_tokens":32}`))
+		info := &relaycommon.RelayInfo{OriginModelName: modelName, UsingGroup: "default", UserGroup: "default", BillingSource: "wallet", BillingRequestInput: &billingexpr.RequestInput{}, TieredBillingSnapshot: &billingexpr.BillingSnapshot{ExprHash: profile.RetailExprHash, GroupRatio: 1}}
+		ch, on, err := EvaluateCostRoute(ctx, info)
+		require.NoError(t, err)
+		require.True(t, on)
+		require.NotNil(t, ch)
+		require.Equal(t, second.Id, ch.Id)
+		ctx.Set("use_channel", []string{strconv.Itoa(second.Id)})
+		ch, on, err = EvaluateCostRoute(ctx, info)
+		require.NoError(t, err)
+		require.True(t, on)
+		require.Equal(t, channelID, ch.Id)
+		ctx.Set("use_channel", []string{strconv.Itoa(second.Id), strconv.Itoa(channelID)})
+		_, _, err = EvaluateCostRoute(ctx, info)
+		require.ErrorContains(t, err, "no_qualified_channel")
+		info.UsingGroup = "other"
+		_, _, err = EvaluateCostRoute(ctx, info)
+		require.ErrorContains(t, err, "no_approved_profile")
+		info.UsingGroup = "default"
+		info.TieredBillingSnapshot.ExprHash = "changed"
+		_, _, err = EvaluateCostRoute(ctx, info)
+		require.ErrorContains(t, err, "retail_terms_changed")
+		costRoutes.Mode = "shadow"
+		_, on, err = EvaluateCostRoute(ctx, info)
+		require.False(t, on)
+		require.NoError(t, err)
+	})
 	chained := `{"audit-luna":"middle","middle":"other-model"}`
 	require.NoError(t, model.DB.Model(&second).Update("model_mapping", chained).Error)
 	wrong, err := PreviewFailoverDrill(drill)

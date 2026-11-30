@@ -37,6 +37,30 @@ describe('model fallback price preview', () => {
           success: true,
           data: {
             groups: [{ group: 'campus', multiplier: 0.8, channel_ids: [1] }],
+            cost_routes: [
+              {
+                user_group: 'campus',
+                sales_group: 'campus',
+                funding: 'wallet',
+                min_bytes: 1,
+                max_bytes: 1024,
+                max_output_tokens: 32,
+                stream: false,
+                mode: 'shadow',
+                version: 'approval-1',
+                outcome: 'scenario_eligible',
+                selected_channel: 3,
+                candidates: [
+                  {
+                    channel_id: 3,
+                    upstream_model: 'luna',
+                    cash_cost_usd: '0.000003',
+                    estimated_margin: '0.35',
+                    estimate: { cost_group: 'supplier-a' },
+                  },
+                ],
+              },
+            ],
             pricing: [],
             plans: [
               {
@@ -143,7 +167,9 @@ describe('model fallback price preview', () => {
       { params: { model: 'luna' } }
     )
     expect(
-      within(screen.getByRole('table')).getByText('(-50%)')
+      within(
+        screen.getByRole('table', { name: 'Model fallback price preview' })
+      ).getByText('(-50%)')
     ).toBeInTheDocument()
     fireEvent.click(screen.getByText('Plan scope and revenue'))
     expect(screen.getByText(/Campus pass/)).toHaveTextContent('Weekly')
@@ -153,11 +179,18 @@ describe('model fallback price preview', () => {
     expect(screen.getByText(/Wallet plan/)).toHaveTextContent(
       'Depends on the buyer’s current group'
     )
+    fireEvent.click(screen.getByText(/Verified purchase routes/))
+    expect(screen.getByText(/Selected channel #3/)).toBeInTheDocument()
+    expect(screen.getByText('0.000003')).toBeInTheDocument()
+    expect(screen.getByText('35.00%')).toBeInTheDocument()
+    fireEvent.click(screen.getByText(/Verified purchase routes/))
     fireEvent.change(screen.getByLabelText('Sales group'), {
       target: { value: JSON.stringify(['campus']) },
     })
     expect(
-      within(screen.getByRole('table')).getByText('(37.5%)')
+      within(
+        screen.getByRole('table', { name: 'Model fallback price preview' })
+      ).getByText('(37.5%)')
     ).toBeInTheDocument()
 
     expect(

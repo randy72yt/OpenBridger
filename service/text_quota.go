@@ -517,6 +517,9 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		// prompt/cache fields here, otherwise old upstream payloads may be double-counted.
 		other.SetPublic("input_tokens_total", billingUsage.InputTokens)
 	}
+	if decision, ok := ctx.Get("cost_route_decision"); ok {
+		other.SetAdmin("cost_route_decision", decision)
+	}
 	if saved, ok := ctx.Get("supplier_catalog_terms"); ok {
 		if view, valid := saved.(CatalogObservation); valid {
 			estimate := EstimateSupplierText(view, originUsage, summary.IsClaudeUsageSemantic, relayInfo.BillingRequestInput)

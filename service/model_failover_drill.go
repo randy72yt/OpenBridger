@@ -12,11 +12,13 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // A drill is read-only. The order is supplied by the operator and belongs to
 // this public model. It never changes the gateway's active routing decisions.
 type ModelFailoverDrill struct {
+	liveFacts            *billingexpr.RequestInput
 	EvaluatedAt          time.Time `json:"evaluated_at"`
 	PublicModel          string    `json:"public_model"`
 	ModelVersion         string    `json:"model_version"`
@@ -30,22 +32,73 @@ type ModelFailoverDrill struct {
 	PlanID        int            `json:"plan_id,omitempty"`
 	// Attributable net revenue for this usage and plan in comparable USD.
 	// Wallet quota face value is displayed separately.
-	NetRevenueUSD   *decimal.Decimal `json:"net_revenue_usd"`
-	RevenueEvidence string           `json:"revenue_evidence"`
-	Candidates      []DrillCandidate `json:"candidates"`
-	FailedChannels  []int            `json:"failed_channels"`
-	OutputStarted   bool             `json:"output_started"`
+	NetRevenueUSD    *decimal.Decimal `json:"net_revenue_usd"`
+	RevenueEvidence  string           `json:"revenue_evidence"`
+	Candidates       []DrillCandidate `json:"candidates"`
+	FailedChannels   []int            `json:"failed_channels"`
+	Selection        string           `json:"selection,omitempty"`
+	UpstreamAccepted bool             `json:"upstream_accepted,omitempty"`
+	OutcomeUnknown   bool             `json:"outcome_unknown,omitempty"`
+	OutputStarted    bool             `json:"output_started"`
 }
+
+// PurchaseScenario binds a route-specific usage projection and realized purchasing
+// power to its evidence. The ceiling is the approved maximum for this profile.
+type PurchaseScenario struct {
+	Rounding          string           `json:"charge_rounding"`
+	IncrementUSD      *decimal.Decimal `json:"charge_increment_usd,omitempty"`
+	MinimumUSD        *decimal.Decimal `json:"minimum_charge_usd"`
+	RejectionEvidence string           `json:"uncharged_429_evidence,omitempty"`
+	Usage             dto.Usage        `json:"usage"`
+	USDPerQuoteUSD    decimal.Decimal  `json:"usd_per_quote_usd"`
+	CeilingUSD        decimal.Decimal  `json:"ceiling_usd"`
+	Evidence          string           `json:"evidence"`
+	CatalogDigest     string           `json:"catalog_digest"`
+}
+
+// Apply the supplier's verified per-request rounding in cash-equivalent USD.
+func (v *PurchaseScenario) cashCost(quoted decimal.Decimal) (decimal.Decimal, bool) {
+	if v.MinimumUSD == nil || !boundedQuoteNumber(*v.MinimumUSD) {
+		return decimal.Zero, false
+	}
+	cost := quoted.Mul(v.USDPerQuoteUSD)
+	switch v.Rounding {
+	case "exact":
+		if v.IncrementUSD != nil {
+			return decimal.Zero, false
+		}
+	case "up", "nearest", "down":
+		if v.IncrementUSD == nil || !v.IncrementUSD.IsPositive() || !boundedQuoteNumber(*v.IncrementUSD) {
+			return decimal.Zero, false
+		}
+		n, r := cost.QuoRem(*v.IncrementUSD, 0)
+		if (v.Rounding == "up" && r.IsPositive()) || (v.Rounding == "nearest" && r.Mul(decimal.NewFromInt(2)).GreaterThanOrEqual(*v.IncrementUSD)) {
+			n = n.Add(decimal.NewFromInt(1))
+		}
+		cost = n.Mul(*v.IncrementUSD)
+	default:
+		return decimal.Zero, false
+	}
+	return decimal.Max(cost, *v.MinimumUSD), true
+}
+
+const CheapestVerified = "cheapest_verified"
+
 type DrillCandidate struct {
-	ChannelID          int      `json:"channel_id"`
-	KeyRef             string   `json:"key_ref"`
-	UpstreamModel      string   `json:"upstream_model"`
-	ModelVersion       string   `json:"model_version"`
-	CapabilityEvidence string   `json:"capability_evidence"`
-	Capabilities       []string `json:"capabilities"`
-	InvoiceLineID      int64    `json:"invoice_line_id"`
+	IdentityEvidence   string            `json:"identity_evidence,omitempty"`
+	RouteDigest        string            `json:"route_digest,omitempty"`
+	Purchase           *PurchaseScenario `json:"purchase,omitempty"`
+	ChannelID          int               `json:"channel_id"`
+	KeyRef             string            `json:"key_ref"`
+	UpstreamModel      string            `json:"upstream_model"`
+	ModelVersion       string            `json:"model_version"`
+	CapabilityEvidence string            `json:"capability_evidence"`
+	Capabilities       []string          `json:"capabilities"`
+	InvoiceLineID      int64             `json:"invoice_line_id"`
 }
 type DrillResult struct {
+	RetailExprHash  string            `json:"retail_expr_hash"`
+	GroupRatio      float64           `json:"group_ratio"`
 	Model           string            `json:"model"`
 	RetailVersion   string            `json:"retail_version"`
 	Quota           int               `json:"retail_quota"`
@@ -54,10 +107,16 @@ type DrillResult struct {
 	Candidates      []DrillAssessment `json:"candidates"`
 }
 type DrillAssessment struct {
-	ChannelID int              `json:"channel_id"`
-	Estimate  SupplierEstimate `json:"estimate"`
-	Margin    *decimal.Decimal `json:"estimated_margin,omitempty"`
-	Blocker   string           `json:"blocker,omitempty"`
+	RetryRejected429 bool             `json:"-"`
+	RouteDigest      string           `json:"route_digest,omitempty"`
+	TransportDigest  string           `json:"-"`
+	KeyRef           string           `json:"-"`
+	ChannelID        int              `json:"channel_id"`
+	UpstreamModel    string           `json:"upstream_model"`
+	CashCostUSD      *decimal.Decimal `json:"cash_cost_usd,omitempty"`
+	Estimate         SupplierEstimate `json:"estimate"`
+	Margin           *decimal.Decimal `json:"estimated_margin,omitempty"`
+	Blocker          string           `json:"blocker,omitempty"`
 }
 
 func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
@@ -74,7 +133,10 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		return out, err
 	}
 	policy.ApplyGlobalDefaults(global)
-	if input.Candidates[0].ChannelID != policy.PrimaryChannelID {
+	if input.Selection != "" && input.Selection != CheapestVerified {
+		return out, errors.New("unknown channel selection policy")
+	}
+	if input.Selection == "" && input.Candidates[0].ChannelID != policy.PrimaryChannelID {
 		return out, errors.New("first candidate must be this model's primary")
 	}
 	groups, err := ModelSalesInventory(input.PublicModel)
@@ -116,6 +178,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	if err != nil {
 		return out, err
 	}
+	if len(retail.Entries) != 1 {
+		return out, errors.New("retail price unavailable")
+	}
 	expr, _ := retail.Entries[0].Effective["billing_setting.billing_expr"].(string)
 	if expr == "" || retail.Entries[0].Effective["billing_setting.billing_mode"] != "tiered_expr" {
 		return out, errors.New("scenario requires a comparable effective token pricing rule")
@@ -125,6 +190,9 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		return out, err
 	}
 	facts := billingexpr.RequestInput{Body: req, EvaluatedAt: input.EvaluatedAt}
+	if input.liveFacts != nil {
+		facts = *input.liveFacts
+	}
 	claude := input.Usage.UsageSemantic == "anthropic"
 	amount, _, err := billingexpr.RunExprWithRequest(expr, BuildTieredTokenParams(&input.Usage, claude, billingexpr.UsedVars(expr)), facts)
 	if err != nil || !validPriceNumber(amount) {
@@ -134,6 +202,8 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 	if err != nil {
 		return out, err
 	}
+	out.GroupRatio = ratio
+	out.RetailExprHash = billingexpr.ExprHashString(expr)
 	out.Quota = quota
 	out.RetailVersion = retail.Entries[0].Version
 	if input.Usage.PromptTokensDetails.CachedTokens > 0 && !slices.Contains(input.RequiredCapabilities, "cache_read") {
@@ -150,19 +220,40 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			return out, errors.New("duplicate channel candidate")
 		}
 		seen[c.ChannelID] = true
-		a := DrillAssessment{ChannelID: c.ChannelID}
+		a := DrillAssessment{ChannelID: c.ChannelID, UpstreamModel: c.UpstreamModel, KeyRef: c.KeyRef}
+		var verifiedChannel *model.Channel
+		caps := input.RequiredCapabilities
+		usage := &input.Usage
+		if input.Selection == CheapestVerified {
+			v := c.Purchase
+			if v == nil || !boundedQuoteNumber(v.USDPerQuoteUSD) || !v.USDPerQuoteUSD.IsPositive() || !boundedQuoteNumber(v.CeilingUSD) || !v.CeilingUSD.IsPositive() || strings.TrimSpace(v.Evidence) == "" || v.CatalogDigest == "" {
+				a.Blocker = "purchase_terms_unverified"
+			} else {
+				a.RetryRejected429 = strings.TrimSpace(v.RejectionEvidence) != ""
+				usage = &v.Usage
+				if usage.PromptTokensDetails.CachedTokens > 0 {
+					caps = append(slices.Clone(caps), "cache_read")
+				}
+				if usage.PromptTokensDetails.CacheCreationTokensTotal() > 0 || usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0 {
+					caps = append(slices.Clone(caps), "cache_write")
+				}
+			}
+		}
 		switch {
-		case slices.Contains(input.RequiredCapabilities, "cache_write"):
+		case a.Blocker != "":
+		case slices.Contains(caps, "cache_write"):
 			// SupplierCharge does not retain cache-write counters for both sides yet.
 			a.Blocker = "invoice_cache_write_unverified"
 		case !slices.Contains(group.ChannelIDs, c.ChannelID):
 			a.Blocker = "outside_group"
+		case input.Selection == CheapestVerified && c.UpstreamModel != input.PublicModel && strings.TrimSpace(c.IdentityEvidence) == "":
+			a.Blocker = "alias_version_unverified"
 		case c.InvoiceLineID <= 0:
 			a.Blocker = "invoice_unconfirmed"
 		case c.ModelVersion != input.ModelVersion || strings.TrimSpace(c.CapabilityEvidence) == "":
 			a.Blocker = "model_or_capabilities_unverified"
 		default:
-			for _, cap := range input.RequiredCapabilities {
+			for _, cap := range caps {
 				if !slices.Contains(c.Capabilities, cap) {
 					a.Blocker = "capability_missing"
 					break
@@ -171,11 +262,19 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		}
 		if a.Blocker == "" {
 			channel, err := model.GetChannelById(c.ChannelID, true)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				a.Blocker = "channel_unavailable"
+				out.Candidates = append(out.Candidates, a)
+				continue
+			}
 			if err != nil {
 				return out, err
 			}
+			verifiedChannel = channel
 			name, _, mappingErr := model.ResolveChannelModel(input.PublicModel, channel.GetModelMapping())
-			if mappingErr != nil || name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
+			if channel.Status != common.ChannelStatusEnabled {
+				a.Blocker = "channel_disabled"
+			} else if mappingErr != nil || name != c.UpstreamModel || channel.ChannelInfo.IsMultiKey || supplierKeyRef(channel.Key) != c.KeyRef {
 				a.Blocker = "mapping_or_key_unverified"
 			}
 		}
@@ -186,24 +285,57 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			}
 			if len(lines) != 1 || lines[0].Match != "request_id" || lines[0].Line.UpstreamModel != c.UpstreamModel || lines[0].OBModel != input.PublicModel || lines[0].OBLogType != model.LogTypeConsume {
 				a.Blocker = "invoice_unconfirmed"
-			} else if lines[0].Line.PromptTokens == nil || lines[0].Line.CompletionTokens == nil || lines[0].UsageCheck == "mismatch" || (slices.Contains(input.RequiredCapabilities, "cache_read") && (lines[0].UsageCheck != "matched" || *lines[0].Line.CacheReadTokens <= 0)) {
+			} else if lines[0].Line.PromptTokens == nil || lines[0].Line.CompletionTokens == nil || lines[0].UsageCheck == "mismatch" || (slices.Contains(caps, "cache_read") && (lines[0].UsageCheck != "matched" || lines[0].Line.CacheReadTokens == nil || *lines[0].Line.CacheReadTokens <= 0)) {
 				a.Blocker = "invoice_usage_unverified"
 			} else {
 				view, err := ReadSupplierCatalog(c.ChannelID, c.KeyRef, c.UpstreamModel)
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					a.Blocker = "catalog_unavailable"
+					out.Candidates = append(out.Candidates, a)
+					continue
+				}
 				if err != nil {
 					return out, fmt.Errorf("channel %d catalog: %w", c.ChannelID, err)
 				}
+				a.RouteDigest, err = routeDigest(verifiedChannel, view.VerifiedGroups)
+				if err != nil {
+					return out, err
+				}
+				a.TransportDigest, err = routeDigest(verifiedChannel, nil)
+				if err != nil {
+					return out, err
+				}
 				included := slices.ContainsFunc(view.VerifiedGroups, func(term SupplierGroupTerm) bool { return term.Group == lines[0].Line.SettlementGroup })
-				if !included {
+				if c.RouteDigest != "" && c.RouteDigest != a.RouteDigest {
+					a.Blocker = "route_terms_changed"
+				} else if input.Selection == CheapestVerified && c.Purchase.CatalogDigest != view.Digest {
+					a.Blocker = "catalog_changed"
+				} else if !included {
 					a.Blocker = "settlement_group_unverified"
 				} else {
-					a.Estimate = EstimateSupplierText(view, &input.Usage, claude, &facts)
+					a.Estimate = EstimateSupplierText(view, usage, usage.UsageSemantic == "anthropic", &facts)
 					if a.Estimate.USD == nil {
 						a.Blocker = "cost_unverified"
 					} else if input.NetRevenueUSD == nil || !boundedQuoteNumber(*input.NetRevenueUSD) || !input.NetRevenueUSD.IsPositive() || strings.TrimSpace(input.RevenueEvidence) == "" {
 						a.Blocker = "net_revenue_unverified"
 					} else {
-						gross := input.NetRevenueUSD.Sub(*a.Estimate.USD)
+						cost := *a.Estimate.USD
+						risk := cost
+						if input.Selection == CheapestVerified {
+							var verified bool
+							cost, verified = c.Purchase.cashCost(cost)
+							if !verified {
+								a.Blocker = "charge_rounding_unverified"
+								out.Candidates = append(out.Candidates, a)
+								continue
+							}
+							risk = c.Purchase.CeilingUSD
+							if cost.GreaterThan(risk) {
+								a.Blocker = "purchase_ceiling_exceeded"
+							}
+						}
+						a.CashCostUSD = &cost
+						gross := input.NetRevenueUSD.Sub(risk)
 						margin := gross.Div(*input.NetRevenueUSD)
 						a.Margin = &margin
 						if gross.Mul(decimal.NewFromInt(10000)).LessThan(input.NetRevenueUSD.Mul(decimal.NewFromInt(int64(policy.MinimumMarginBPS)))) {
@@ -217,13 +349,37 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 			a.Blocker = "simulated_failure"
 		}
 		out.Candidates = append(out.Candidates, a)
-		if out.SelectedChannel == 0 && a.Blocker == "" && !input.OutputStarted {
-			out.SelectedChannel = c.ChannelID
-			out.Outcome = "scenario_eligible"
-		}
 	}
-	if input.OutputStarted {
+	if input.Selection == CheapestVerified {
+		// Stable ordering makes approved candidate order the tie breaker.
+		slices.SortStableFunc(out.Candidates, func(a, b DrillAssessment) int {
+			if a.Blocker != "" && b.Blocker != "" {
+				return 0
+			}
+			if a.Blocker != "" {
+				return 1
+			}
+			if b.Blocker != "" {
+				return -1
+			}
+			return a.CashCostUSD.Cmp(*b.CashCostUSD)
+		})
+	}
+	switch {
+	case input.OutputStarted:
 		out.Outcome = "response_committed"
+	case input.UpstreamAccepted:
+		out.Outcome = "upstream_accepted"
+	case input.OutcomeUnknown:
+		out.Outcome = "upstream_outcome_unknown"
+	default:
+		for _, a := range out.Candidates {
+			if a.Blocker == "" {
+				out.SelectedChannel = a.ChannelID
+				out.Outcome = "scenario_eligible"
+				break
+			}
+		}
 	}
 	return out, nil
 }

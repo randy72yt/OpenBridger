@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -95,7 +96,7 @@ func GetModelSalesInventory(c *gin.Context) {
 	for i := range plans {
 		plans[i].Access, plans[i].EligibleGroups = service.PlanModelAccess(plans[i].UpgradeGroup, rows)
 	}
-	common.ApiSuccess(c, gin.H{"groups": rows, "pricing": prices.Entries, "plans": plans})
+	common.ApiSuccess(c, gin.H{"groups": rows, "pricing": prices.Entries, "plans": plans, "cost_routes": service.ApprovedCostRoutePreviews(name)})
 }
 
 func GetSupplierCharges(c *gin.Context) {
@@ -136,6 +137,34 @@ func GetSupplierCharges(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, rows)
+}
+
+func PreviewModelCatalog(c *gin.Context) {
+	var input service.CatalogReviewInput
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	review, err := service.ReviewModelCatalog(input, time.Now())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, review)
+}
+
+func PreviewCostRouteProposal(c *gin.Context) {
+	var cfg service.CostRoutePolicy
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &cfg); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	draft, err := service.PrepareCostRouteProposal(cfg)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error(), "data": draft.Reviews})
+		return
+	}
+	common.ApiSuccess(c, draft)
 }
 
 func PreviewFailoverDrill(c *gin.Context) {

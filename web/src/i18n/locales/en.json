@@ -1,5 +1,15 @@
 {
   "translation": {
+    "Verified purchase routes": "Verified purchase routes",
+    "Shadow routing": "Shadow routing",
+    "Active routing": "Active routing",
+    "Minimum estimated margin": "Minimum estimated margin",
+    "No eligible purchase route": "No eligible purchase route",
+    "Estimated request cost (USD)": "Estimated request cost (USD)",
+    "Selected channel": "Selected channel",
+    "Max output tokens": "Max output tokens",
+    "Non-streaming": "Non-streaming",
+    "Blockers": "Blockers",
     "Verified settlement terms": "Verified settlement terms",
     "No pricing policy configured": "No pricing policy configured",
     "Per-request plan revenue requires an allocation basis.": "Per-request plan revenue requires an allocation basis.",
