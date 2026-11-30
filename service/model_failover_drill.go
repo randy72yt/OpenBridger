@@ -314,34 +314,7 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 					a.Blocker = "settlement_group_unverified"
 				} else {
 					a.Estimate = EstimateSupplierText(view, usage, usage.UsageSemantic == "anthropic", &facts)
-					if a.Estimate.USD == nil {
-						a.Blocker = "cost_unverified"
-					} else if input.NetRevenueUSD == nil || !boundedQuoteNumber(*input.NetRevenueUSD) || !input.NetRevenueUSD.IsPositive() || strings.TrimSpace(input.RevenueEvidence) == "" {
-						a.Blocker = "net_revenue_unverified"
-					} else {
-						cost := *a.Estimate.USD
-						risk := cost
-						if input.Selection == CheapestVerified {
-							var verified bool
-							cost, verified = c.Purchase.cashCost(cost)
-							if !verified {
-								a.Blocker = "charge_rounding_unverified"
-								out.Candidates = append(out.Candidates, a)
-								continue
-							}
-							risk = c.Purchase.CeilingUSD
-							if cost.GreaterThan(risk) {
-								a.Blocker = "purchase_ceiling_exceeded"
-							}
-						}
-						a.CashCostUSD = &cost
-						gross := input.NetRevenueUSD.Sub(risk)
-						margin := gross.Div(*input.NetRevenueUSD)
-						a.Margin = &margin
-						if gross.Mul(decimal.NewFromInt(10000)).LessThan(input.NetRevenueUSD.Mul(decimal.NewFromInt(int64(policy.MinimumMarginBPS)))) {
-							a.Blocker = "below_margin_floor"
-						}
-					}
+					a.assessEconomics(input, c, int64(policy.MinimumMarginBPS))
 				}
 			}
 		}
@@ -382,4 +355,43 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 		}
 	}
 	return out, nil
+}
+
+// Procurement can be measured before a customer's payment is attributable.
+// Only the margin assessment can make a measured candidate executable.
+func (a *DrillAssessment) assessEconomics(input ModelFailoverDrill, candidate DrillCandidate, floorBPS int64) {
+	if a.Estimate.USD == nil {
+		a.Blocker = "cost_unverified"
+		return
+	}
+	cost := *a.Estimate.USD
+	risk := cost
+	if input.Selection == CheapestVerified {
+		var ok bool
+		cost, ok = candidate.Purchase.cashCost(cost)
+		if !ok {
+			a.Blocker = "charge_rounding_unverified"
+			return
+		}
+		risk = candidate.Purchase.CeilingUSD
+	}
+	revenue := input.NetRevenueUSD
+	validRevenue := revenue != nil && boundedQuoteNumber(*revenue) && revenue.IsPositive() && strings.TrimSpace(input.RevenueEvidence) != ""
+	if input.Selection == CheapestVerified || validRevenue {
+		a.CashCostUSD = &cost
+	}
+	if cost.GreaterThan(risk) {
+		a.Blocker = "purchase_ceiling_exceeded"
+		return
+	}
+	if !validRevenue {
+		a.Blocker = "net_revenue_unverified"
+		return
+	}
+	gross := revenue.Sub(risk)
+	margin := gross.Div(*revenue)
+	a.Margin = &margin
+	if gross.Mul(decimal.NewFromInt(10000)).LessThan(revenue.Mul(decimal.NewFromInt(floorBPS))) {
+		a.Blocker = "below_margin_floor"
+	}
 }

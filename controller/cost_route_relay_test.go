@@ -130,4 +130,44 @@ func verifyCostRoutedChat(t *testing.T, db *gorm.DB) {
 	require.Equal(t, textRelayBillingStartQuota-215-143, reloadTextRelayQuota(t, user.Id))
 	require.Equal(t, textRelayBillingStartQuota-215-143, reloadTextRelayTokenQuota(t, token.Id))
 
+	// Historical traffic may have no attributable cash receipt. Shadow still
+	// observes purchase costs and leaves the real dispatch and debit untouched.
+	drill.NetRevenueUSD = nil
+	drill.RevenueEvidence = ""
+	observed, err := service.PrepareCostRouteProposal(service.CostRoutePolicy{Version: "observation", ExpiresAt: expiry, Profiles: []service.CostRouteProfile{{ModelFailoverDrill: drill, MaxBodyBytes: 512, MaxOutputTokens: 200}}})
+	require.NoError(t, err)
+	policyJSON, err := common.Marshal(observed.Policy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, policyJSON, 0600))
+	require.NoError(t, service.LoadCostRoutes(file))
+	observedResponse := callTextRelayForModel(t, user, token, good.URL, false, name)
+	require.Equal(t, http.StatusOK, observedResponse.Code)
+	require.EqualValues(t, 1, rejected.Load())
+	require.EqualValues(t, 3, served.Load())
+	require.EqualValues(t, 3, countTextRelayConsumeLogs(t, user.Id))
+	var observedLog model.Log
+	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Last(&observedLog).Error)
+	require.NotContains(t, []int{drill.Candidates[0].ChannelID, drill.Candidates[1].ChannelID}, observedLog.ChannelId)
+	require.Equal(t, 215, observedLog.Quota)
+	require.Equal(t, textRelayBillingStartQuota-215-143-215, reloadTextRelayQuota(t, user.Id))
+	var logged struct {
+		Admin struct {
+			Decision service.CostRouteDecision `json:"cost_route_decision"`
+		} `json:"admin_info"`
+	}
+	require.NoError(t, common.UnmarshalJsonStr(observedLog.Other, &logged))
+	require.Equal(t, "shadow", logged.Admin.Decision.Mode)
+	require.Zero(t, logged.Admin.Decision.SelectedChannel)
+	require.Len(t, logged.Admin.Decision.Candidates, 2)
+	for _, c := range logged.Admin.Decision.Candidates {
+		require.Equal(t, "net_revenue_unverified", c.Blocker)
+		require.NotNil(t, c.CashCostUSD)
+		require.Nil(t, c.Margin)
+	}
+	observed.Policy.Mode = "active"
+	policyJSON, err = common.Marshal(observed.Policy)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, policyJSON, 0600))
+	require.ErrorContains(t, service.LoadCostRoutes(file), "missing attributable net revenue")
+
 }

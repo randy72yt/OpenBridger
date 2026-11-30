@@ -90,7 +90,9 @@ func (cfg *CostRoutePolicy) validate() error {
 			return fmt.Errorf("invalid request limits in profile %d", i)
 		case len(p.Candidates) == 0 || len(p.Candidates) > 32 || len(p.RequiredCapabilities) == 0:
 			return fmt.Errorf("model capabilities and candidates required in profile %d", i)
-		case p.NetRevenueUSD == nil || !boundedQuoteNumber(*p.NetRevenueUSD) || !p.NetRevenueUSD.IsPositive() || strings.TrimSpace(p.RevenueEvidence) == "":
+		case p.NetRevenueUSD == nil && (cfg.Mode != "shadow" || strings.TrimSpace(p.RevenueEvidence) != ""):
+			return fmt.Errorf("missing attributable net revenue in profile %d", i)
+		case p.NetRevenueUSD != nil && (!boundedQuoteNumber(*p.NetRevenueUSD) || !p.NetRevenueUSD.IsPositive() || strings.TrimSpace(p.RevenueEvidence) == ""):
 			return fmt.Errorf("unverified net revenue in profile %d", i)
 		}
 		for _, prior := range cfg.Profiles[:i] {
@@ -513,7 +515,8 @@ func PrepareCostRouteProposal(cfg CostRoutePolicy) (CostRouteProposal, error) {
 		p.RetailExprHash = result.RetailExprHash
 		p.GroupRatio = common.GetPointer(result.GroupRatio)
 		for _, row := range result.Candidates {
-			if row.Blocker != "" {
+			// A shadow policy can collect verified purchase estimates while awaiting payment evidence.
+			if row.Blocker != "" && !(row.Blocker == "net_revenue_unverified" && p.NetRevenueUSD == nil) {
 				return out, fmt.Errorf("model %s channel %d: %s", p.PublicModel, row.ChannelID, row.Blocker)
 			}
 			for j := range p.Candidates {
