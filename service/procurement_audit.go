@@ -425,6 +425,26 @@ type CatalogObservation struct {
 	AutoGroups           []string                         `json:"catalog_auto_groups"`
 }
 
+// When either price depends on cache reads, qualify an uncached forecast
+// only with explicit, matching zeroes on the supplier and OB consumption rows.
+func (v CatalogObservation) supportsZeroCacheProjection(line SupplierReconciliation, retailUsesCache bool) bool {
+	if line.UsageCheck == "matched" && line.Line.CacheReadTokens != nil && *line.Line.CacheReadTokens == 0 {
+		return true
+	}
+	if retailUsesCache || len(v.Prices) != 1 {
+		return false
+	}
+	price := v.Prices[0]
+	switch price.BillingMode {
+	case "tiered_expr":
+		return !billingexpr.UsedVars(price.BillingExpr)["cr"]
+	case "", "ratio":
+		return price.CacheRatio != nil && *price.CacheRatio == 1
+	default:
+		return false
+	}
+}
+
 func (v CatalogObservation) termsDigest() (string, error) {
 	terms, err := common.Marshal([]any{v.Prices, v.Currency, v.GroupRatio, v.ModelGroupRatio, v.ResolvedGroupPricing, v.MediaPricing, v.AutoGroups})
 	if err != nil {

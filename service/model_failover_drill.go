@@ -319,6 +319,8 @@ func PreviewFailoverDrill(input ModelFailoverDrill) (DrillResult, error) {
 					a.Blocker = "catalog_changed"
 				} else if !included {
 					a.Blocker = "settlement_group_unverified"
+				} else if input.Selection == CheapestVerified && usage.PromptTokensDetails.CachedTokens == 0 && !view.supportsZeroCacheProjection(lines[0], retailVars["cr"]) {
+					a.Blocker = "invoice_usage_unverified"
 				} else {
 					a.Estimate = EstimateSupplierText(view, usage, usage.UsageSemantic == "anthropic", &facts)
 					// If cache reads affect retail pricing, require comparable cache

@@ -238,6 +238,48 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 		require.Equal(t, &decision.Quota, decision.Candidates[0].UserQuota)
 		require.Equal(t, common.GetPointer(0), decision.Candidates[0].QuotaDelta)
 		require.True(t, revenue.Sub(*decision.Candidates[0].CashCostUSD).Equal(*decision.Candidates[0].ProjectedProfitUSD))
+		t.Run("zero-cache forecast requires comparable invoices", func(t *testing.T) {
+			cold := ranked
+			cold.Candidates = append([]DrillCandidate(nil), ranked.Candidates...)
+			purchase := *cold.Candidates[1].Purchase
+			purchase.Usage.PromptTokensDetails.CachedTokens = 0
+			purchase.Usage.PromptTokens = 18
+			cold.Candidates[1].Purchase = &purchase
+			cold.Usage = purchase.Usage
+			cold.RequiredCapabilities = []string{"text"}
+
+			line := model.DB.Model(&model.SupplierCharge{}).Where("channel_id = ? AND line_id = ?", second.Id, 1)
+			obLog := model.LOG_DB.Model(&model.Log{}).Where("request_id = ?", "ob-second")
+			original := other.JSONString()
+			t.Cleanup(func() {
+				require.NoError(t, line.Update("cache_read_tokens", 4224).Error)
+				require.NoError(t, obLog.Update("other", original).Error)
+			})
+			proof := model.NewLogOther()
+			proof.SetAdmin("supplier_key_ref", secondRef)
+			for _, tc := range []struct {
+				name     string
+				cached   *int
+				eligible bool
+			}{{"cache hit", common.GetPointer(4224), false}, {"no cache counter", nil, false}, {"explicit zero", common.GetPointer(0), true}} {
+				t.Run(tc.name, func(t *testing.T) {
+					require.NoError(t, line.Update("cache_read_tokens", tc.cached).Error)
+					proof.SetPublic("cache_tokens", tc.cached)
+					require.NoError(t, obLog.Update("other", proof.JSONString()).Error)
+					review, err := PreviewFailoverDrill(cold)
+					require.NoError(t, err)
+					if tc.eligible {
+						require.Equal(t, second.Id, review.SelectedChannel)
+						require.NotNil(t, review.Candidates[0].UserQuota)
+					} else {
+						require.Equal(t, channelID, review.SelectedChannel)
+						require.Equal(t, second.Id, review.Candidates[1].ChannelID)
+						require.Equal(t, "invoice_usage_unverified", review.Candidates[1].Blocker)
+						require.Nil(t, review.Candidates[1].UserQuota)
+					}
+				})
+			}
+		})
 		// A supplier can be cheaper for OB yet cost the user more.
 		ranked.Candidates[1].Purchase.Usage.CompletionTokens++
 		changed, err := PreviewFailoverDrill(ranked)
