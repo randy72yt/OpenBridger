@@ -3,6 +3,9 @@ package model
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -11,14 +14,55 @@ import (
 	"gorm.io/gorm"
 )
 
+// PaymentReceipt is the gross amount reported by the payment provider.
+type PaymentReceipt struct {
+	Amount   string `json:"amount"`
+	Currency string `json:"currency"`
+}
+
+var receiptDecimal = regexp.MustCompile(`^[0-9]{1,15}(\.[0-9]{1,8})?$`)
+
+func NewPaymentReceipt(amount, currency string) *PaymentReceipt {
+	amount = strings.TrimSpace(amount)
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if len(currency) != 3 || !receiptDecimal.MatchString(amount) {
+		return nil
+	}
+	for _, c := range currency {
+		if c < 'A' || c > 'Z' {
+			return nil
+		}
+	}
+	value, err := decimal.NewFromString(amount)
+	if err != nil || !value.IsPositive() {
+		return nil
+	}
+	return &PaymentReceipt{Amount: value.String(), Currency: currency}
+}
+
+// These gateways report USD and CNY in hundredths. An unverified currency
+// exponent cannot be inferred from a quota amount.
+func PaymentReceiptFromMinorUnits(raw, currency string) *PaymentReceipt {
+	currency = strings.ToUpper(strings.TrimSpace(currency))
+	if currency != "USD" && currency != "CNY" {
+		return nil
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value <= 0 {
+		return nil
+	}
+	return NewPaymentReceipt(decimal.NewFromInt(value).Shift(-2).String(), currency)
+}
+
 type TopUp struct {
-	Id              int     `json:"id"`
-	UserId          int     `json:"user_id" gorm:"index"`
-	Amount          int64   `json:"amount"`
-	Money           float64 `json:"money"`
-	TradeNo         string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
-	PaymentMethod   string  `json:"payment_method" gorm:"type:varchar(50)"`
-	PaymentProvider string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
+	PaidReceipt     *PaymentReceipt `json:"paid_receipt,omitempty" gorm:"serializer:json;type:text"`
+	Id              int             `json:"id"`
+	UserId          int             `json:"user_id" gorm:"index"`
+	Amount          int64           `json:"amount"`
+	Money           float64         `json:"money"`
+	TradeNo         string          `json:"trade_no" gorm:"unique;type:varchar(255);index"`
+	PaymentMethod   string          `json:"payment_method" gorm:"type:varchar(50)"`
+	PaymentProvider string          `json:"payment_provider" gorm:"type:varchar(50);default:''"`
 	// CreditQuota 是下单时按用户选定的面额定下来的钱包额度，避免在回调里由
 	// 取整后的 Amount 反推导致少充（CNY 展示模式下 ¥10 曾被截成 1 美元=¥7.2）。
 	// 0 表示历史订单，回落到 Amount/Money 换算。
@@ -207,7 +251,7 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // 在同一个事务内完成，因此同一订单的并发/重复回调（包括多实例部署下）最多充值一次。
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
-func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, receipt ...*PaymentReceipt) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("未提供支付单号")
 	}
@@ -243,6 +287,9 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		}
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+		if len(receipt) == 1 && receipt[0] != nil {
+			topUp.PaidReceipt = receipt[0]
+		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
@@ -264,7 +311,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	return false, nil
 }
 
-func Recharge(referenceId string, customerId string, callerIp string) (err error) {
+func Recharge(referenceId string, customerId string, callerIp string, receipt ...*PaymentReceipt) (err error) {
 	if referenceId == "" {
 		return errors.New("未提供支付单号")
 	}
@@ -293,6 +340,9 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+		if len(receipt) == 1 && receipt[0] != nil {
+			topUp.PaidReceipt = receipt[0]
+		}
 		err = tx.Save(topUp).Error
 		if err != nil {
 			return err
@@ -542,7 +592,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	RecordTopupLog(userId, fmt.Sprintf("管理员补单成功，充值金额: %v，支付金额：%f", logger.FormatQuota(quotaToAdd), payMoney), callerIp, paymentMethod, "admin")
 	return nil
 }
-func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {
+func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string, receipt ...*PaymentReceipt) (err error) {
 	if referenceId == "" {
 		return errors.New("未提供支付单号")
 	}
@@ -571,6 +621,9 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+		if len(receipt) == 1 && receipt[0] != nil {
+			topUp.PaidReceipt = receipt[0]
+		}
 		err = tx.Save(topUp).Error
 		if err != nil {
 			return err
@@ -614,7 +667,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	return nil
 }
 
-func RechargeWaffo(tradeNo string, callerIp string) (err error) {
+func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) (err error) {
 	if tradeNo == "" {
 		return errors.New("未提供支付单号")
 	}
@@ -652,6 +705,9 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+		if len(receipt) == 1 && receipt[0] != nil {
+			topUp.PaidReceipt = receipt[0]
+		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
@@ -672,7 +728,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	return nil
 }
 
-func RechargeWaffoPancake(tradeNo string) (err error) {
+func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error) {
 	if tradeNo == "" {
 		return errors.New("未提供支付单号")
 	}
@@ -710,6 +766,9 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
+		if len(receipt) == 1 && receipt[0] != nil {
+			topUp.PaidReceipt = receipt[0]
+		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}

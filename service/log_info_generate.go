@@ -72,6 +72,9 @@ func AppendRelayLogAdminInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo,
 		return
 	}
 	other.SetAdmin("use_channel", ctx.GetStringSlice("use_channel"))
+	if evidence, ok := ctx.Get(string(constant.ContextKeyChatResponseUsage)); ok {
+		other.SetAdmin("chat_response_usage", evidence)
+	}
 	if relayInfo != nil {
 		if key := common.GetContextKeyString(ctx, constant.ContextKeyChannelKey); key != "" {
 			other.SetAdmin("supplier_key_ref", supplierKeyRef(key))

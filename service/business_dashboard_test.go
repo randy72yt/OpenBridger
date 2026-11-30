@@ -75,8 +75,9 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	// - Epay ¥72 CNY @ 7.2 = $10 USD (user 102, day2, success)
 	// - Pending Stripe $99 USD (must be ignored)
 	topUps := []model.TopUp{
-		{UserId: 101, Amount: 20, Money: 20, CreditQuota: 10000000, TradeNo: "t_stripe_1", PaymentMethod: "stripe", PaymentProvider: "stripe", CompleteTime: day1, Status: common.TopUpStatusSuccess},
-		{UserId: 102, Amount: 10, Money: 72, CreditQuota: 5000000, TradeNo: "t_epay_1", PaymentMethod: "alipay", PaymentProvider: "epay", CompleteTime: day2, Status: common.TopUpStatusSuccess},
+		{UserId: 101, Amount: 20, Money: 20, CreditQuota: 10000000, TradeNo: "t_stripe_1", PaidReceipt: model.NewPaymentReceipt("20", "USD"), PaymentMethod: "stripe", PaymentProvider: "stripe", CompleteTime: day1, Status: common.TopUpStatusSuccess},
+		{UserId: 102, Amount: 10, Money: 72, CreditQuota: 5000000, TradeNo: "t_epay_1", PaidReceipt: model.NewPaymentReceipt("72", "CNY"), PaymentMethod: "alipay", PaymentProvider: "epay", CompleteTime: day2, Status: common.TopUpStatusSuccess},
+		{UserId: 103, Amount: 99, Money: 99, CreditQuota: 49500000, TradeNo: "t_no_receipt", PaymentProvider: "creem", Status: common.TopUpStatusSuccess, CompleteTime: day2},
 		{UserId: 103, Amount: 99, Money: 99, CreditQuota: 49500000, TradeNo: "t_pending_1", PaymentMethod: "stripe", PaymentProvider: "stripe", CompleteTime: day2, Status: "pending"},
 	}
 	// The wallet ledger mirrors paid subscriptions and wallet-funded purchases.
@@ -94,7 +95,7 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	plan := model.SubscriptionPlan{Id: 1, Title: "Pro Monthly", PriceAmount: 15, Currency: "USD", DurationUnit: "month", DurationValue: 1, Enabled: true}
 	require.NoError(t, db.Create(&plan).Error)
 	subOrders := []model.SubscriptionOrder{
-		{UserId: 102, PlanId: 1, Money: 15, TradeNo: "sub_waffo_1", PaymentMethod: "waffo", PaymentProvider: "waffo", Status: common.TopUpStatusSuccess, CompleteTime: day2},
+		{UserId: 102, PlanId: 1, Money: 21, PaidReceipt: model.NewPaymentReceipt("15", "USD"), TradeNo: "sub_waffo_1", PaymentMethod: "waffo", PaymentProvider: "waffo", Status: common.TopUpStatusSuccess, CompleteTime: day2},
 		{UserId: 101, PlanId: 1, Money: 15, TradeNo: "sub_bal_1", PaymentMethod: "balance", PaymentProvider: "balance", Status: common.TopUpStatusSuccess, CompleteTime: day2},
 	}
 	for i := range subOrders {
@@ -159,7 +160,7 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 
 	result, err := ComputeBusinessDashboard(db, db, startTs, endTs, BusinessDashboardRates{
 		QuotaPerUnit:    500000,
-		PriceRatio:      7.2,
+		PriceRatio:      4.0,
 		USDExchangeRate: 7.2,
 		NowTimestamp:    day2,
 	})
@@ -170,7 +171,9 @@ func runBusinessDashboardVerification(t *testing.T, db *gorm.DB) {
 	assert.InDelta(t, 30.0, result.Summary.TopUpRevenueUSD, 1e-4)
 	assert.InDelta(t, 15.0, result.Summary.SubscriptionRevenueUSD, 1e-4)
 	assert.InDelta(t, 45.0, result.Summary.CashRevenueUSD, 1e-4)
-	assert.EqualValues(t, 3, result.Summary.PaidOrderCount)
+	assert.EqualValues(t, 4, result.Summary.PaidOrderCount)
+	assert.EqualValues(t, 1, result.Summary.UnverifiedCashOrders)
+	assert.EqualValues(t, 1, result.DailyTrend[1].UnverifiedCashOrders)
 	assert.EqualValues(t, 2, result.Summary.PayingUsers) // users 101 and 102
 	assert.InDelta(t, 22.5, result.Summary.ARPPUUSD, 1e-4)
 	assert.InDelta(t, 5.0, result.Summary.RedemptionUSD, 1e-4)

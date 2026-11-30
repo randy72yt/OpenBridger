@@ -904,7 +904,7 @@
     "business.chart.newUsers": "New Users",
     "business.chart.paidOrders": "Paid Orders",
     "business.kpi.cashRevenue": "Cash Revenue",
-    "business.kpi.cashRevenueSub": "Top-up {{topup}} · Sub {{sub}} · {{orders}} orders",
+    "business.kpi.cashRevenueSub": "Top-up {{topup}} · Sub {{sub}} · {{orders}} orders · {{pending}} unverified",
     "business.kpi.channelBalance": "Upstream Balance",
     "business.kpi.channelBalanceSub": "Redeemed vouchers {{promo}} ({{count}})",
     "business.kpi.consumption": "Quota Consumption",

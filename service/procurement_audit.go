@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -141,7 +142,112 @@ func supplierLogKeyRef(other string) string {
 	return v.Admin.KeyRef
 }
 
+// The order receipt is the gross payment for the whole subscription. It
+// cannot establish the cash income from a single request or a net margin.
+type RequestFundingEvidence struct {
+	OrderReceipt    *model.PaymentReceipt `json:"order_receipt,omitempty"`
+	Source          string                `json:"source"`
+	Status          string                `json:"status"`
+	SubscriptionID  int                   `json:"subscription_id,omitempty"`
+	OrderID         int                   `json:"order_id,omitempty"`
+	TradeNo         string                `json:"trade_no,omitempty"`
+	PaymentProvider string                `json:"payment_provider,omitempty"`
+}
+
+// Read the successful provider callback already saved with the order.
+// Never substitute the catalog price, wallet quota or current plan currency.
+func subscriptionOrderReceipt(order *model.SubscriptionOrder) *model.PaymentReceipt {
+	if order.Status != common.TopUpStatusSuccess || order.PaymentProvider == model.PaymentProviderBalance || order.PaymentMethod == model.PaymentMethodBalance {
+		return nil
+	}
+	if order.PaidReceipt != nil {
+		return model.NewPaymentReceipt(order.PaidReceipt.Amount, order.PaidReceipt.Currency)
+	}
+	if order.ProviderPayload == "" {
+		return nil
+	}
+	switch order.PaymentProvider {
+	case model.PaymentProviderEpay:
+		var event struct {
+			Money, ServiceTradeNo, TradeStatus string
+			VerifyStatus                       bool
+		}
+		if common.UnmarshalJsonStr(order.ProviderPayload, &event) != nil || !event.VerifyStatus || event.TradeStatus != "TRADE_SUCCESS" || event.ServiceTradeNo != order.TradeNo {
+			return nil
+		}
+		return model.NewPaymentReceipt(event.Money, "CNY")
+	case model.PaymentProviderStripe:
+		var event struct {
+			Type     string `json:"event_type"`
+			Amount   string `json:"amount_total"`
+			Currency string `json:"currency"`
+		}
+		if common.UnmarshalJsonStr(order.ProviderPayload, &event) != nil || (event.Type != "checkout.session.completed" && event.Type != "checkout.session.async_payment_succeeded") {
+			return nil
+		}
+		return model.PaymentReceiptFromMinorUnits(event.Amount, event.Currency)
+	case model.PaymentProviderCreem:
+		var event struct {
+			Type   string `json:"eventType"`
+			Object struct {
+				RequestID string `json:"request_id"`
+				Order     struct {
+					Status, Currency string
+					AmountPaid       int64 `json:"amount_paid"`
+				} `json:"order"`
+			} `json:"object"`
+		}
+		if common.UnmarshalJsonStr(order.ProviderPayload, &event) != nil || event.Type != "checkout.completed" || event.Object.RequestID != order.TradeNo || event.Object.Order.Status != "paid" {
+			return nil
+		}
+		return model.PaymentReceiptFromMinorUnits(strconv.FormatInt(event.Object.Order.AmountPaid, 10), event.Object.Order.Currency)
+	default:
+		return nil
+	}
+}
+
+func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
+	var fields struct {
+		Source         string `json:"billing_source"`
+		SubscriptionID int    `json:"subscription_id"`
+	}
+	result := &RequestFundingEvidence{Status: "funding_unrecorded"}
+	if err := common.UnmarshalJsonStr(log.Other, &fields); err != nil {
+		return result, nil
+	}
+	result.Source = fields.Source
+	switch fields.Source {
+	case "wallet":
+		result.Status = "wallet_cash_unallocated"
+	case "subscription":
+		result.Status = "subscription_order_unconfirmed"
+		if fields.SubscriptionID <= 0 || log.UserId <= 0 {
+			return result, nil
+		}
+		result.SubscriptionID = fields.SubscriptionID
+		var order model.SubscriptionOrder
+		err := model.DB.Select("id", "trade_no", "payment_provider", "payment_method", "status", "provider_payload", "paid_receipt").
+			Where("user_subscription_id = ? AND user_id = ? AND status = ?", fields.SubscriptionID, log.UserId, common.TopUpStatusSuccess).
+			Take(&order).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return result, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		result.OrderID, result.TradeNo, result.PaymentProvider = order.Id, order.TradeNo, order.PaymentProvider
+		if order.PaymentProvider == model.PaymentProviderBalance || order.PaymentMethod == model.PaymentMethodBalance {
+			result.Status = "subscription_paid_from_wallet"
+		} else {
+			result.Status = "subscription_order_linked"
+			result.OrderReceipt = subscriptionOrderReceipt(&order)
+		}
+	}
+	return result, nil
+}
+
 type SupplierReconciliation struct {
+	OBFunding          *RequestFundingEvidence          `json:"ob_funding,omitempty"`
 	Settlements        []model.SupplierChargeSettlement `json:"settlement_observations,omitempty"`
 	Line               model.SupplierCharge             `json:"line"`
 	Match              string                           `json:"match"`
@@ -239,6 +345,9 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 					if log.TokenId == 0 && log.TokenName == model.ChannelTestLogLabel && log.Content == model.ChannelTestLogLabel {
 						r.OBChannelTestQuote = &log.Quota
 						r.OBQuota = new(int) // channel tests do not settle user quota
+						r.OBFunding = &RequestFundingEvidence{Source: "channel_test", Status: "no_user_charge"}
+					} else if r.OBFunding, err = requestFundingEvidence(log); err != nil {
+						return nil, err
 					}
 					r.OBPromptTokens = &logs[0].PromptTokens
 					r.OBCompletionTokens = &logs[0].CompletionTokens

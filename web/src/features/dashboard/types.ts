@@ -185,6 +185,7 @@ export interface UptimeGroupResult {
 // ============================================================================
 
 export interface BusinessDashboardSummary {
+  unverified_cash_orders?: number
   cash_revenue_usd: number
   topup_revenue_usd: number
   subscription_revenue_usd: number
@@ -213,6 +214,7 @@ export interface BusinessDashboardSummary {
 export interface BusinessDailyPoint {
   date: string
   timestamp: number
+  unverified_cash_orders?: number
   cash_revenue_usd: number
   redemption_usd: number
   consumption_usd: number

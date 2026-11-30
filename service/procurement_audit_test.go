@@ -93,6 +93,32 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	assert.Equal(t, "request_id", logs[0].Match)
 	require.NotNil(t, logs[0].OBQuota)
 	assert.Equal(t, 38, *logs[0].OBQuota)
+	require.NotNil(t, logs[0].OBFunding)
+	assert.Equal(t, "funding_unrecorded", logs[0].OBFunding.Status)
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionOrder{}))
+	const userID = 912004
+	subID := 910033
+	order := model.SubscriptionOrder{UserId: userID, UserSubscriptionID: &subID, TradeNo: "funding-evidence-regression", Money: 29, ProviderPayload: `{"event_type":"checkout.session.completed","amount_total":"1200","currency":"usd"}`, Status: common.TopUpStatusSuccess, PaymentProvider: model.PaymentProviderStripe}
+	require.NoError(t, model.DB.Create(&order).Error)
+	other.SetPublic("billing_source", "subscription")
+	other.SetPublic("subscription_id", subID)
+	logRow := model.LOG_DB.Model(&model.Log{}).Where("channel_id = ? AND request_id = ?", channelID, "ob-id")
+	require.NoError(t, logRow.Updates(map[string]any{"user_id": userID, "other": other.JSONString()}).Error)
+	linked, err := ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, linked, 1)
+	require.NotNil(t, linked[0].OBFunding)
+	assert.Equal(t, order.TradeNo, linked[0].OBFunding.TradeNo)
+	assert.Equal(t, "subscription_order_linked", linked[0].OBFunding.Status)
+	require.NotNil(t, linked[0].OBFunding.OrderReceipt)
+	assert.Equal(t, model.PaymentReceipt{Amount: "12", Currency: "USD"}, *linked[0].OBFunding.OrderReceipt)
+	require.NoError(t, logRow.Update("user_id", userID+1).Error)
+	linked, err = ReconcileSupplierCharges(channelID, keyRef, 1)
+	require.NoError(t, err)
+	require.Len(t, linked, 1)
+	require.NotNil(t, linked[0].OBFunding)
+	assert.Empty(t, linked[0].OBFunding.TradeNo)
+	assert.Equal(t, "subscription_order_unconfirmed", linked[0].OBFunding.Status)
 	missing, err = unmatchedSupplierLines(context.Background(), channelID, keyRef, 1, 200)
 	require.NoError(t, err)
 	assert.Zero(t, missing)
@@ -166,6 +192,25 @@ func TestSupplierScopeAndInvoiceReplay(t *testing.T) {
 	require.NoError(t, ReviewSupplierScope(scope, 1))
 	_, err = currentOffer(modelName, channelID, common.GetTimestamp())
 	require.ErrorIs(t, err, ErrPricingCostInvalid)
+}
+
+func TestSubscriptionOrderReceiptEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider, payload string
+		want                    *model.PaymentReceipt
+	}{
+		{"epay", "epay", `{"VerifyStatus":true,"ServiceTradeNo":"trade","TradeStatus":"TRADE_SUCCESS","Money":"9.90"}`, &model.PaymentReceipt{Amount: "9.9", Currency: "CNY"}},
+		{"different order", "epay", `{"VerifyStatus":true,"ServiceTradeNo":"another","TradeStatus":"TRADE_SUCCESS","Money":"9.90"}`, nil},
+		{"unknown minor units", "stripe", `{"event_type":"checkout.session.completed","amount_total":"1200","currency":"JPY"}`, nil},
+		{"creem", "creem", `{"eventType":"checkout.completed","object":{"request_id":"trade","order":{"status":"paid","currency":"usd","amount_paid":330}}}`, &model.PaymentReceipt{Amount: "3.3", Currency: "USD"}},
+		{"missing callback", "stripe", "", nil},
+		{"wallet", "balance", "charged_quota=100", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := subscriptionOrderReceipt(&model.SubscriptionOrder{TradeNo: "trade", Status: common.TopUpStatusSuccess, Money: 99, PaymentProvider: tc.provider, ProviderPayload: tc.payload})
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestWholeRequestUsesOneEligibleGroup(t *testing.T) {

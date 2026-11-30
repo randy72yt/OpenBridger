@@ -54,7 +54,8 @@ const (
 	ContextKeyUsingGroup  ContextKey = "group"
 	ContextKeyUserName    ContextKey = "username"
 
-	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
+	ContextKeyLocalCountTokens  ContextKey = "local_count_tokens"
+	ContextKeyChatResponseUsage ContextKey = "chat_response_usage"
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 

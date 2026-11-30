@@ -36,9 +36,10 @@ type OpsCurrencyRates struct {
 }
 
 type OpsPeriodKPI struct {
-	CashRevenueCNY          float64  `json:"cash_revenue_cny"`
-	TopUpRevenueCNY         float64  `json:"topup_revenue_cny"`
-	SubscriptionRevenueCNY  float64  `json:"subscription_revenue_cny"`
+	UnverifiedCashOrders    int64    `json:"unverified_cash_orders"`
+	CashRevenueCNY          *float64 `json:"cash_revenue_cny"`
+	TopUpRevenueCNY         *float64 `json:"topup_revenue_cny"`
+	SubscriptionRevenueCNY  *float64 `json:"subscription_revenue_cny"`
 	ConsumptionCNY          float64  `json:"consumption_cny"`
 	EstimatedCostCNY        float64  `json:"estimated_cost_cny"`
 	EstimatedGrossProfitCNY float64  `json:"estimated_gross_profit_cny"`
@@ -59,12 +60,13 @@ type OpsPeriodKPI struct {
 }
 
 type OpsDailyTrendPoint struct {
-	Date           string  `json:"date"`
-	CashRevenueCNY float64 `json:"cash_revenue_cny"`
-	ConsumptionCNY float64 `json:"consumption_cny"`
-	GrossProfitCNY float64 `json:"gross_profit_cny"`
-	PaidOrders     int64   `json:"paid_orders"`
-	NewUsers       int64   `json:"new_users"`
+	UnverifiedCashOrders int64    `json:"unverified_cash_orders"`
+	Date                 string   `json:"date"`
+	CashRevenueCNY       *float64 `json:"cash_revenue_cny"`
+	ConsumptionCNY       float64  `json:"consumption_cny"`
+	GrossProfitCNY       float64  `json:"gross_profit_cny"`
+	PaidOrders           int64    `json:"paid_orders"`
+	NewUsers             int64    `json:"new_users"`
 }
 
 type OpsChannelsSummary struct {
@@ -155,11 +157,19 @@ func verifyOpsSnapshotAuth(c *gin.Context) (int, string, string) {
 	return 0, "", ""
 }
 
-func convertSummaryToOpsKPI(s service.BusinessDashboardSummary, priceRatio, usdExchangeRate float64) OpsPeriodKPI {
+func confirmedCashCNY(usd, fx float64, pending int64) *float64 {
+	if fx <= 0 || math.IsNaN(fx) || math.IsInf(fx, 0) || (usd == 0 && pending > 0) {
+		return nil
+	}
+	cny := roundTwoDecimals(usd * fx)
+	return &cny
+}
+func convertSummaryToOpsKPI(s service.BusinessDashboardSummary, cashFX, usdExchangeRate float64) OpsPeriodKPI {
 	return OpsPeriodKPI{
-		CashRevenueCNY:          roundTwoDecimals(s.CashRevenueUSD * priceRatio),
-		TopUpRevenueCNY:         roundTwoDecimals(s.TopUpRevenueUSD * priceRatio),
-		SubscriptionRevenueCNY:  roundTwoDecimals(s.SubscriptionRevenueUSD * priceRatio),
+		UnverifiedCashOrders:    s.UnverifiedCashOrders,
+		CashRevenueCNY:          confirmedCashCNY(s.CashRevenueUSD, cashFX, s.UnverifiedCashOrders),
+		TopUpRevenueCNY:         confirmedCashCNY(s.TopUpRevenueUSD, cashFX, s.UnverifiedCashOrders),
+		SubscriptionRevenueCNY:  confirmedCashCNY(s.SubscriptionRevenueUSD, cashFX, s.UnverifiedCashOrders),
 		ConsumptionCNY:          roundTwoDecimals(s.ConsumptionUSD * usdExchangeRate),
 		EstimatedCostCNY:        roundTwoDecimals(s.EstimatedCostUSD * usdExchangeRate),
 		EstimatedGrossProfitCNY: roundTwoDecimals(s.EstimatedGrossProfitUSD * usdExchangeRate),
@@ -276,12 +286,13 @@ func computeOpsSnapshot(now time.Time, tzOffsetMin int) (OpsSnapshotData, error)
 	for _, pt := range last7dDash.DailyTrend {
 		profitUSD := pt.ConsumptionUSD - pt.EstimatedCostUSD
 		trend7d = append(trend7d, OpsDailyTrendPoint{
-			Date:           pt.Date,
-			CashRevenueCNY: roundTwoDecimals(pt.CashRevenueUSD * priceRatio),
-			ConsumptionCNY: roundTwoDecimals(pt.ConsumptionUSD * usdExchangeRate),
-			GrossProfitCNY: roundTwoDecimals(profitUSD * usdExchangeRate),
-			PaidOrders:     pt.PaidOrders,
-			NewUsers:       pt.NewUsers,
+			Date:                 pt.Date,
+			CashRevenueCNY:       confirmedCashCNY(pt.CashRevenueUSD, operation_setting.USDExchangeRate, pt.UnverifiedCashOrders),
+			UnverifiedCashOrders: pt.UnverifiedCashOrders,
+			ConsumptionCNY:       roundTwoDecimals(pt.ConsumptionUSD * usdExchangeRate),
+			GrossProfitCNY:       roundTwoDecimals(profitUSD * usdExchangeRate),
+			PaidOrders:           pt.PaidOrders,
+			NewUsers:             pt.NewUsers,
 		})
 	}
 
@@ -345,8 +356,8 @@ func computeOpsSnapshot(now time.Time, tzOffsetMin int) (OpsSnapshotData, error)
 			USDExchangeRate: usdExchangeRate,
 			PriceRatio:      priceRatio,
 		},
-		Today:        convertSummaryToOpsKPI(todayDash.Summary, priceRatio, usdExchangeRate),
-		Last7d:       convertSummaryToOpsKPI(last7dDash.Summary, priceRatio, usdExchangeRate),
+		Today:        convertSummaryToOpsKPI(todayDash.Summary, operation_setting.USDExchangeRate, usdExchangeRate),
+		Last7d:       convertSummaryToOpsKPI(last7dDash.Summary, operation_setting.USDExchangeRate, usdExchangeRate),
 		DailyTrend7d: trend7d,
 		Channels:     chSummary,
 		Models:       modelsPerf,

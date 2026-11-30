@@ -904,7 +904,7 @@
     "business.chart.newUsers": "新增用户",
     "business.chart.paidOrders": "付费订单",
     "business.kpi.cashRevenue": "实收现金营收",
-    "business.kpi.cashRevenueSub": "充值 {{topup}} · 订阅 {{sub}} · {{orders}} 笔",
+    "business.kpi.cashRevenueSub": "充值 {{topup}} · 订阅 {{sub}} · {{orders}} 笔 · {{pending}} 笔实收待核实",
     "business.kpi.channelBalance": "上游渠道总余额",
     "business.kpi.channelBalanceSub": "兑换码核销 {{promo}}（{{count}} 张）",
     "business.kpi.consumption": "账面消耗总额",

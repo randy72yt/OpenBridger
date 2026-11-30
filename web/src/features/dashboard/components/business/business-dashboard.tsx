@@ -128,7 +128,9 @@ function buildFinancialTrendSpec(
   labels: { revenue: string; consumption: string; cost: string }
 ): ISpec {
   const values = daily.flatMap((pt) => [
-    { date: pt.date.slice(5), metric: labels.revenue, value: pt.cash_revenue_usd },
+    ...((pt.unverified_cash_orders ?? 0) > 0 && pt.cash_revenue_usd === 0
+      ? []
+      : [{ date: pt.date.slice(5), metric: labels.revenue, value: pt.cash_revenue_usd }]),
     {
       date: pt.date.slice(5),
       metric: labels.consumption,
@@ -290,11 +292,14 @@ export function BusinessDashboard() {
       {
         id: 'cash-revenue',
         title: t('business.kpi.cashRevenue'),
-        value: formatUSD(summary.cash_revenue_usd),
+        value: (summary.unverified_cash_orders ?? 0) > 0 && summary.cash_revenue_usd === 0
+          ? '—'
+          : formatUSD(summary.cash_revenue_usd),
         subtitle: t('business.kpi.cashRevenueSub', {
           topup: formatUSD(summary.topup_revenue_usd),
           sub: formatUSD(summary.subscription_revenue_usd),
           orders: summary.paid_order_count,
+          pending: summary.unverified_cash_orders ?? 0,
         }),
         icon: DollarSign,
         tone: 'chart-1',

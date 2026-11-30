@@ -427,7 +427,14 @@ func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.Pa
 	LockOrder(merchantOrderId)
 	defer UnlockOrder(merchantOrderId)
 
-	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP()); err != nil {
+	// Only combine the final charge and order value when the callback confirms
+	// the same currency and amount. Cross-currency settlement needs its own evidence.
+	receipt := model.NewPaymentReceipt(result.FinalDealAmount, result.UserCurrency)
+	orderAmount := model.NewPaymentReceipt(result.OrderAmount, result.OrderCurrency)
+	if receipt != nil && (orderAmount == nil || *receipt != *orderAmount) {
+		receipt = nil
+	}
+	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP(), receipt); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo 充值处理失败 trade_no=%s client_ip=%s error=%q", merchantOrderId, c.ClientIP(), err.Error()))
 		sendWaffoWebhookResponse(c, wh, false, err.Error())
 		return
