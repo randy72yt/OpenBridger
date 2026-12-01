@@ -1,6 +1,6 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
-const { scan, ledgerPage } = require('./dddai.cjs')
+const { scan, ledgerPage, verifyWindow } = require('./dddai.cjs')
 const row = (i) => ({
   request_id: 'r' + i,
   token_id: i === 1 ? 20 : 10,
@@ -12,7 +12,8 @@ const row = (i) => ({
   quota: '0.000000123456789123',
   prompt_tokens: 9,
   completion_tokens: 1,
-  other: '{"cache_tokens":0,"private_field":"omit","group_ratio":0.230000000000000001}',
+  other:
+    '{"cache_tokens":0,"private_field":"omit","group_ratio":0.230000000000000001}',
 })
 const rows = Array.from({ length: 104 }, (_, i) => row(i))
 rows[2] = { ...rows[2], type: 5, quota: '0' }
@@ -33,7 +34,7 @@ test('reads true decimal quota, scoped rows and a terminal page', async () => {
     },
     10,
     100,
-    400
+    400,
   )
   assert.equal(calls, 3)
   assert.equal(res.rows.length, 102)
@@ -44,9 +45,9 @@ test('reads true decimal quota, scoped rows and a terminal page', async () => {
   })
   assert.equal(
     ledgerPage(
-      '{"success":true,"data":{"items":[{"quota":0.000000123456789123}]}}'
+      '{"success":true,"data":{"items":[{"quota":0.000000123456789123}]}}',
     ).items[0].quota,
-    '0.000000123456789123'
+    '0.000000123456789123',
   )
 })
 test('rejects stale pages, truncated counts, repeated identity, mixed account and undisclosed fees', async () => {
@@ -59,6 +60,45 @@ test('rejects stale pages, truncated counts, repeated identity, mixed account an
     (p) => ({ ...p, items: p.items.map((r) => ({ ...r, created_at: 99 })) }),
   ])
     await assert.rejects(() =>
-      scan((n) => (n === 2 ? modify(page(n)) : page(n)), 10, 100, 400)
+      scan((n) => (n === 2 ? modify(page(n)) : page(n)), 10, 100, 400),
     )
+})
+
+test('checks a nonempty zero-total window against short independently filtered pages', async () => {
+  const fetch = (n, start, end, size) => ({
+    page: n,
+    page_size: size,
+    total: 0,
+    items: rows
+      .filter((r) => r.created_at >= start && r.created_at <= end)
+      .slice((n - 1) * size, n * size),
+  })
+  const full = await scan(fetch, 10, 100, 400)
+  assert.equal(full.declaredTotal, 0)
+  assert.equal(full.total, 104)
+  await verifyWindow(fetch, 10, 100, 400, full)
+  for (const change of [
+    (items) => items.filter((r) => r.request_id !== 'r1'),
+    (items) =>
+      items.map((r) =>
+        r.request_id === 'r1' ? { ...r, quota: '0.000000123456789124' } : r,
+      ),
+    (items) =>
+      items.map((r) =>
+        r.request_id === 'r1' ? { ...r, completion_tokens: 9 } : r,
+      ),
+  ]) {
+    await assert.rejects(() =>
+      verifyWindow(
+        (...args) => {
+          const page = fetch(...args)
+          return { ...page, items: change(page.items) }
+        },
+        10,
+        100,
+        400,
+        full,
+      ),
+    )
+  }
 })
