@@ -374,6 +374,9 @@ func migrateDB() error {
 		&UpstreamCostCalibration{},
 		&CasbinRule{},
 		&AuthzRole{},
+		&AgentApplication{},
+		&AffRebateLog{},
+		&AffWithdrawal{},
 	)
 	if err != nil {
 		return err

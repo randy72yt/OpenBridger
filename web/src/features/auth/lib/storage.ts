@@ -20,26 +20,39 @@ For commercial licensing, please contact support@quantumnous.com
  * Utilities for managing authentication-related browser storage
  */
 
-// ============================================================================
-// LocalStorage Keys
-// ============================================================================
-
 const STORAGE_KEYS = {
   AFFILIATE: 'aff',
   STATUS: 'status',
 } as const
 
-// ============================================================================
-// Affiliate Code Storage
-// ============================================================================
+const AFFILIATE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+interface StoredAffiliateRecord {
+  code: string
+  expiresAt: number
+}
 
 /**
- * Get affiliate code from localStorage
+ * Get affiliate code from localStorage (supports 30-day TTL JSON record as well
+ * as legacy plain-string storage values).
  */
 export function getAffiliateCode(): string {
   if (typeof window === 'undefined') return ''
   try {
-    return window.localStorage.getItem(STORAGE_KEYS.AFFILIATE) ?? ''
+    const raw = window.localStorage.getItem(STORAGE_KEYS.AFFILIATE)
+    if (!raw) return ''
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as Partial<StoredAffiliateRecord>
+      if (!parsed.code || typeof parsed.code !== 'string') {
+        return ''
+      }
+      if (typeof parsed.expiresAt === 'number' && Date.now() > parsed.expiresAt) {
+        window.localStorage.removeItem(STORAGE_KEYS.AFFILIATE)
+        return ''
+      }
+      return parsed.code.trim()
+    }
+    return raw.trim()
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('Failed to get affiliate code:', error)
@@ -48,12 +61,18 @@ export function getAffiliateCode(): string {
 }
 
 /**
- * Save affiliate code to localStorage
+ * Save affiliate code to localStorage with a 30-day attribution window.
  */
 export function saveAffiliateCode(code: string): void {
   if (typeof window === 'undefined') return
+  const trimmed = code.trim()
+  if (!trimmed || trimmed.length > 32) return
   try {
-    window.localStorage.setItem(STORAGE_KEYS.AFFILIATE, code)
+    const payload: StoredAffiliateRecord = {
+      code: trimmed,
+      expiresAt: Date.now() + AFFILIATE_TTL_MS,
+    }
+    window.localStorage.setItem(STORAGE_KEYS.AFFILIATE, JSON.stringify(payload))
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('Failed to save affiliate code:', error)

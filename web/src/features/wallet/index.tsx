@@ -26,6 +26,7 @@ import { getSelf } from "@/lib/api";
 
 import { AffiliateRewardsCard } from "./components/affiliate-rewards-card";
 import { BillingHistoryDialog } from "./components/dialogs/billing-history-dialog";
+import { AffWithdrawalDialog } from "./components/dialogs/aff-withdrawal-dialog";
 import { CreemConfirmDialog } from "./components/dialogs/creem-confirm-dialog";
 import { PaymentConfirmDialog } from "./components/dialogs/payment-confirm-dialog";
 import { TransferDialog } from "./components/dialogs/transfer-dialog";
@@ -73,6 +74,7 @@ export function Wallet(props: WalletProps) {
   const [paymentLoading, setPaymentLoading] = useState<string | null>(null);
   const [confirmDialogOpen, setConfirmDialogOpen] = useState(false);
   const [transferDialogOpen, setTransferDialogOpen] = useState(false);
+  const [withdrawDialogOpen, setWithdrawDialogOpen] = useState(false);
   const [billingDialogOpen, setBillingDialogOpen] = useState(false);
   const [redemptionCode, setRedemptionCode] = useState("");
   const [creemDialogOpen, setCreemDialogOpen] = useState(false);
@@ -337,6 +339,11 @@ export function Wallet(props: WalletProps) {
               user={user}
               affiliateLink={affiliateLink}
               onTransfer={() => setTransferDialogOpen(true)}
+              onOpenWithdraw={
+                (status as Record<string, unknown> | undefined)?.agent_site_mode
+                  ? undefined
+                  : () => setWithdrawDialogOpen(true)
+              }
               complianceConfirmed={
                 topupInfo?.payment_compliance_confirmed !== false
               }
@@ -364,6 +371,12 @@ export function Wallet(props: WalletProps) {
         onConfirm={handleTransfer}
         availableQuota={user?.aff_quota ?? 0}
         transferring={transferring}
+      />
+
+      <AffWithdrawalDialog
+        open={withdrawDialogOpen}
+        onOpenChange={setWithdrawDialogOpen}
+        onSuccessRefresh={fetchUser}
       />
 
       <BillingHistoryDialog

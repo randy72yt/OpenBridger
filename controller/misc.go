@@ -132,6 +132,8 @@ func GetStatus(c *gin.Context) {
 		"landing_featured_models":     system_setting.GetLandingSettings().FeaturedModels,
 		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
 		"pricing_control_enabled":     service.PricingControlEnabled(),
+		"agent_site_mode":             system_setting.IsAgentSiteMode(),
+		"agent_program":               BuildAgentProgramPublicSummary(),
 	}
 
 	// 根据启用状态注入可选内容

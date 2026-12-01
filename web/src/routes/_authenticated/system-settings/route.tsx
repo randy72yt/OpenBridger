@@ -21,12 +21,23 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import { SystemSettings } from '@/features/system-settings'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
-  beforeLoad: () => {
+  beforeLoad: ({ context }) => {
     const { auth } = useAuthStore.getState()
+    const statusData = context.queryClient.getQueryData<Record<string, unknown>>(
+      ['status']
+    )
+    const isAgentSiteMode = Boolean(
+      statusData?.agent_site_mode ??
+        (useSystemConfigStore.getState() as unknown as Record<string, unknown>)
+          ?.agentSiteMode
+    )
+    const isAllowedAgentOwner =
+      isAgentSiteMode && auth.user?.role === ROLE.ADMIN
 
-    if (auth.user?.role !== ROLE.SUPER_ADMIN) {
+    if (auth.user?.role !== ROLE.SUPER_ADMIN && !isAllowedAgentOwner) {
       throw redirect({
         to: '/403',
       })

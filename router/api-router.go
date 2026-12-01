@@ -112,6 +112,8 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/passkey/verify/finish", middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.PasskeyVerifyFinish)
 				selfRoute.DELETE("/passkey", middleware.DisableCache(), controller.PasskeyDelete)
 				selfRoute.GET("/aff", controller.GetAffCode)
+				selfRoute.GET("/aff/overview", middleware.BlockInAgentSiteMode(), controller.GetSelfAffOverview)
+				selfRoute.POST("/aff/withdrawals", middleware.BlockInAgentSiteMode(), middleware.UserCriticalRateLimit("aff-withdrawal"), controller.CreateSelfAffWithdrawal)
 				selfRoute.GET("/topup/info", controller.GetTopUpInfo)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
 				selfRoute.POST("/topup", middleware.CriticalRateLimit(), controller.TopUp)
@@ -202,22 +204,47 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/subscription/epay/notify", controller.SubscriptionEpayNotify)
 		apiRouter.GET("/subscription/epay/return", controller.SubscriptionEpayReturn)
 		apiRouter.POST("/subscription/epay/return", anonymousRequestBodyLimit, controller.SubscriptionEpayReturn)
-		optionRoute := apiRouter.Group("/option")
-		optionRoute.Use(middleware.RootAuth())
+
+		agentRoute := apiRouter.Group("/agent")
+		agentRoute.Use(middleware.BlockInAgentSiteMode())
 		{
-			optionRoute.GET("/", controller.GetOptions)
-			optionRoute.PUT("/", controller.UpdateOption)
-			optionRoute.GET("/model_pricing", controller.GetModelPricingConfig)
-			optionRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)
-			optionRoute.POST("/payment_compliance", controller.ConfirmPaymentCompliance)
-			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
-			optionRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
-			optionRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
-			optionRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
-			optionRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
-			optionRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)
-			optionRoute.POST("/waffo-pancake/subscription-product", controller.CreateWaffoPancakeSubscriptionProduct)
-			optionRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
+			agentRoute.GET("/program", controller.GetAgentProgramInfo)
+			agentRoute.GET("/check-subdomain", middleware.TryUserAuth(), middleware.CriticalRateLimit(), middleware.DisableCache(), controller.CheckAgentSubdomain)
+			agentSelfRoute := agentRoute.Group("/applications")
+			agentSelfRoute.Use(middleware.DisableCache(), middleware.UserAuth())
+			{
+				agentSelfRoute.GET("/self", controller.GetSelfAgentApplication)
+				agentSelfRoute.POST("", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("agent-application"), controller.SubmitSelfAgentApplication)
+			}
+			agentAdminRoute := agentRoute.Group("/admin")
+			agentAdminRoute.Use(middleware.DisableCache(), middleware.RootAuth())
+			{
+				agentAdminRoute.GET("/applications", controller.AdminListAgentApplications)
+				agentAdminRoute.PATCH("/applications/:id", controller.AdminUpdateAgentApplication)
+				agentAdminRoute.GET("/withdrawals", controller.AdminListAffWithdrawals)
+				agentAdminRoute.PATCH("/withdrawals/:id", controller.AdminReviewAffWithdrawal)
+			}
+		}
+
+		optionRoute := apiRouter.Group("/option")
+		{
+			optionRoute.GET("/", middleware.OptionRouteAuth(), controller.GetOptions)
+			optionRoute.PUT("/", middleware.OptionRouteAuth(), controller.UpdateOption)
+			optionRootRoute := optionRoute.Group("")
+			optionRootRoute.Use(middleware.RootAuth())
+			{
+				optionRootRoute.GET("/model_pricing", controller.GetModelPricingConfig)
+				optionRootRoute.PATCH("/model_pricing", controller.UpdateModelPricingConfig)
+				optionRootRoute.POST("/payment_compliance", controller.ConfirmPaymentCompliance)
+				optionRootRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
+				optionRootRoute.DELETE("/channel_affinity_cache", controller.ClearChannelAffinityCache)
+				optionRootRoute.POST("/rest_model_ratio", controller.ResetModelRatio)
+				optionRootRoute.GET("/waffo-pancake/catalog", controller.ListWaffoPancakeCatalog)
+				optionRootRoute.POST("/waffo-pancake/pair", controller.CreateWaffoPancakePair)
+				optionRootRoute.POST("/waffo-pancake/save", controller.SaveWaffoPancake)
+				optionRootRoute.POST("/waffo-pancake/subscription-product", controller.CreateWaffoPancakeSubscriptionProduct)
+				optionRootRoute.GET("/waffo-pancake/subscription-product-options", controller.ListWaffoPancakeSubscriptionProductOptions)
+			}
 		}
 
 		// Custom OAuth provider management (root only)
@@ -419,7 +446,7 @@ func SetApiRouter(router *gin.Engine) {
 
 		// Deployments (model deployment management)
 		deploymentsRoute := apiRouter.Group("/deployments")
-		deploymentsRoute.Use(middleware.AdminAuth())
+		deploymentsRoute.Use(middleware.AdminAuth(), middleware.BlockInAgentSiteModeForNonRoot())
 		{
 			deploymentsRoute.GET("/settings", controller.GetModelDeploymentSettings)
 			deploymentsRoute.POST("/settings/test-connection", controller.TestIoNetConnection)

@@ -218,6 +218,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	}
 
 	var quotaToAdd int
+	var rebateInviterID, rebateQuota int
 	topUp := &TopUp{}
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
@@ -246,7 +247,11 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+			return err
+		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
+		return nil
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
@@ -258,6 +263,9 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		return true, nil
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, "epay topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 
 	common.SysLog(fmt.Sprintf("易支付充值成功 trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
 	RecordTopupLog(topUp.UserId, fmt.Sprintf("使用在线充值成功，充值金额: %v，支付金额：%f", logger.LogQuota(quotaToAdd), topUp.Money), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
@@ -270,6 +278,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	}
 
 	var quota int
+	var rebateInviterID, rebateQuota int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -302,9 +311,13 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]interface{}{
+		if err := creditTopUpQuota(tx, topUp.UserId, quota, map[string]interface{}{
 			"stripe_customer": customerId,
-		})
+		}); err != nil {
+			return err
+		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quota)
+		return nil
 	})
 
 	if err != nil {
@@ -312,6 +325,9 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, "stripe topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 
 	RecordTopupLog(topUp.UserId, fmt.Sprintf("使用在线充值成功，充值金额: %v，支付金额：%d", logger.FormatQuota(quota), topUp.Amount), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
 
@@ -488,6 +504,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 
 	var userId int
 	var quotaToAdd int
+	var rebateInviterID, rebateQuota int
 	var payMoney float64
 	var paymentMethod string
 
@@ -526,6 +543,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
 			return err
 		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
 
 		userId = topUp.UserId
 		payMoney = topUp.Money
@@ -539,6 +557,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 
 	// 事务外记录日志，避免阻塞
 	syncCreditUserQuotaCache(userId, quotaToAdd, "manual topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 	RecordTopupLog(userId, fmt.Sprintf("管理员补单成功，充值金额: %v，支付金额：%f", logger.FormatQuota(quotaToAdd), payMoney), callerIp, paymentMethod, "admin")
 	return nil
 }
@@ -548,6 +569,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	}
 
 	var quota int
+	var rebateInviterID, rebateQuota int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -600,7 +622,11 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			}
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quota, updateFields)
+		if err := creditTopUpQuota(tx, topUp.UserId, quota, updateFields); err != nil {
+			return err
+		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quota)
+		return nil
 	})
 
 	if err != nil {
@@ -608,6 +634,9 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, "creem topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 
 	RecordTopupLog(topUp.UserId, fmt.Sprintf("使用Creem充值成功，充值额度: %v，支付金额：%.2f", quota, topUp.Money), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
 
@@ -620,6 +649,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	}
 
 	var quotaToAdd int
+	var rebateInviterID, rebateQuota int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -656,7 +686,11 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+			return err
+		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
+		return nil
 	})
 
 	if err != nil {
@@ -664,6 +698,9 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, "waffo topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 
 	if quotaToAdd > 0 {
 		RecordTopupLog(topUp.UserId, fmt.Sprintf("Waffo充值成功，充值额度: %v，支付金额: %.2f", logger.FormatQuota(quotaToAdd), topUp.Money), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
@@ -678,6 +715,7 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 	}
 
 	var quotaToAdd int
+	var rebateInviterID, rebateQuota int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -714,7 +752,11 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+			return err
+		}
+		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
+		return nil
 	})
 
 	if err != nil {
@@ -722,6 +764,9 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, "waffo pancake topup")
+	if rebateInviterID > 0 && rebateQuota > 0 {
+		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
+	}
 
 	if quotaToAdd > 0 {
 		RecordLog(topUp.UserId, LogTypeTopup, fmt.Sprintf("Waffo Pancake充值成功，充值额度: %v，支付金额: %.2f", logger.FormatQuota(quotaToAdd), topUp.Money))
