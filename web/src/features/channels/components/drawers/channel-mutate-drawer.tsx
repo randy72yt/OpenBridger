@@ -4221,6 +4221,10 @@ export function ChannelMutateDrawer({
                                         label: t('Token usage API'),
                                       },
                                       {
+                                        value: 'dddai_web',
+                                        label: t('dddai billing page'),
+                                      },
+                                      {
                                         value: 'krill_web',
                                         label: t('Krill billing page'),
                                       },

@@ -32,6 +32,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	var failures []error
 	completed := 0
 	var unmatched, unbilled int64
+	reasons := make(map[string]int64)
 	if err != nil {
 		failures = append(failures, err)
 	}
@@ -41,7 +42,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 	}
 	for _, ch := range configured {
 		source := ch.GetSetting().SupplierLedgerSource
-		if (source == "krill_web" || source == "token_api") && !slices.Contains(ids, ch.Id) {
+		if (source == "krill_web" || source == "token_api" || source == "dddai_web") && !slices.Contains(ids, ch.Id) {
 			ids = append(ids, ch.Id)
 		}
 	}
@@ -78,6 +79,9 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 			if pass.Completed {
 				completed++
 				unmatched += pass.Unmatched
+				for reason, n := range pass.Reasons {
+					reasons[reason] += n
+				}
 				unbilled += pass.Unbilled
 			}
 		}
@@ -92,7 +96,7 @@ func (supplierLedgerHandler) Run(ctx context.Context, task *model.SystemTask, ru
 		state = model.SystemTaskStatusFailed
 		message = err.Error()
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "overdue_reservations": overdue, "unmatched_invoice_lines": unmatched, "ob_requests_without_invoice": unbilled}, message); err != nil {
+	if err := model.FinishSystemTask(task.TaskID, runnerID, state, map[string]any{"completed_scopes": completed, "overdue_reservations": overdue, "unmatched_invoice_lines": unmatched, "invoice_review_reasons": reasons, "ob_requests_without_invoice": unbilled}, message); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 		return
 	}
@@ -109,7 +113,7 @@ func shouldCollectSupplierLedger(ch *model.Channel) bool {
 		return true
 	}
 	source := ch.GetSetting().SupplierLedgerSource
-	return ch.Status == common.ChannelStatusManuallyDisabled && (source == "token_api" || source == "krill_web")
+	return ch.Status == common.ChannelStatusManuallyDisabled && (source == "token_api" || source == "dddai_web" || source == "krill_web")
 }
 
 func enabledSupplierKeys(ch *model.Channel) []string {
@@ -133,6 +137,7 @@ func enabledSupplierKeys(ch *model.Channel) []string {
 
 type supplierLedgerPass struct {
 	Completed           bool
+	Reasons             map[string]int64
 	Unmatched, Unbilled int64
 }
 
@@ -176,13 +181,24 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (s
 	if err != nil {
 		return pass, err
 	}
-	if err := importSupplierWindow(ctx, client, ch.Id, since, now); err != nil {
+	through := now
+	cutoff := now - 2*3600
+	if ch.GetSetting().SupplierLedgerSource == "dddai_web" {
+		through, err = importDDDaiStatement(ctx, client, ch.Id, since, cursor.Through, now)
+		cutoff = through
+	} else {
+		err = importSupplierWindow(ctx, client, ch.Id, since, now)
+	}
+	if err != nil {
 		return pass, err
+	}
+	if through == cursor.Through {
+		return pass, nil
 	}
 	// Allow both systems two hours to finish writing, and reconcile the
 	// entire imported range before checkpointing even after a long outage.
-	cutoff := now - 2*3600
-	pass.Unmatched, err = unmatchedSupplierLines(ctx, ch.Id, key, since, cutoff)
+	pass.Reasons = make(map[string]int64)
+	pass.Unmatched, err = countSupplierReviews(ctx, ch.Id, key, since, cutoff, pass.Reasons)
 	if err != nil {
 		return pass, err
 	}
@@ -196,7 +212,7 @@ func collectSupplierLedger(ctx context.Context, ch *model.Channel, now int64) (s
 	if reviewErr != nil && !errors.Is(reviewErr, errSupplierCostOverrun) {
 		return pass, reviewErr
 	}
-	if err = model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, now); err != nil {
+	if err = model.AdvanceSupplierLedgerCursor(ctx, ch.Id, key, through); err != nil {
 		return pass, err
 	}
 	pass.Completed = true
@@ -297,6 +313,10 @@ func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, c
 // Compare a page of distinct invoice lines with the independent consumption-log database.
 // Scanning by line ID avoids offset drift and bounds the number of database round trips.
 func unmatchedSupplierLines(ctx context.Context, channel int, key string, since, until int64) (int64, error) {
+	return countSupplierReviews(ctx, channel, key, since, until, nil)
+}
+
+func countSupplierReviews(ctx context.Context, channel int, key string, since, until int64, reasons map[string]int64) (int64, error) {
 	const pageSize = 200
 	var unresolved, last int64
 	for {
@@ -339,8 +359,9 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 		}
 		counts := map[string]int{}
 		matched := map[string]model.Log{}
+		split := make(map[string]bool, len(splitIDs))
 		for _, id := range splitIDs {
-			counts[id]++
+			split[id] = true
 		}
 		for _, log := range logs {
 			counts[log.UpstreamRequestId]++
@@ -348,7 +369,34 @@ func unmatchedSupplierLines(ctx context.Context, channel int, key string, since,
 		}
 		for _, line := range page {
 			log := matched[line.RequestID]
-			if line.Revisions != 1 || line.RequestID == "" || counts[line.RequestID] != 1 || supplierLogKeyRef(log.Other) != key || log.Type != model.LogTypeConsume || supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, log) == "mismatch" {
+			review := false
+			record := func(reason string) {
+				review = true
+				if reasons != nil {
+					reasons[reason]++
+				}
+			}
+			switch {
+			case line.Revisions != 1 || split[line.RequestID] || counts[line.RequestID] > 1:
+				record("ambiguous_identity")
+			case line.RequestID == "":
+				record("missing_supplier_request_id")
+			case counts[line.RequestID] == 0:
+				record("missing_ob_request")
+			default:
+				ref := supplierLogKeyRef(log.Other)
+				if ref == "" {
+					record("missing_ob_key")
+				} else if ref != key {
+					record("different_ob_key")
+				}
+				if log.Type != model.LogTypeConsume {
+					record("ob_error_log")
+				} else if supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, log) == "mismatch" {
+					record("usage_mismatch")
+				}
+			}
+			if review {
 				unresolved++
 			}
 		}

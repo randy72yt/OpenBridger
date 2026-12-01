@@ -45,7 +45,7 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 		return nil
 	}
 	switch s.SupplierLedgerSource {
-	case "", "token_api", "krill_web":
+	case "", "token_api", "krill_web", "dddai_web":
 	default:
 		return fmt.Errorf("invalid supplier_ledger_source: %s", s.SupplierLedgerSource)
 	}

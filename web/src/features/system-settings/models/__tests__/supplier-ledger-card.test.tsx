@@ -15,7 +15,11 @@ it('keeps upstream units separate and drills into the selected credential and ch
       data: {
         success: true,
         data: {
-          last_task: null,
+          last_task: {
+            status: 'succeeded',
+            updated_at: 100,
+            result: { invoice_review_reasons: { usage_mismatch: 1 } },
+          },
           scopes: [{ channel_id: 2, key_ref: ref, through: 100 }],
           exposures: [],
           pending: [],
@@ -56,9 +60,16 @@ it('keeps upstream units separate and drills into the selected credential and ch
         success: true,
         data: [
           {
-            line: { id: 'bill' },
+            line: { id: 'bill', prompt_tokens: 14, completion_tokens: 5 },
             match: 'request_id',
-            usage_check: 'matched',
+            usage_check: 'mismatch',
+            response_usage: {
+              usage_present: true,
+              prompt_tokens: 9,
+              completion_tokens: 1,
+            },
+            ob_prompt_tokens: 9,
+            ob_completion_tokens: 1,
             ob_request_id: 'ob-request',
             ob_quota: 3,
           },
@@ -83,6 +94,10 @@ it('keeps upstream units separate and drills into the selected credential and ch
     await screen.findByRole('button', { name: 'supplier-request' })
   )
   expect(await screen.findByText(/ob-request/)).toHaveTextContent('OB quota 3')
+  expect(screen.getByText(/ob-request/)).toHaveTextContent(
+    /Supplier invoice 14\/5.*Upstream response 9\/1.*OB 9\/1/
+  )
+  expect(screen.getByText(/Token counts differ/)).toHaveTextContent('1')
   expect(api.get).toHaveBeenCalledWith(
     '/api/pricing-control/supplier-charges',
     {

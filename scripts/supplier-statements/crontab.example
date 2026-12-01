@@ -1,3 +1,7 @@
 # Local deployment example. The profile is owned by the collector OS account.
 # The output directory is shared read-only with OB as OB_SUPPLIER_STATEMENTS_DIR.
 17 1 * * * /usr/bin/flock -n /var/lib/ob-collector/krill.lock /usr/bin/node /opt/openbridger/scripts/supplier-statements/krill.cjs /var/lib/ob-collector/chrome 3 'KEY_PREFIX (KEY_NAME)' /var/lib/ob-collector/statements
+
+# dddai: CHANNEL_ID, KEY_SHA256 and SUPPLIER_TOKEN_ID are non-secret identifiers.
+# Run once with --login on the collector host, then schedule with the same dedicated profile.
+23 */6 * * * /usr/bin/flock -n /var/lib/ob-collector/dddai.lock /usr/bin/node /opt/openbridger/scripts/supplier-statements/dddai.cjs /var/lib/ob-collector/dddai-profile "$CHANNEL_ID" "$KEY_SHA256" "$SUPPLIER_TOKEN_ID" /var/lib/ob-collector/statements

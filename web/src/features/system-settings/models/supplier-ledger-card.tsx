@@ -17,6 +17,7 @@ type Ledger = {
     error?: string
     result?: {
       unmatched_invoice_lines?: number
+      invoice_review_reasons?: Record<string, number>
       ob_requests_without_invoice?: number
     }
   } | null
@@ -57,6 +58,8 @@ type InvoiceLine = {
   upstream_model: string
   settlement_group: string
   supplier_quota: string
+  prompt_tokens?: number
+  completion_tokens?: number
 }
 type Match = {
   line: InvoiceLine
@@ -64,6 +67,24 @@ type Match = {
   usage_check?: string
   ob_request_id?: string
   ob_quota?: number
+  ob_prompt_tokens?: number
+  ob_completion_tokens?: number
+  response_usage?: {
+    usage_present: boolean
+    prompt_tokens?: number
+    completion_tokens?: number
+    prompt_estimated?: boolean
+    completion_estimated?: boolean
+  }
+}
+const reviewLabels: Record<string, string> = {
+  ambiguous_identity: 'Multiple matching records',
+  missing_supplier_request_id: 'Supplier request ID missing',
+  missing_ob_request: 'OB request missing',
+  missing_ob_key: 'OB log missing supplier key',
+  different_ob_key: 'Supplier key differs',
+  ob_error_log: 'OB recorded an error',
+  usage_mismatch: 'Token counts differ',
 }
 export function SupplierLedgerCard() {
   const { t } = useTranslation()
@@ -161,6 +182,13 @@ export function SupplierLedgerCard() {
             {task.result.ob_requests_without_invoice}
           </p>
         )}
+        {Object.entries(task?.result?.invoice_review_reasons ?? {}).map(
+          ([reason, count]) => (
+            <p key={reason}>
+              {t(reviewLabels[reason] ?? reason)} · {count}
+            </p>
+          )
+        )}
         {ledger?.scopes?.map((s) => (
           <p key={s.channel_id + s.key_ref}>
             #{s.channel_id} · {s.key_ref.slice(0, 8)} · {t('Collected through')}{' '}
@@ -200,6 +228,21 @@ export function SupplierLedgerCard() {
               <p key={r.line.id}>
                 {r.match} · {r.usage_check} · {t('OB request ID')}{' '}
                 {r.ob_request_id ?? '—'} · OB quota {r.ob_quota ?? '—'}
+                <br />
+                {t('Input / output tokens')} · {t('Supplier invoice')}{' '}
+                {r.line.prompt_tokens ?? '—'}/{r.line.completion_tokens ?? '—'}
+                {' · '}
+                {t('Upstream response')}{' '}
+                {r.response_usage?.prompt_tokens ?? '—'}/
+                {r.response_usage?.completion_tokens ?? '—'}
+                {' · '}OB {r.ob_prompt_tokens ?? '—'}/
+                {r.ob_completion_tokens ?? '—'}
+                {r.response_usage?.prompt_estimated && (
+                  <> · {t('Input estimated locally')}</>
+                )}
+                {r.response_usage?.completion_estimated && (
+                  <> · {t('Output estimated locally')}</>
+                )}
               </p>
             ))}
             <Button

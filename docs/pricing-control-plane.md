@@ -298,3 +298,15 @@ DDD、CodeGo 的自动采集适配器仍需根据它们实际提供的价格接�
 | 保留策略 | `PRICING_CALIBRATION_RETENTION_DAYS`（30）天；人工钉住的行不删 |
 
 </details>
+
+### dddai 账单分页采集与复核
+
+在隔离采集机使用 Node.js 22 或以上版本，在 `scripts/supplier-statements` 安装其依赖与 Playwright Chromium。先运行下列命令，在打开的专用浏览器中登录 dddai；采集任务复用该目录。第二次运行去掉 `--login`。渠道编号和 Key 指纹取自 OB，供应商令牌编号取自 dddai 的 API 密钥列表。Key 指纹是去除首尾空白后对完整渠道 Key 计算的 SHA-256。命令参数只需指纹。
+
+```sh
+node dddai.cjs "$PROFILE" "$CHANNEL_ID" "$KEY_SHA256" "$SUPPLIER_TOKEN_ID" "$STATEMENTS_DIR" --login
+```
+
+将输出目录只读挂载到 OB，设置 `OB_SUPPLIER_STATEMENTS_DIR`。在隔离渠道的“供应商账单来源”选择“dddai 分页账单”。定时示例见 `scripts/supplier-statements/crontab.example`。采集器读取登录控制台自身的账单响应，两次遍历同一固定区间并核实页号、总数和末页，只将目标令牌的精确扣费写入快照。采集窗口默认回看八天，截止于两小时前。发生长时间中断时，可将 `OB_DDDAI_LEDGER_SINCE` 设为需要补拉的 Unix 秒数；单次超过 10000 行会停止并报告。挂载缺失、登录过期、响应结构改变、跨页重复或 Key 证据冲突时，OB 保留原游标。使用 key 接口仅用于独立核对身份和重叠账单。历史未验证与当天无消费分别处理。
+
+复核页中，“缺采购 Key 标识”和“用量不一致”可同时计入同一条记录，待复核总数按账单行去重。逐笔详情列出账单、原始响应及 OB 记账的输入/输出 token；旧记录没有原始响应证据时显示为缺失。上线验收仍须在部署环境连续完成两个定时周期。

@@ -117,6 +117,8 @@ type PricingCalibrationResult struct {
 // Quota is what the provider actually charged; the token columns let us rebuild
 // what our own price table would have charged for the same request.
 type upstreamUsageLogRecord struct {
+	UserID            int                                          `json:"user_id"`
+	TokenID           int                                          `json:"token_id"`
 	ID                int64                                        `json:"id"`
 	Type              int                                          `json:"type"`
 	RequestID         string                                       `json:"request_id,omitempty"`

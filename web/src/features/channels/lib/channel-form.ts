@@ -263,7 +263,7 @@ export const channelFormSchema = z
       .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
     http_protocol: z.enum(['auto', 'http1']).optional(),
     supplier_ledger_source: z
-      .enum(['auto', 'token_api', 'krill_web'])
+      .enum(['auto', 'token_api', 'krill_web', 'dddai_web'])
       .optional(),
     pricing_endpoint: z.string().optional(),
     http2_connection_shards: z.number().int().optional(),
@@ -485,7 +485,7 @@ export function transformChannelToFormDefaults(
     force_format: false,
     thinking_to_content: false,
     proxy: '',
-    supplier_ledger_source: 'auto' as 'auto' | 'token_api' | 'krill_web',
+    supplier_ledger_source: 'auto' as 'auto' | 'token_api' | 'krill_web' | 'dddai_web',
     pricing_endpoint: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
@@ -505,7 +505,7 @@ export function transformChannelToFormDefaults(
         task_plugin_key: parsed.task_plugin_key || '',
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
-        supplier_ledger_source: ['krill_web', 'token_api'].includes(
+        supplier_ledger_source: ['krill_web', 'dddai_web', 'token_api'].includes(
           parsed.supplier_ledger_source
         )
           ? parsed.supplier_ledger_source

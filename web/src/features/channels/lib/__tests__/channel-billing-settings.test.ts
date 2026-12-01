@@ -6,7 +6,7 @@ import {
   transformChannelToFormDefaults,
 } from '../channel-form'
 
-it.each([undefined, 'token_api', 'krill_web'])(
+it.each([undefined, 'token_api', 'krill_web', 'dddai_web'])(
   'preserves the quote endpoint and collection source on channel edits (%s)',
   (source) => {
     const settings = {

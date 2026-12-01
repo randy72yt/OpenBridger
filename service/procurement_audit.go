@@ -291,7 +291,15 @@ func requestFundingEvidence(log *model.Log) (*RequestFundingEvidence, error) {
 	return result, nil
 }
 
+type supplierResponseUsage struct {
+	Present             bool `json:"usage_present"`
+	Prompt              *int `json:"prompt_tokens,omitempty"`
+	Completion          *int `json:"completion_tokens,omitempty"`
+	PromptEstimated     bool `json:"prompt_estimated,omitempty"`
+	CompletionEstimated bool `json:"completion_estimated,omitempty"`
+}
 type SupplierReconciliation struct {
+	ResponseUsage      *supplierResponseUsage           `json:"response_usage,omitempty"`
 	OBFunding          *RequestFundingEvidence          `json:"ob_funding,omitempty"`
 	Settlements        []model.SupplierChargeSettlement `json:"settlement_observations,omitempty"`
 	Line               model.SupplierCharge             `json:"line"`
@@ -375,13 +383,26 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 			}
 			switch len(logs) {
 			case 1:
+				var trace struct {
+					Admin struct {
+						Wire *supplierResponseUsage `json:"chat_response_usage"`
+					} `json:"admin_info"`
+				}
+				if err := common.UnmarshalJsonStr(logs[0].Other, &trace); err == nil {
+					r.ResponseUsage = trace.Admin.Wire
+				}
+				if logs[0].Type == model.LogTypeConsume {
+					r.OBPromptTokens = &logs[0].PromptTokens
+					r.OBCompletionTokens = &logs[0].CompletionTokens
+					r.OBCacheReadTokens = supplierLogCacheRead(logs[0])
+				}
+				r.OBRequestID = logs[0].RequestId
+				r.UsageCheck = supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, logs[0])
 				if supplierLogKeyRef(logs[0].Other) != line.KeyRef {
 					r.Match = "key_unconfirmed"
 					break
 				}
 				r.Match = "request_id"
-				r.UsageCheck = supplierUsageCheck(line.PromptTokens, line.CompletionTokens, line.CacheReadTokens, logs[0])
-				r.OBRequestID = logs[0].RequestId
 				r.OBModel = logs[0].ModelName
 				r.OBLogType = logs[0].Type
 				if logs[0].Type == model.LogTypeConsume {
@@ -394,9 +415,6 @@ func ReconcileSupplierCharges(channel int, key string, lineID int64) ([]Supplier
 					} else if r.OBFunding, err = requestFundingEvidence(log); err != nil {
 						return nil, err
 					}
-					r.OBPromptTokens = &logs[0].PromptTokens
-					r.OBCompletionTokens = &logs[0].CompletionTokens
-					r.OBCacheReadTokens = supplierLogCacheRead(logs[0])
 				}
 			case 2:
 				r.Match = "ambiguous"
