@@ -202,14 +202,14 @@ export function AgentAdminPage() {
         </TabsContent>
       </Tabs>
         </div>
-      </SectionPageLayout.Content>
 
-      <ApplicationReviewDialog
-        open={reviewOpen}
-        onOpenChange={setReviewOpen}
-        application={selectedApp}
-        subdomainBase={program.subdomain_base}
-      />
+        <ApplicationReviewDialog
+          open={reviewOpen}
+          onOpenChange={setReviewOpen}
+          application={selectedApp}
+          subdomainBase={program.subdomain_base}
+        />
+      </SectionPageLayout.Content>
     </SectionPageLayout>
   )
 }
