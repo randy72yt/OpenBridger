@@ -13,21 +13,31 @@ import (
 )
 
 type AgentPlanPublicView struct {
-	Code          string  `json:"code"`
-	PriceCNY      int     `json:"price_cny"`
-	HostedMonths  int     `json:"hosted_months"`
-	DiscountRatio float64 `json:"discount_ratio"`
-	GroupName     string  `json:"group_name"`
+	Code              string  `json:"code"`
+	PriceCNY          int     `json:"price_cny"`
+	OriginalPriceCNY  int     `json:"original_price_cny,omitempty"`
+	BillingCycle      string  `json:"billing_cycle"`
+	HostedMonths      int     `json:"hosted_months"`
+	DiscountRatio     float64 `json:"discount_ratio"`
+	RebateTargetCNY   int     `json:"rebate_target_cny,omitempty"`
+	AllowCustomDomain bool    `json:"allow_custom_domain"`
+	WhiteLabel        bool    `json:"white_label"`
+	SelfServer        bool    `json:"self_server"`
+	GroupName         string  `json:"group_name"`
 }
 
 type AgentProgramPublicSummary struct {
-	Enabled            bool                  `json:"enabled"`
-	SubdomainBase      string                `json:"subdomain_base"`
-	RenewalMonthlyCNY  int                   `json:"renewal_monthly_cny"`
-	RebateRatio        float64               `json:"rebate_ratio"`
-	MinWithdrawalCNY   int                   `json:"min_withdrawal_cny"`
-	PaymentInstruction string                `json:"payment_instruction,omitempty"`
-	Plans              []AgentPlanPublicView `json:"plans"`
+	Enabled                bool                  `json:"enabled"`
+	SubdomainBase          string                `json:"subdomain_base"`
+	RebateRatio            float64               `json:"rebate_ratio"`
+	MinWithdrawalCNY       int                   `json:"min_withdrawal_cny"`
+	SilverTierThresholdCNY int                   `json:"silver_tier_threshold_cny"`
+	GoldTierThresholdCNY   int                   `json:"gold_tier_threshold_cny"`
+	GoldTierDiscountRatio  float64               `json:"gold_tier_discount_ratio"`
+	PrivateFlagshipCNY     int                   `json:"private_flagship_cny"`
+	PrivateMaintYearlyCNY  int                   `json:"private_maint_yearly_cny"`
+	PaymentInstruction     string                `json:"payment_instruction,omitempty"`
+	Plans                  []AgentPlanPublicView `json:"plans"`
 }
 
 func BuildAgentProgramPublicSummary() AgentProgramPublicSummary {
@@ -36,26 +46,52 @@ func BuildAgentProgramPublicSummary() AgentProgramPublicSummary {
 		return AgentProgramPublicSummary{Enabled: false}
 	}
 	return AgentProgramPublicSummary{
-		Enabled:            cfg.Enabled,
-		SubdomainBase:      cfg.SubdomainBase,
-		RenewalMonthlyCNY:  cfg.RenewalMonthlyCNY,
-		RebateRatio:        cfg.RebateRatio,
-		MinWithdrawalCNY:   cfg.MinWithdrawalCNY,
-		PaymentInstruction: cfg.PaymentInstruction,
+		Enabled:                cfg.Enabled,
+		SubdomainBase:          cfg.SubdomainBase,
+		RebateRatio:            cfg.RebateRatio,
+		MinWithdrawalCNY:       cfg.MinWithdrawalCNY,
+		SilverTierThresholdCNY: cfg.SilverTierThresholdCNY,
+		GoldTierThresholdCNY:   cfg.GoldTierThresholdCNY,
+		GoldTierDiscountRatio:  cfg.GoldTierDiscountRatio,
+		PrivateFlagshipCNY:     cfg.PrivateFlagshipCNY,
+		PrivateMaintYearlyCNY:  cfg.PrivateMaintYearlyCNY,
+		PaymentInstruction:     cfg.PaymentInstruction,
 		Plans: []AgentPlanPublicView{
 			{
-				Code:          model.AgentPlanPilot98,
-				PriceCNY:      cfg.Pilot98PriceCNY,
-				HostedMonths:  cfg.Pilot98Months,
-				DiscountRatio: cfg.Pilot98DiscountRatio,
-				GroupName:     cfg.Pilot98Group,
+				Code:              model.AgentPlanPilot98,
+				PriceCNY:          cfg.Pilot98PriceCNY,
+				BillingCycle:      "yearly",
+				HostedMonths:      cfg.Pilot98Months,
+				DiscountRatio:     cfg.Pilot98DiscountRatio,
+				RebateTargetCNY:   cfg.Pilot98RebateTargetCNY,
+				AllowCustomDomain: false,
+				WhiteLabel:        false,
+				SelfServer:        false,
+				GroupName:         cfg.Pilot98Group,
 			},
 			{
-				Code:          model.AgentPlanPro198,
-				PriceCNY:      cfg.Pro198PriceCNY,
-				HostedMonths:  cfg.Pro198Months,
-				DiscountRatio: cfg.Pro198DiscountRatio,
-				GroupName:     cfg.Pro198Group,
+				Code:              model.AgentPlanPro198,
+				PriceCNY:          cfg.Pro198PriceCNY,
+				BillingCycle:      "yearly",
+				HostedMonths:      cfg.Pro198Months,
+				DiscountRatio:     cfg.Pro198DiscountRatio,
+				RebateTargetCNY:   cfg.Pro198RebateTargetCNY,
+				AllowCustomDomain: true,
+				WhiteLabel:        true,
+				SelfServer:        false,
+				GroupName:         cfg.Pro198Group,
+			},
+			{
+				Code:              model.AgentPlanPrivate1280,
+				PriceCNY:          cfg.PrivateEarlyBirdCNY,
+				OriginalPriceCNY:  cfg.PrivateDeployPriceCNY,
+				BillingCycle:      "one_time",
+				HostedMonths:      1,
+				DiscountRatio:     cfg.PrivateDiscountRatio,
+				AllowCustomDomain: true,
+				WhiteLabel:        true,
+				SelfServer:        true,
+				GroupName:         cfg.PrivateGroup,
 			},
 		},
 	}
@@ -95,11 +131,11 @@ func CheckAgentSubdomain(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"valid":        true,
-			"available":    available,
-			"slug":         normalized,
-			"full_domain":  normalized + "." + cfg.SubdomainBase,
-			"reason":       reason,
+			"valid":       true,
+			"available":   available,
+			"slug":        normalized,
+			"full_domain": normalized + "." + cfg.SubdomainBase,
+			"reason":      reason,
 		},
 	})
 }
@@ -111,8 +147,10 @@ func GetSelfAgentApplication(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	site, _ := model.GetAgentSiteByOwnerUserID(userID)
 	common.ApiSuccess(c, gin.H{
 		"application": app,
+		"site":        site,
 		"program":     BuildAgentProgramPublicSummary(),
 	})
 }
@@ -158,6 +196,117 @@ func SubmitSelfAgentApplication(c *gin.Context) {
 	}
 	logger.LogInfo(c.Request.Context(), "agent application submitted: user_id="+strconv.Itoa(userID)+" slug="+app.SubdomainSlug)
 	common.ApiSuccess(c, app)
+}
+
+// --- Sub-Site Owner Workspace Handlers ---
+
+func GetSelfAgentSiteWorkspace(c *gin.Context) {
+	userID := c.GetInt("id")
+	site, err := model.GetAgentSiteByOwnerUserID(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if site == nil {
+		common.ApiSuccess(c, gin.H{
+			"has_site": false,
+			"program":  BuildAgentProgramPublicSummary(),
+		})
+		return
+	}
+
+	user, err := model.GetUserById(userID, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	ledgers, _ := model.ListAgentSiteLedgers(site.ID, 30)
+	cards, _ := model.ListAgentSiteCards(site.ID, 50)
+	customerCount, _ := model.CountAgentSiteUsers(site.ID)
+	cfg := system_setting.GetAgentProgramSettings()
+
+	common.ApiSuccess(c, gin.H{
+		"has_site":                  true,
+		"site":                      site,
+		"full_subdomain":            site.SubdomainSlug + "." + cfg.SubdomainBase,
+		"owner_wallet_quota":        user.Quota,
+		"owner_wallet_cny":          model.QuotaToEstimatedCNY(int64(user.Quota)),
+		"profit_balance_cny":        model.QuotaToEstimatedCNY(site.ProfitQuotaBalance),
+		"total_profit_cny":          model.QuotaToEstimatedCNY(site.TotalProfitQuota),
+		"customer_count":            customerCount,
+		"cny_per_unit":              model.EffectiveCNYPerUnit(),
+		"quota_per_unit":            common.QuotaPerUnit,
+		"ledgers":                   ledgers,
+		"cards":                     cards,
+		"program":                   BuildAgentProgramPublicSummary(),
+	})
+}
+
+func UpdateSelfAgentSiteWorkspace(c *gin.Context) {
+	var req model.UpdateSelfAgentSiteInput
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的请求格式"})
+		return
+	}
+	updated, err := model.UpdateSelfAgentSite(c.GetInt("id"), req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	common.ApiSuccess(c, updated)
+}
+
+func MintSelfAgentSiteCards(c *gin.Context) {
+	var req model.MintAgentSiteCardsInput
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的请求格式"})
+		return
+	}
+	res, err := model.MintAgentSiteCards(c.GetInt("id"), req)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	common.ApiSuccess(c, res)
+}
+
+func RefundSelfAgentSiteCard(c *gin.Context) {
+	cardID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || cardID <= 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的卡密 ID"})
+		return
+	}
+	refundedQuota, err := model.RefundUnusedAgentSiteCard(c.GetInt("id"), cardID)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"refunded_quota": refundedQuota,
+		"refunded_cny":   model.QuotaToEstimatedCNY(refundedQuota),
+	})
+}
+
+type settleAgentSiteProfitRequest struct {
+	Target string `json:"target"`
+}
+
+func SettleSelfAgentSiteProfit(c *gin.Context) {
+	var req settleAgentSiteProfitRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的请求格式"})
+		return
+	}
+	moved, err := model.SettleAgentSiteProfit(c.GetInt("id"), req.Target)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"settled_quota": moved,
+		"settled_cny":   model.QuotaToEstimatedCNY(moved),
+		"target":        req.Target,
+	})
 }
 
 func AdminListAgentApplications(c *gin.Context) {

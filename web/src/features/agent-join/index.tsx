@@ -55,7 +55,9 @@ import { getSelfAgentApplication } from './api'
 import { ApplicationDialog } from './components/application-dialog'
 import { ApplicationStatusCard } from './components/application-status-card'
 import { DualTrackSection } from './components/dual-track-section'
+import { ProfitCalculator } from './components/profit-calculator'
 import { resolveAgentProgramSummary } from './lib/schema'
+import type { AgentPlanCode } from './types'
 
 interface AdvantageItem {
   id: string
@@ -140,6 +142,7 @@ export function AgentJoinPage() {
   const currentUser = useAuthStore((s) => s.auth.user)
   const isAuthenticated = Boolean(currentUser)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [selectedPlan, setSelectedPlan] = useState<AgentPlanCode>('pro_198')
 
   const displaySiteName = systemName || DEFAULT_SYSTEM_NAME
   const contact = resolvePlatformContact(status)
@@ -156,6 +159,7 @@ export function AgentJoinPage() {
     retry: false,
   })
   const existingApp = selfAppQuery.data?.data?.application ?? null
+  const existingSite = selfAppQuery.data?.data?.site ?? null
 
   const scrollToSection = (sectionId: string) => {
     const el = document.querySelector(`#${sectionId}`)
@@ -172,9 +176,14 @@ export function AgentJoinPage() {
     void navigate({ to: '/sign-up' })
   }
 
-  const handleOpenApplication = () => {
+  const handleSelectPaidPlan = (planCode: AgentPlanCode) => {
+    setSelectedPlan(planCode)
     if (!isAuthenticated) {
       void navigate({ to: '/sign-in' })
+      return
+    }
+    if (existingSite && planCode !== 'private_1280') {
+      void navigate({ to: '/my-site' })
       return
     }
     if (
@@ -237,7 +246,7 @@ export function AgentJoinPage() {
             <Button
               size='lg'
               className='ob-btn-primary group h-11 rounded-full px-7 text-sm font-semibold'
-              onClick={handleOpenApplication}
+              onClick={() => handleSelectPaidPlan('pro_198')}
             >
               {t('agentJoin.hero.ctaPrimary')}
               <ArrowUpRight className='ml-1.5 size-4 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5' />
@@ -259,6 +268,10 @@ export function AgentJoinPage() {
             application={existingApp}
             program={program}
             contactWeChatId={contact.wechatId}
+            hasActiveSite={Boolean(existingSite)}
+            onOpenWorkspace={() => {
+              void navigate({ to: '/my-site' })
+            }}
             onEditResubmit={() => setDialogOpen(true)}
             onRefresh={() => {
               void selfAppQuery.refetch()
@@ -269,10 +282,16 @@ export function AgentJoinPage() {
         <DualTrackSection
           program={program}
           isAuthenticated={isAuthenticated}
+          hasExistingSite={Boolean(existingSite)}
           hasExistingApplication={Boolean(existingApp)}
           onStartTrackA={handleStartTrackA}
-          onOpenApplication={handleOpenApplication}
+          onSelectPaidPlan={handleSelectPaidPlan}
+          onOpenMySite={() => {
+            void navigate({ to: '/my-site' })
+          }}
         />
+
+        <ProfitCalculator program={program} />
 
         {/* 2. Six Core Advantages Section */}
         <section
@@ -506,6 +525,7 @@ export function AgentJoinPage() {
           onOpenChange={setDialogOpen}
           program={program}
           existing={existingApp}
+          defaultPlanCode={selectedPlan}
         />
       </PageTransition>
     </PublicLayout>

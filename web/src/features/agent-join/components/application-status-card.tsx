@@ -16,6 +16,8 @@ export interface ApplicationStatusCardProps {
   application: AgentApplication
   program: AgentProgramSummary
   contactWeChatId: string
+  hasActiveSite: boolean
+  onOpenWorkspace: () => void
   onEditResubmit: () => void
   onRefresh: () => void
 }
@@ -164,15 +166,26 @@ export function ApplicationStatusCard(props: ApplicationStatusCardProps) {
                     {t('agentJoin.status.activeReadyHint')}
                   </div>
                 </div>
-                <a
-                  href={app.site_url}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                  className='ob-btn-primary inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold'
-                >
-                  {t('agentJoin.status.openMySite')}
-                  <ExternalLink className='size-3.5' aria-hidden='true' />
-                </a>
+                <div className='flex flex-wrap items-center gap-2'>
+                  {props.hasActiveSite ? (
+                    <Button
+                      size='sm'
+                      className='ob-btn-primary h-9 rounded-full px-4 text-xs font-semibold'
+                      onClick={props.onOpenWorkspace}
+                    >
+                      {t('agentJoin.tracks.site.ctaOpenWorkspace')}
+                    </Button>
+                  ) : null}
+                  <a
+                    href={app.site_url}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                    className='border-border bg-background inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-semibold'
+                  >
+                    {t('agentJoin.status.openMySite')}
+                    <ExternalLink className='size-3.5' aria-hidden='true' />
+                  </a>
+                </div>
               </div>
             </div>
           ) : null}

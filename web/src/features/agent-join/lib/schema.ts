@@ -7,7 +7,7 @@ const SUBDOMAIN_SLUG_REGEX = /^[a-z0-9]([a-z0-9-]{1,18}[a-z0-9])?$/
 
 export const agentApplicationFormSchema = z
   .object({
-    plan_code: z.enum(['pilot_98', 'pro_198']),
+    plan_code: z.enum(['pilot_98', 'pro_198', 'private_1280']),
     site_name: z
       .string()
       .trim()
@@ -83,23 +83,49 @@ export type AffWithdrawalFormValues = z.infer<typeof affWithdrawalFormSchema>
 export const DEFAULT_AGENT_PROGRAM: AgentProgramSummary = {
   enabled: true,
   subdomain_base: 'partner.openbridger.com',
-  renewal_monthly_cny: 29,
   rebate_ratio: 0.12,
   min_withdrawal_cny: 50,
+  silver_tier_threshold_cny: 3000,
+  gold_tier_threshold_cny: 15000,
+  gold_tier_discount_ratio: 0.75,
+  private_flagship_cny: 2980,
+  private_maint_yearly_cny: 599,
   plans: [
     {
       code: 'pilot_98',
       price_cny: 98,
-      hosted_months: 3,
+      billing_cycle: 'yearly',
+      hosted_months: 12,
       discount_ratio: 0.85,
-      group_name: 'agent_pilot',
+      rebate_target_cny: 1000,
+      allow_custom_domain: false,
+      white_label: false,
+      self_server: false,
+      group_name: 'agent_campus',
     },
     {
       code: 'pro_198',
       price_cny: 198,
-      hosted_months: 6,
+      billing_cycle: 'yearly',
+      hosted_months: 12,
       discount_ratio: 0.8,
+      rebate_target_cny: 2000,
+      allow_custom_domain: true,
+      white_label: true,
+      self_server: false,
       group_name: 'agent_pro',
+    },
+    {
+      code: 'private_1280',
+      price_cny: 980,
+      original_price_cny: 1280,
+      billing_cycle: 'one_time',
+      hosted_months: 1,
+      discount_ratio: 0.75,
+      allow_custom_domain: true,
+      white_label: true,
+      self_server: true,
+      group_name: 'agent_private',
     },
   ],
 }
@@ -116,11 +142,23 @@ export function resolveAgentProgramSummary(
   return {
     enabled: raw.enabled ?? true,
     subdomain_base: raw.subdomain_base || DEFAULT_AGENT_PROGRAM.subdomain_base,
-    renewal_monthly_cny:
-      raw.renewal_monthly_cny || DEFAULT_AGENT_PROGRAM.renewal_monthly_cny,
     rebate_ratio: raw.rebate_ratio ?? DEFAULT_AGENT_PROGRAM.rebate_ratio,
     min_withdrawal_cny:
       raw.min_withdrawal_cny || DEFAULT_AGENT_PROGRAM.min_withdrawal_cny,
+    silver_tier_threshold_cny:
+      raw.silver_tier_threshold_cny ||
+      DEFAULT_AGENT_PROGRAM.silver_tier_threshold_cny,
+    gold_tier_threshold_cny:
+      raw.gold_tier_threshold_cny ||
+      DEFAULT_AGENT_PROGRAM.gold_tier_threshold_cny,
+    gold_tier_discount_ratio:
+      raw.gold_tier_discount_ratio ||
+      DEFAULT_AGENT_PROGRAM.gold_tier_discount_ratio,
+    private_flagship_cny:
+      raw.private_flagship_cny || DEFAULT_AGENT_PROGRAM.private_flagship_cny,
+    private_maint_yearly_cny:
+      raw.private_maint_yearly_cny ||
+      DEFAULT_AGENT_PROGRAM.private_maint_yearly_cny,
     payment_instruction: raw.payment_instruction,
     plans: raw.plans,
   }

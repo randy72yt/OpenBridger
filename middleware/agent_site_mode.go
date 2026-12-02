@@ -4,14 +4,44 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
 
-// BlockInAgentSiteModeForNonRoot enforces server-side tenant boundary isolation
-// on partner-hosted sub-sites (AGENT_SITE_MODE=true). Sub-site administrators
-// (RoleAdminUser) cannot inspect or mutate upstream channels or host-level
-// infrastructure, while platform automated maintenance (RoleRootUser) retains access.
+const virtualAgentSiteContextKey = "virtual_agent_site"
+
+// ResolveVirtualAgentSite detects requests arriving on a partner subdomain or
+// verified custom domain (zero-server cloud sub-site mode) and attaches the
+// resolved *model.AgentSite to the Gin context.
+func ResolveVirtualAgentSite() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if site := model.ResolveActiveAgentSiteByHost(c.Request.Host); site != nil {
+			c.Set(virtualAgentSiteContextKey, site)
+		}
+		c.Next()
+	}
+}
+
+func GetVirtualAgentSite(c *gin.Context) *model.AgentSite {
+	if c == nil {
+		return nil
+	}
+	val, exists := c.Get(virtualAgentSiteContextKey)
+	if !exists || val == nil {
+		return nil
+	}
+	site, _ := val.(*model.AgentSite)
+	return site
+}
+
+func GetVirtualAgentSiteID(c *gin.Context) int64 {
+	if site := GetVirtualAgentSite(c); site != nil {
+		return site.ID
+	}
+	return 0
+}
+
 func BlockInAgentSiteModeForNonRoot() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if system_setting.IsAgentSiteMode() && c.GetInt("role") < common.RoleRootUser {
@@ -26,15 +56,13 @@ func BlockInAgentSiteModeForNonRoot() gin.HandlerFunc {
 	}
 }
 
-// BlockInAgentSiteMode disables main-site-only partner recruitment and
-// withdrawal endpoints when the binary runs as a partner sub-site.
 func BlockInAgentSiteMode() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if system_setting.IsAgentSiteMode() {
+		if system_setting.IsAgentSiteMode() || GetVirtualAgentSite(c) != nil {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
 				"success": false,
 				"code":    "AGENT_SITE_DISABLED_ENDPOINT",
-				"message": "合作子站不开放平台级代理招募与提现接口",
+				"message": "合作分站不开放平台级代理招募接口",
 			})
 			return
 		}
@@ -42,9 +70,6 @@ func BlockInAgentSiteMode() gin.HandlerFunc {
 	}
 }
 
-// OptionRouteAuth requires RootAuth on standard deployments, and allows
-// AdminAuth in AGENT_SITE_MODE so sub-site owners can manage an explicit
-// allowlist of branding and retail group-ratio options enforced by controller/option.go.
 func OptionRouteAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if system_setting.IsAgentSiteMode() {

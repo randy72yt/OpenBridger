@@ -29,14 +29,21 @@ func setupAgentProgramTestDB(t *testing.T) *gorm.DB {
 			&model.User{},
 			&model.Option{},
 			&model.TopUp{},
+			&model.Redemption{},
 			&model.Log{},
+			&model.AuditLog{},
 			&model.AgentApplication{},
+			&model.AgentSite{},
+			&model.AgentSiteLedger{},
 			&model.AffRebateLog{},
 			&model.AffWithdrawal{},
 		))
 	}
 	model.InitColumnNames()
 	for _, tbl := range []any{
+		&model.AgentSiteLedger{},
+		&model.AgentSite{},
+		&model.Redemption{},
 		&model.AffWithdrawal{},
 		&model.AffRebateLog{},
 		&model.AgentApplication{},
@@ -46,6 +53,7 @@ func setupAgentProgramTestDB(t *testing.T) *gorm.DB {
 	} {
 		require.NoError(t, db.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(tbl).Error)
 	}
+	model.InvalidateAgentSiteHostCache()
 
 	common.OptionMapRWMutex.Lock()
 	if common.OptionMap == nil {
@@ -221,19 +229,27 @@ func TestAgentApplicationLifecycleAndSecurityValidation(t *testing.T) {
 
 	adminUpdated, err := model.AdminUpdateAgentApplication(createdApp.ID, rootAdmin.Id, model.AdminUpdateAgentApplicationInput{
 		Status:          model.AgentApplicationActive,
-		SiteURL:         "https://sparklab.partner.openbridger.com",
 		AdminUsername:   "spark_admin",
 		PaymentRef:      "WX-20261128-001",
-		ReviewNote:      "已核实收款并完成独立容器交付",
+		ReviewNote:      "已核实收款并秒级开通云端分站",
 		AssignUserGroup: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, model.AgentApplicationActive, adminUpdated.Status)
 	assert.Greater(t, adminUpdated.HostedExpireAt, int64(0))
+	assert.Equal(t, "https://sparklab.partner.openbridger.com", adminUpdated.SiteURL)
 
 	var reloadedStudent model.User
 	require.NoError(t, db.First(&reloadedStudent, student.Id).Error)
-	assert.Equal(t, system_setting.DefaultPilot98Group, reloadedStudent.Group)
+	assert.Equal(t, system_setting.GetAgentProgramSettings().Pilot98Group, reloadedStudent.Group)
+
+	provisionedSite, err := model.GetAgentSiteByOwnerUserID(student.Id)
+	require.NoError(t, err)
+	require.NotNil(t, provisionedSite)
+	assert.Equal(t, model.AgentSiteStatusActive, provisionedSite.Status)
+	assert.InDelta(t, 0.85, provisionedSite.WholesaleRatio, 0.0001)
+	assert.Equal(t, 98, provisionedSite.OpeningFeeCNY)
+	assert.Equal(t, 1000, provisionedSite.RebateTargetCNY)
 }
 
 func TestTopUpIdempotentRebateAndWithdrawalAccounting(t *testing.T) {
@@ -404,10 +420,17 @@ func TestAgentProgramSchemaUpgradePreservationAndIdempotency(t *testing.T) {
 	model.InitColumnNames()
 
 	// Simulate pre-existing database state prior to agent program tables:
-	for _, tbl := range []any{&model.AffWithdrawal{}, &model.AffRebateLog{}, &model.AgentApplication{}} {
+	for _, tbl := range []any{
+		&model.AgentSiteLedger{},
+		&model.AgentSite{},
+		&model.AffWithdrawal{},
+		&model.AffRebateLog{},
+		&model.AgentApplication{},
+	} {
 		_ = db.Migrator().DropTable(tbl)
 	}
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Redemption{}))
+	require.NoError(t, db.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.Redemption{}).Error)
 	require.NoError(t, db.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.User{}).Error)
 	require.NoError(t, db.Unscoped().Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&model.TopUp{}).Error)
 
@@ -429,7 +452,10 @@ func TestAgentProgramSchemaUpgradePreservationAndIdempotency(t *testing.T) {
 		require.NoError(t, db.AutoMigrate(
 			&model.User{},
 			&model.TopUp{},
+			&model.Redemption{},
 			&model.AgentApplication{},
+			&model.AgentSite{},
+			&model.AgentSiteLedger{},
 			&model.AffRebateLog{},
 			&model.AffWithdrawal{},
 		), "migration pass %d must succeed", pass)
@@ -475,5 +501,217 @@ func TestAgentProgramSchemaUpgradePreservationAndIdempotency(t *testing.T) {
 		UpdatedAt:        now,
 	}
 	require.Error(t, db.Create(duplicateSlugApp).Error, "subdomain_slug unique index must hold across all 3 dialects")
+}
+
+func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
+	db := setupAgentProgramTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	owner := &model.User{
+		Username:    "subsite_founder",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "agent_campus",
+		Quota:       10000000, // ~¥144 CNY wholesale pool
+		AffCode:     "fndr01",
+		AuthVersion: 1,
+	}
+	customer := &model.User{
+		Username:    "lab_junior",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AffCode:     "junr01",
+		AuthVersion: 1,
+	}
+	rootAdmin := &model.User{
+		Username:    "root_reviewer",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleRootUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AffCode:     "root88",
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(owner).Error)
+	require.NoError(t, db.Create(customer).Error)
+	require.NoError(t, db.Create(rootAdmin).Error)
+
+	app, err := model.SubmitAgentApplication(owner.Id, owner.Username, model.AgentApplication{
+		PlanCode:         model.AgentPlanPilot98,
+		SiteName:         "量子学长 AI",
+		SubdomainSlug:    "quantumlab",
+		LogoURL:          "https://cdn.example.com/quantum.png",
+		ContactWeChat:    "quantum_wx",
+		ContactEmail:     "help@quantum.edu.cn",
+		PromotionChannel: "实验室师弟师妹与小红书经验帖",
+		AgreedTerms:      true,
+	})
+	require.NoError(t, err)
+
+	_, err = model.AdminUpdateAgentApplication(app.ID, rootAdmin.Id, model.AdminUpdateAgentApplicationInput{
+		Status:          model.AgentApplicationActive,
+		AssignUserGroup: true,
+	})
+	require.NoError(t, err)
+
+	site, err := model.GetAgentSiteByOwnerUserID(owner.Id)
+	require.NoError(t, err)
+	require.NotNil(t, site)
+
+	// 1. Campus plan blocks custom CNAME domain, allows updating retail markup to 1.25x.
+	_, err = model.UpdateSelfAgentSite(owner.Id, model.UpdateSelfAgentSiteInput{
+		SiteName:           "量子学长 AI 旗舰站",
+		LogoURL:            "https://cdn.example.com/quantum.png",
+		Notice:             "欢迎师弟师妹使用本站算力！",
+		ContactWeChat:      "quantum_wx",
+		ContactEmail:       "help@quantum.edu.cn",
+		CustomDomain:       "ai.myownbrand.com",
+		RetailMarkupRatio:  1.25,
+		SupportOnlineTopup: true,
+	})
+	assert.ErrorIs(t, err, model.ErrCustomDomainNotAllowed)
+
+	updatedSite, err := model.UpdateSelfAgentSite(owner.Id, model.UpdateSelfAgentSiteInput{
+		SiteName:           "量子学长 AI 旗舰站",
+		LogoURL:            "https://cdn.example.com/quantum.png",
+		Notice:             "欢迎师弟师妹使用本站算力！",
+		ContactWeChat:      "quantum_wx",
+		ContactEmail:       "help@quantum.edu.cn",
+		RetailMarkupRatio:  1.25,
+		SupportOnlineTopup: true,
+	})
+	require.NoError(t, err)
+	assert.InDelta(t, 1.25, updatedSite.RetailMarkupRatio, 0.001)
+
+	// 2. Host-header routing dynamically serves sub-site branding, scaled price (7.2 * 1.25 = 9.0), and hides agent_program.
+	pubRouter := gin.New()
+	pubRouter.Use(middleware.ResolveVirtualAgentSite())
+	pubRouter.GET("/api/status", GetStatus)
+	pubRouter.GET("/api/notice", GetNotice)
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	statusReq.Host = "quantumlab.partner.openbridger.com"
+	statusRec := httptest.NewRecorder()
+	pubRouter.ServeHTTP(statusRec, statusReq)
+	require.Equal(t, http.StatusOK, statusRec.Code)
+	assert.Contains(t, statusRec.Body.String(), `"system_name":"量子学长 AI 旗舰站"`)
+	assert.Contains(t, statusRec.Body.String(), `"virtual_subsite":true`)
+	assert.Contains(t, statusRec.Body.String(), `"price":9`)
+
+	noticeReq := httptest.NewRequest(http.MethodGet, "/api/notice", nil)
+	noticeReq.Host = "quantumlab.partner.openbridger.com"
+	noticeRec := httptest.NewRecorder()
+	pubRouter.ServeHTTP(noticeRec, noticeReq)
+	require.Equal(t, http.StatusOK, noticeRec.Code)
+	assert.Contains(t, noticeRec.Body.String(), "欢迎师弟师妹使用本站算力")
+
+	// 3. Wholesale trial-card minting, cross-site isolation, 1-per-user trial guard, and 100% unused-card refund.
+	minted, err := model.MintAgentSiteCards(owner.Id, model.MintAgentSiteCardsInput{
+		Name:       "新人体验卡",
+		FaceCNY:    7.2, // 1 USD = 500,000 face quota; 8.5折 = 425,000 wholesale cost per card
+		Count:      3,
+		TrialOnce:  true,
+		ExpireDays: 30,
+	})
+	require.NoError(t, err)
+	require.Len(t, minted.Keys, 3)
+	assert.Equal(t, 500000, minted.FaceQuotaPerCard)
+	assert.Equal(t, 425000, minted.WholesaleCostPerCard)
+	assert.Equal(t, 1275000, minted.TotalWholesaleDeducted)
+
+	// Main-site redemption (siteID == 0) MUST reject sub-site-bound cards without crediting quota!
+	_, err = model.RedeemForSite(minted.Keys[0], customer.Id, 0)
+	require.Error(t, err)
+	assert.Equal(t, "redeem.failed", err.Error())
+
+	var custCheck model.User
+	require.NoError(t, db.First(&custCheck, customer.Id).Error)
+	assert.Equal(t, 0, custCheck.Quota)
+
+	// Sub-site redemption succeeds and credits full 500,000 face quota to customer.
+	redeemedQuota, err := model.RedeemForSite(minted.Keys[0], customer.Id, site.ID)
+	require.NoError(t, err)
+	assert.Equal(t, 500000, redeemedQuota)
+
+	// Second trial-card redemption by the SAME customer is blocked (anti-farming) and leaves quota at 500,000!
+	_, err = model.RedeemForSite(minted.Keys[1], customer.Id, site.ID)
+	require.Error(t, err)
+	assert.Equal(t, "redeem.failed", err.Error())
+	require.NoError(t, db.First(&custCheck, customer.Id).Error)
+	assert.Equal(t, 500000, custCheck.Quota)
+
+	// Unused card #2 can be refunded for 100% of its 425,000 wholesale cost once; double-refund fails.
+	cards, err := model.ListAgentSiteCards(site.ID, 10)
+	require.NoError(t, err)
+	var unusedCardID int
+	for _, c := range cards {
+		if c.Key == minted.Keys[1] {
+			unusedCardID = c.Id
+			break
+		}
+	}
+	require.Greater(t, unusedCardID, 0)
+
+	walletBeforeRefund := model.User{}
+	require.NoError(t, db.First(&walletBeforeRefund, owner.Id).Error)
+
+	refundedQuota, err := model.RefundUnusedAgentSiteCard(owner.Id, unusedCardID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(425000), refundedQuota)
+
+	walletAfterRefund := model.User{}
+	require.NoError(t, db.First(&walletAfterRefund, owner.Id).Error)
+	assert.Equal(t, walletBeforeRefund.Quota+425000, walletAfterRefund.Quota)
+
+	_, err = model.RefundUnusedAgentSiteCard(owner.Id, unusedCardID)
+	assert.ErrorIs(t, err, model.ErrCardNotRefundable)
+
+	// 4. Online sub-site TopUp splits retail margin into ProfitQuotaBalance, hits ¥1,000 90-day rebate target
+	//    AND ¥3,000 Silver tier threshold -> auto-rebates ¥98 fee + upgrades WholesaleRatio from 0.85 to 0.80!
+	subOrder := &model.TopUp{
+		UserId:          customer.Id,
+		SiteId:          site.ID,
+		Amount:          350,                 // 350 units * 500,000 = 175,000,000 face quota
+		Money:           3150,                // 350 * 7.2 * 1.25x = ¥3,150 gross turnover (>= ¥1,000 rebate & >= ¥3,000 Silver)
+		TradeNo:         "SUBSITE-ORDER-001", // unique ref
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreditQuota:     175000000,
+		CreateTime:      common.GetTimestamp(),
+		Status:          common.TopUpStatusPending,
+	}
+	require.NoError(t, subOrder.Insert())
+
+	alreadyDone, err := model.RechargeEpay(subOrder.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.False(t, alreadyDone)
+
+	reloadedSite, err := model.GetAgentSiteByID(site.ID)
+	require.NoError(t, err)
+	assert.True(t, reloadedSite.FeeRebated, "90-day ¥1,000 turnover target must auto-rebate ¥98 fee")
+	assert.InDelta(t, 0.80, reloadedSite.WholesaleRatio, 0.0001, "crossing ¥3,000 turnover must auto-upgrade to 8.0折 Silver")
+	assert.Greater(t, reloadedSite.ProfitQuotaBalance, int64(60000000))
+
+	// Owner received ¥98 (~6,805,556 quota) milestone rebate in main wholesale wallet!
+	walletAfterMilestone := model.User{}
+	require.NoError(t, db.First(&walletAfterMilestone, owner.Id).Error)
+	assert.Greater(t, walletAfterMilestone.Quota, walletAfterRefund.Quota+6000000)
+
+	// 5. Settling sub-site profit to "withdraw" moves ProfitQuotaBalance into owner.AffQuota.
+	expectedMoved := reloadedSite.ProfitQuotaBalance
+	movedQuota, err := model.SettleAgentSiteProfit(owner.Id, "withdraw")
+	require.NoError(t, err)
+	assert.Equal(t, expectedMoved, movedQuota)
+
+	finalOwner := model.User{}
+	require.NoError(t, db.First(&finalOwner, owner.Id).Error)
+	assert.Equal(t, int(expectedMoved), finalOwner.AffQuota)
+
+	finalSite, err := model.GetAgentSiteByID(site.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), finalSite.ProfitQuotaBalance)
 }
 

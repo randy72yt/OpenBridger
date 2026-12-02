@@ -57,6 +57,9 @@ export function useSidebarData(): SidebarData {
   const isAgentSiteMode = Boolean(
     (status as Record<string, unknown> | undefined)?.agent_site_mode
   )
+  const isVirtualSubsite = Boolean(
+    (status as Record<string, unknown> | undefined)?.virtual_subsite
+  )
 
   return {
     navGroups: [
@@ -119,6 +122,15 @@ export function useSidebarData(): SidebarData {
             url: '/wallet',
             icon: Wallet,
           },
+          ...(!isAgentSiteMode && !isVirtualSubsite
+            ? [
+                {
+                  title: t('My Partner Site'),
+                  url: '/my-site',
+                  icon: Store,
+                },
+              ]
+            : []),
           {
             title: t('Profile'),
             url: '/profile',

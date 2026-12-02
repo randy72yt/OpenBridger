@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	AgentPlanPilot98 = "pilot_98"
-	AgentPlanPro198  = "pro_198"
+	AgentPlanPilot98     = "pilot_98"
+	AgentPlanPro198      = "pro_198"
+	AgentPlanPrivate1280 = "private_1280"
 
 	AgentApplicationPendingReview    = "pending_review"
 	AgentApplicationApprovedUnpaid   = "approved_unpaid"
@@ -191,6 +192,8 @@ func resolvePlanPricing(planCode string) (amountCNY int, wholesaleGroup string, 
 		return cfg.Pilot98PriceCNY, cfg.Pilot98Group, nil
 	case AgentPlanPro198:
 		return cfg.Pro198PriceCNY, cfg.Pro198Group, nil
+	case AgentPlanPrivate1280:
+		return cfg.PrivateEarlyBirdCNY, cfg.PrivateGroup, nil
 	default:
 		return 0, "", ErrInvalidApplicationPlan
 	}
@@ -371,14 +374,12 @@ func AdminUpdateAgentApplication(id int64, reviewerID int, input AdminUpdateAgen
 	if siteURL != "" && !strings.HasPrefix(strings.ToLower(siteURL), "https://") {
 		return nil, errors.New("已交付子站地址必须以 https:// 开头")
 	}
-	if input.Status == AgentApplicationActive && siteURL == "" {
-		return nil, errors.New("置为已开通状态时必须填写子站访问地址（https://...）")
-	}
 
 	now := common.GetTimestamp()
 	var updated *AgentApplication
 	var targetUserID int
 	var assignedGroup string
+	var activatedVirtualSite bool
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var app AgentApplication
@@ -387,6 +388,11 @@ func AdminUpdateAgentApplication(id int64, reviewerID int, input AdminUpdateAgen
 				return ErrApplicationNotFound
 			}
 			return err
+		}
+
+		isCloudSubsite := app.PlanCode == AgentPlanPilot98 || app.PlanCode == AgentPlanPro198
+		if input.Status == AgentApplicationActive && !isCloudSubsite && siteURL == "" && app.SiteURL == "" {
+			return errors.New("独立部署方案置为已交付时请填写客户的独立站点地址（https://...）")
 		}
 
 		app.Status = input.Status
@@ -410,9 +416,27 @@ func AdminUpdateAgentApplication(id int64, reviewerID int, input AdminUpdateAgen
 			months := cfg.Pilot98Months
 			if app.PlanCode == AgentPlanPro198 {
 				months = cfg.Pro198Months
+			} else if app.PlanCode == AgentPlanPrivate1280 {
+				months = 1
 			}
 			app.HostedExpireAt = now + int64(months)*30*86400
 		}
+
+		// Cloud virtual sub-site (¥98/yr & ¥198/yr): zero-server instant activation inside the same system!
+		if isCloudSubsite && input.Status == AgentApplicationActive {
+			cfg := system_setting.GetAgentProgramSettings()
+			if app.SiteURL == "" {
+				app.SiteURL = "https://" + app.SubdomainSlug + "." + cfg.SubdomainBase
+			}
+			if _, err := ActivateVirtualAgentSiteFromApplicationWithTx(tx, &app, now); err != nil {
+				return err
+			}
+			activatedVirtualSite = true
+		} else if isCloudSubsite && input.Status == AgentApplicationSuspended {
+			_ = tx.Model(&AgentSite{}).Where("owner_user_id = ?", app.UserID).Update("status", AgentSiteStatusSuspended).Error
+			activatedVirtualSite = true
+		}
+
 		app.ReviewedBy = reviewerID
 		app.ReviewedAt = now
 		app.UpdatedAt = now
@@ -433,6 +457,9 @@ func AdminUpdateAgentApplication(id int64, reviewerID int, input AdminUpdateAgen
 	})
 	if err != nil {
 		return nil, err
+	}
+	if activatedVirtualSite {
+		InvalidateAgentSiteHostCache()
 	}
 	if targetUserID > 0 && assignedGroup != "" && common.RedisEnabled && common.RDB != nil {
 		_ = invalidateUserCache(targetUserID)

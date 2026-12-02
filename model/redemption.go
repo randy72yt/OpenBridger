@@ -21,8 +21,11 @@ type Redemption struct {
 	CreatedTime  int64          `json:"created_time" gorm:"bigint"`
 	RedeemedTime int64          `json:"redeemed_time" gorm:"bigint"`
 	Count        int            `json:"count" gorm:"-:all"` // only for api request
-	UsedUserId   int            `json:"used_user_id"`
-	DeletedAt    gorm.DeletedAt `gorm:"index"`
+	UsedUserId         int            `json:"used_user_id"`
+	SiteId             int64          `json:"site_id,omitempty" gorm:"type:bigint;default:0;column:site_id;index"`
+	WholesaleCostQuota int64          `json:"wholesale_cost_quota,omitempty" gorm:"type:bigint;default:0;column:wholesale_cost_quota"`
+	TrialOnce          int            `json:"trial_once,omitempty" gorm:"type:int;default:0;column:trial_once"`
+	DeletedAt          gorm.DeletedAt `gorm:"index"`
 	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
 }
 
@@ -135,6 +138,10 @@ func GetRedemptionById(id int) (*Redemption, error) {
 }
 
 func Redeem(key string, userId int) (quota int, err error) {
+	return RedeemForSite(key, userId, 0)
+}
+
+func RedeemForSite(key string, userId int, currentSiteId int64) (quota int, err error) {
 	if key == "" {
 		return 0, errors.New("未提供兑换码")
 	}
@@ -148,6 +155,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 		keyCol = `"key"`
 	}
 	common.RandomSleep()
+	var siteOwnerID, milestoneBonus int
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
 		if err != nil {
@@ -158,6 +166,20 @@ func Redeem(key string, userId int) (quota int, err error) {
 		}
 		if redemption.ExpiredTime != 0 && redemption.ExpiredTime < common.GetTimestamp() {
 			return errors.New("该兑换码已过期")
+		}
+		if redemption.SiteId != currentSiteId {
+			return errors.New("该兑换码不属于当前站点")
+		}
+		if redemption.TrialOnce == 1 {
+			var priorTrials int64
+			if err := tx.Model(&Redemption{}).
+				Where("site_id = ? AND trial_once = 1 AND used_user_id = ? AND status = ?", redemption.SiteId, userId, common.RedemptionCodeStatusUsed).
+				Count(&priorTrials).Error; err != nil {
+				return err
+			}
+			if priorTrials > 0 {
+				return errors.New("每人限核销 1 次新人体验卡")
+			}
 		}
 		// Compare-and-swap on status: only the transaction that flips
 		// enabled -> used may credit quota, so a concurrent redeem of the
@@ -175,13 +197,22 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("该兑换码已被使用")
 		}
-		return creditTopUpQuota(tx, userId, redemption.Quota, nil)
+		if err := creditTopUpQuota(tx, userId, redemption.Quota, nil); err != nil {
+			return err
+		}
+		if redemption.SiteId > 0 {
+			siteOwnerID, milestoneBonus = recordAgentSiteCardRedeemWithTx(tx, redemption, userId)
+		}
+		return nil
 	})
 	if err != nil {
 		common.SysError("redemption failed: " + err.Error())
 		return 0, ErrRedeemFailed
 	}
 	syncCreditUserQuotaCache(userId, redemption.Quota, "redemption")
+	if siteOwnerID > 0 && milestoneBonus > 0 {
+		syncCreditUserQuotaCache(siteOwnerID, milestoneBonus, "agent milestone rebate")
+	}
 	RecordLog(userId, LogTypeTopup, fmt.Sprintf("通过兑换码充值 %s，兑换码ID %d", logger.LogQuota(redemption.Quota), redemption.Id))
 	return redemption.Quota, nil
 }

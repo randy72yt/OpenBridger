@@ -85,6 +85,7 @@ export function ApplicationReviewDialog(props: ApplicationReviewDialogProps) {
 
   if (!app) return null
 
+  const isPrivateServer = app.plan_code === 'private_1280'
   const cliParts = [
     `./deploy/agent-host/ob-agentctl.sh create ${app.subdomain_slug}`,
     `--site-name "${app.site_name.replaceAll('"', '')}"`,
@@ -214,15 +215,23 @@ export function ApplicationReviewDialog(props: ApplicationReviewDialogProps) {
           </Label>
         </div>
 
-        <div className='space-y-1.5'>
-          <div className='flex items-center justify-between'>
-            <Label>{t('agentAdmin.provisionCommandLabel')}</Label>
-            <CopyButton value={provisionCommand} />
+        {isPrivateServer ? (
+          <div className='space-y-1.5'>
+            <div className='flex items-center justify-between'>
+              <Label>{t('agentAdmin.provisionCommandLabel')}</Label>
+              <CopyButton value={provisionCommand} />
+            </div>
+            <pre className='bg-muted overflow-x-auto rounded-xl p-3 font-mono text-xs'>
+              {provisionCommand}
+            </pre>
           </div>
-          <pre className='bg-muted overflow-x-auto rounded-xl p-3 font-mono text-xs'>
-            {provisionCommand}
-          </pre>
-        </div>
+        ) : (
+          <div className='rounded-xl border border-emerald-500/30 bg-emerald-500/8 p-3 text-xs leading-relaxed text-emerald-800 dark:text-emerald-300'>
+            {t('agentAdmin.instantCloudActivateHint', {
+              domain: `${app.subdomain_slug}.${props.subdomainBase}`,
+            })}
+          </div>
+        )}
 
         <div className='space-y-1.5'>
           <Label>{t('agentJoin.status.reviewNote')}</Label>
