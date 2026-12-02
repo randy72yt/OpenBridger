@@ -377,6 +377,8 @@ func migrateDB() error {
 		&AgentApplication{},
 		&AffRebateLog{},
 		&AffWithdrawal{},
+		&AgentSite{},
+		&AgentSiteLedger{},
 	)
 	if err != nil {
 		return err

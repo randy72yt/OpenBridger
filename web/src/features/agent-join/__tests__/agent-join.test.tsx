@@ -139,28 +139,46 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
     client.clear()
   })
 
-  it('renders both zero-cost referral track and ¥98/¥198 branded partner site track', async () => {
+  it('renders 4-tier partner matrix (¥0, ¥98, ¥198, ¥980) and interactive profit calculator', async () => {
     const { client } = renderAgentJoinWithStatus({
       agent_program: {
         enabled: true,
         subdomain_base: 'partner.openbridger.com',
-        renewal_monthly_cny: 29,
+        renewal_monthly_cny: 0,
         rebate_ratio: 0.12,
         min_withdrawal_cny: 50,
+        silver_tier_threshold_cny: 3000,
+        gold_tier_threshold_cny: 15000,
+        gold_tier_discount_ratio: 0.75,
+        private_flagship_cny: 2980,
+        private_maint_yearly_cny: 599,
         plans: [
           {
             code: 'pilot_98',
             price_cny: 98,
-            hosted_months: 3,
+            hosted_months: 12,
             discount_ratio: 0.85,
-            group_name: 'agent_pilot',
+            group_name: 'agent_campus',
+            rebate_target_cny: 1000,
           },
           {
             code: 'pro_198',
             price_cny: 198,
-            hosted_months: 6,
+            hosted_months: 12,
             discount_ratio: 0.8,
             group_name: 'agent_pro',
+            allow_custom_domain: true,
+            white_label: true,
+            rebate_target_cny: 2000,
+          },
+          {
+            code: 'private_1280',
+            price_cny: 980,
+            original_price_cny: 1280,
+            hosted_months: 0,
+            discount_ratio: 0.75,
+            group_name: 'agent_vip',
+            self_server: true,
           },
         ],
       },
@@ -169,16 +187,17 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
     expect(
       await screen.findByText('agentJoin.tracks.referral.title')
     ).toBeInTheDocument()
-    expect(
-      screen.getByText('agentJoin.tracks.site.title')
-    ).toBeInTheDocument()
+    expect(screen.getByText('agentJoin.calc.title')).toBeInTheDocument()
+    expect(screen.getByText('¥0')).toBeInTheDocument()
     expect(screen.getByText('¥98')).toBeInTheDocument()
     expect(screen.getByText('¥198')).toBeInTheDocument()
+    expect(screen.getByText('¥980')).toBeInTheDocument()
+    expect(screen.getByText('¥1280')).toBeInTheDocument()
 
     client.clear()
   })
 
-  it('rejects SVG logo URLs and invalid subdomains in client schema while accepting HTTPS PNG', () => {
+  it('rejects SVG logo URLs and invalid subdomains in client schema while accepting all 3 paid plans', () => {
     const baseValid = {
       plan_code: 'pilot_98' as const,
       site_name: '星火科研 AI',
@@ -190,6 +209,12 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
       agreed_terms: true,
     }
     expect(agentApplicationFormSchema.safeParse(baseValid).success).toBe(true)
+    expect(
+      agentApplicationFormSchema.safeParse({
+        ...baseValid,
+        plan_code: 'private_1280',
+      }).success
+    ).toBe(true)
     expect(
       agentApplicationFormSchema.safeParse({
         ...baseValid,

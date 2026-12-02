@@ -26,13 +26,18 @@ import {
   agentApplicationFormSchema,
   type AgentApplicationFormValues,
 } from '../lib/schema'
-import type { AgentApplication, AgentProgramSummary } from '../types'
+import type {
+  AgentApplication,
+  AgentPlanCode,
+  AgentProgramSummary,
+} from '../types'
 
 export interface ApplicationDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   program: AgentProgramSummary
   existing: AgentApplication | null
+  defaultPlanCode: AgentPlanCode
 }
 
 export function ApplicationDialog(props: ApplicationDialogProps) {
@@ -42,7 +47,7 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
   const form = useForm<AgentApplicationFormValues>({
     resolver: zodResolver(agentApplicationFormSchema),
     defaultValues: {
-      plan_code: 'pilot_98',
+      plan_code: props.defaultPlanCode,
       site_name: '',
       subdomain_slug: '',
       logo_url: '',
@@ -54,7 +59,8 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
   })
 
   useEffect(() => {
-    if (props.existing && props.open) {
+    if (!props.open) return
+    if (props.existing) {
       form.reset({
         plan_code: props.existing.plan_code,
         site_name: props.existing.site_name,
@@ -65,8 +71,10 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
         promotion_channel: props.existing.promotion_channel || '',
         agreed_terms: props.existing.agreed_terms,
       })
+      return
     }
-  }, [props.existing, props.open, form])
+    form.setValue('plan_code', props.defaultPlanCode)
+  }, [props.existing, props.open, props.defaultPlanCode, form])
 
   const rawSlug = form.watch('subdomain_slug')
   const debouncedSlug = useDebounce(rawSlug.trim().toLowerCase(), 350)
@@ -100,10 +108,7 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
   })
 
   const onSubmit = (values: AgentApplicationFormValues) => {
-    if (
-      slugCheckQuery.data?.data &&
-      !slugCheckQuery.data.data.available
-    ) {
+    if (slugCheckQuery.data?.data && !slugCheckQuery.data.data.available) {
       form.setError('subdomain_slug', {
         message:
           slugCheckQuery.data.data.reason ||
@@ -115,6 +120,12 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
   }
 
   const slugFeedback = slugCheckQuery.data?.data
+
+  const getPlanLabel = (code: AgentPlanCode): string => {
+    if (code === 'pilot_98') return t('agentJoin.plans.pilotTitle')
+    if (code === 'pro_198') return t('agentJoin.plans.proTitle')
+    return t('agentJoin.plans.privateTitle')
+  }
 
   return (
     <Dialog
@@ -156,7 +167,7 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
             render={({ field }) => (
               <FormItem>
                 <FormLabel>{t('agentJoin.form.planLabel')}</FormLabel>
-                <div className='grid grid-cols-1 gap-2.5 sm:grid-cols-2'>
+                <div className='grid grid-cols-1 gap-2.5 sm:grid-cols-3'>
                   {props.program.plans.map((plan) => {
                     const selected = field.value === plan.code
                     return (
@@ -171,21 +182,20 @@ export function ApplicationDialog(props: ApplicationDialogProps) {
                             : 'border-border hover:bg-muted/50'
                         }`}
                       >
-                        <div className='flex items-baseline justify-between'>
-                          <span className='text-sm font-semibold'>
-                            {plan.code === 'pilot_98'
-                              ? t('agentJoin.plans.pilotTitle')
-                              : t('agentJoin.plans.proTitle')}
-                          </span>
-                          <span className='text-base font-bold tabular-nums'>
-                            ¥{plan.price_cny}
+                        <div className='text-xs font-semibold'>
+                          {getPlanLabel(plan.code)}
+                        </div>
+                        <div className='mt-1 text-base font-bold tabular-nums'>
+                          ¥{plan.price_cny}
+                          <span className='text-muted-foreground ml-1 text-xs font-normal'>
+                            {plan.self_server
+                              ? ''
+                              : `/ ${t('agentJoin.plans.perYear')}`}
                           </span>
                         </div>
-                        <div className='text-muted-foreground mt-1 text-xs'>
-                          {t('agentJoin.plans.planSub', {
-                            months: plan.hosted_months,
-                            discount: (plan.discount_ratio * 10).toFixed(1),
-                          })}
+                        <div className='text-muted-foreground mt-0.5 text-xs'>
+                          {(plan.discount_ratio * 10).toFixed(1)}{' '}
+                          {t('agentJoin.plans.discountUnit')}
                         </div>
                       </button>
                     )

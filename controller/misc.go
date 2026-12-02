@@ -133,7 +133,30 @@ func GetStatus(c *gin.Context) {
 		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
 		"pricing_control_enabled":     service.PricingControlEnabled(),
 		"agent_site_mode":             system_setting.IsAgentSiteMode(),
+		"virtual_subsite":             false,
 		"agent_program":               BuildAgentProgramPublicSummary(),
+	}
+
+	if vsite := middleware.GetVirtualAgentSite(c); vsite != nil {
+		data["system_name"] = vsite.SiteName
+		if vsite.LogoURL != "" {
+			data["logo"] = vsite.LogoURL
+		}
+		if vsite.WhiteLabel {
+			data["footer_html"] = ""
+		} else {
+			data["footer_html"] = fmt.Sprintf("© %s · Powered by Partner Cloud", vsite.SiteName)
+		}
+		data["contact_email"] = vsite.ContactEmail
+		data["contact_wechat_id"] = vsite.ContactWeChat
+		data["contact_wechat_qrcode"] = ""
+		data["wechat_qrcode"] = ""
+		if operation_setting.Price > 0 && vsite.RetailMarkupRatio >= 1.0 {
+			data["price"] = operation_setting.Price * vsite.RetailMarkupRatio
+		}
+		data["virtual_subsite"] = true
+		data["virtual_subsite_id"] = vsite.ID
+		data["agent_program"] = AgentProgramPublicSummary{Enabled: false}
 	}
 
 	// 根据启用状态注入可选内容
@@ -184,6 +207,10 @@ func GetStatus(c *gin.Context) {
 }
 
 func GetNotice(c *gin.Context) {
+	if vsite := middleware.GetVirtualAgentSite(c); vsite != nil {
+		serveRevalidatedJSON(c, vsite.Notice)
+		return
+	}
 	common.OptionMapRWMutex.RLock()
 	notice := common.OptionMap["Notice"]
 	common.OptionMapRWMutex.RUnlock()

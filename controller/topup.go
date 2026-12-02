@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -25,6 +26,9 @@ import (
 func GetTopUpInfo(c *gin.Context) {
 	complianceConfirmed := operation_setting.IsPaymentComplianceConfirmed()
 	onlinePaymentEnabled := common.OnlinePaymentEnabled()
+	if vsite := middleware.GetVirtualAgentSite(c); vsite != nil && !vsite.SupportOnlineTopup {
+		onlinePaymentEnabled = false
+	}
 	topUpLink := common.TopUpLink
 	creemProducts := setting.CreemProducts
 	if !onlinePaymentEnabled {
@@ -331,6 +335,10 @@ func RequestEpay(c *gin.Context) {
 		return
 	}
 	payMoney := getPayMoney(req.Amount, group)
+	vsite := middleware.GetVirtualAgentSite(c)
+	if vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY {
+		payMoney = decimal.NewFromFloat(payMoney).Mul(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Round(2).InexactFloat64()
+	}
 	if payMoney < 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
 		return
@@ -376,9 +384,17 @@ func RequestEpay(c *gin.Context) {
 	// 面额在这里就换算成额度保存，回调时不再用取整后的 amount 反推，
 	// 否则 CNY 展示模式下 ¥10 会被截成 1 美元（=¥7.2）入账。
 	creditQuota, err := getTopUpQuota(req.Amount)
+	if vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeCNY {
+		scaled := decimal.NewFromInt(int64(creditQuota)).Div(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Floor()
+		creditQuota, err = common.WalletQuotaFromDecimalStrict(scaled)
+	}
 	if err != nil || creditQuota <= 0 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额无效"})
 		return
+	}
+	var siteID int64
+	if vsite != nil {
+		siteID = vsite.ID
 	}
 	topUp := &model.TopUp{
 		UserId:          id,
@@ -388,6 +404,7 @@ func RequestEpay(c *gin.Context) {
 		PaymentMethod:   req.PaymentMethod,
 		PaymentProvider: model.PaymentProviderEpay,
 		CreditQuota:     int64(creditQuota),
+		SiteId:          siteID,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
@@ -557,6 +574,9 @@ func RequestAmount(c *gin.Context) {
 		return
 	}
 	payMoney := getPayMoney(req.Amount, group)
+	if vsite := middleware.GetVirtualAgentSite(c); vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY {
+		payMoney = decimal.NewFromFloat(payMoney).Mul(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Round(2).InexactFloat64()
+	}
 	if payMoney <= 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
 		return

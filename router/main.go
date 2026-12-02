@@ -13,6 +13,7 @@ import (
 )
 
 func SetRouter(router *gin.Engine, assets WebAssets) {
+	router.Use(middleware.ResolveVirtualAgentSite())
 	SetApiRouter(router)
 	SetDashboardRouter(router)
 	SetRelayRouter(router)

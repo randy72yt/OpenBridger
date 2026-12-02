@@ -216,6 +216,15 @@ func SetApiRouter(router *gin.Engine) {
 				agentSelfRoute.GET("/self", controller.GetSelfAgentApplication)
 				agentSelfRoute.POST("", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("agent-application"), controller.SubmitSelfAgentApplication)
 			}
+			agentSiteRoute := agentRoute.Group("/site")
+			agentSiteRoute.Use(middleware.DisableCache(), middleware.UserAuth())
+			{
+				agentSiteRoute.GET("/self", controller.GetSelfAgentSiteWorkspace)
+				agentSiteRoute.PUT("/self", middleware.CriticalRateLimit(), controller.UpdateSelfAgentSiteWorkspace)
+				agentSiteRoute.POST("/cards/mint", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("agent-card-mint"), controller.MintSelfAgentSiteCards)
+				agentSiteRoute.POST("/cards/:id/refund", middleware.CriticalRateLimit(), controller.RefundSelfAgentSiteCard)
+				agentSiteRoute.POST("/profit/settle", middleware.CriticalRateLimit(), controller.SettleSelfAgentSiteProfit)
+			}
 			agentAdminRoute := agentRoute.Group("/admin")
 			agentAdminRoute.Use(middleware.DisableCache(), middleware.RootAuth())
 			{
