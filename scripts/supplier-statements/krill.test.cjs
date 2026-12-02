@@ -32,7 +32,7 @@ test('collects every filtered page and keeps the amount separate from its rate',
     const page = await browser.newPage()
     await page.route('https://www.krill-code.com/app/logs', (r) =>
       r.fulfill({
-        contentType: 'text/html',
+        contentType: 'text/html; charset=utf-8',
         body: `
       <main><button>2026-11-24 ~ 2026-11-30</button><button>最近1周</button>
       <button id="key">全部 Key</button><div role="option" onclick="document.getElementById('key').textContent=this.textContent">prefix (test)</div>

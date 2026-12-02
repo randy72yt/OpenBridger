@@ -252,45 +252,57 @@ async function main() {
         page: String(n),
         pageSize: String(size),
       })
-      const [res] = await Promise.all([
-        page.waitForResponse(
-          (r) => {
-            const u = new URL(r.url())
-            return (
-              ['https://dddai.dev', 'https://api.dddai.dev'].includes(
-                u.origin,
-              ) &&
-              u.pathname.replace(/\/$/, '') === '/api/log/self' &&
-              r.request().method() === 'GET' &&
-              Number(u.searchParams.get('p')) === n &&
-              Number(u.searchParams.get('page_size')) === size &&
-              Number(u.searchParams.get('start_timestamp')) === since &&
-              Number(u.searchParams.get('end_timestamp')) === through &&
-              ![...u.searchParams].some(
-                ([k, v]) =>
-                  ![
-                    'p',
-                    'page_size',
-                    'start_timestamp',
-                    'end_timestamp',
-                  ].includes(k) &&
-                  v !== '' &&
-                  !(k === 'type' && v === '0'),
-              )
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const [res] = await Promise.all([
+            page.waitForResponse(
+              (r) => {
+                const u = new URL(r.url())
+                return (
+                  ['https://dddai.dev', 'https://api.dddai.dev'].includes(
+                    u.origin,
+                  ) &&
+                  u.pathname.replace(/\/$/, '') === '/api/log/self' &&
+                  r.request().method() === 'GET' &&
+                  Number(u.searchParams.get('p')) === n &&
+                  Number(u.searchParams.get('page_size')) === size &&
+                  Number(u.searchParams.get('start_timestamp')) === since &&
+                  Number(u.searchParams.get('end_timestamp')) === through &&
+                  ![...u.searchParams].some(
+                    ([k, v]) =>
+                      ![
+                        'p',
+                        'page_size',
+                        'start_timestamp',
+                        'end_timestamp',
+                      ].includes(k) &&
+                      v !== '' &&
+                      !(k === 'type' && v === '0'),
+                  )
+                )
+              },
+              { timeout: 20000 },
+            ),
+            page.goto(target.href, { waitUntil: 'domcontentloaded' }),
+          ])
+          if (res.status() === 429)
+            throw Error(
+              'Supplier rate limit; retry after: ' +
+                (res.headers()['retry-after'] || 'next collection'),
             )
-          },
-          { timeout: 20000 },
-        ),
-        page.goto(target.href),
-      ])
-      if (res.status() === 429)
-        throw Error(
-          'Supplier rate limit; retry after: ' +
-            (res.headers()['retry-after'] || 'next collection'),
-        )
-      if (!res.ok())
-        throw Error('Supplier billing session or response unavailable')
-      return ledgerPage(await res.text())
+          if (!res.ok())
+            throw Error('Supplier billing session or response unavailable')
+          return ledgerPage(await res.text())
+        } catch (error) {
+          if (new URL(page.url()).pathname === '/sign-in')
+            throw Error('Dedicated dddai session requires login')
+          if (error.name !== 'TimeoutError' || attempt >= 3) throw error
+          console.error(
+            'Supplier page ' + n + ' timed out; retrying the same window',
+          )
+          await new Promise((resolve) => setTimeout(resolve, attempt * 15000))
+        }
+      }
     }
     const first = await scan(fetchPage, Number(token), since, through)
     await verifyWindow(fetchPage, Number(token), since, through, first)
