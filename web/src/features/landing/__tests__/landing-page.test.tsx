@@ -175,6 +175,7 @@ function renderLandingPage() {
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
+    agent_program: { enabled: true },
     docs_link: '/docs',
     server_address: 'https://api.openbridger.com',
   })
