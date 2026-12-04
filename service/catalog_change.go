@@ -26,7 +26,18 @@ type CatalogMarginEvidence struct {
 	Evidence     string          `json:"evidence"`
 	InvoiceID    string          `json:"supplier_charge_id"`
 }
+
+// DirectCatalogEdit describes the model list, sales groups and upstream aliases
+// proposed in the channel editor. Omitted fields retain their stored values.
+type DirectCatalogEdit struct {
+	Models       *string `json:"models,omitempty"`
+	Group        *string `json:"group,omitempty"`
+	ModelMapping *string `json:"model_mapping,omitempty"`
+}
+
 type CatalogChange struct {
+	Edit *DirectCatalogEdit `json:"direct_edit,omitempty"`
+
 	ChannelID int                              `json:"channel_id"`
 	Action    string                           `json:"action"`
 	Product   CatalogProduct                   `json:"product"`
@@ -64,7 +75,21 @@ func ReviewCatalogChange(req CatalogChange, confirm string, operator int) (Catal
 			return err
 		}
 		var err error
-		out, err = assessCatalogChange(tx, &ch, req)
+		var target *model.Channel
+		if patch := req.Edit; patch != nil {
+			copy := ch
+			if patch.Models != nil && *patch.Models != "" {
+				copy.Models = *patch.Models
+			}
+			if patch.Group != nil && *patch.Group != "" {
+				copy.Group = *patch.Group
+			}
+			if patch.ModelMapping != nil {
+				copy.ModelMapping = patch.ModelMapping
+			}
+			target = &copy
+		}
+		out, err = assessCatalogChange(tx, &ch, target, req)
 		if err != nil || confirm == "" {
 			return err
 		}
@@ -89,52 +114,138 @@ func ConsumeCatalogApprovals(tx *gorm.DB, ch *model.Channel, added, removed []st
 		names  []string
 	}{{"add", added}, {"remove", removed}} {
 		for _, name := range op.names {
-			var row model.CatalogChangeApproval
-			key := catalogApprovalKey(ch.Id, op.action, name)
-			err := tx.Where("id = ?", key).Take(&row).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("catalog approval required for %s %s", op.action, name)
-			}
-			if err != nil {
+			if err := consumeCatalogApproval(tx, ch, nil, op.action, name); err != nil {
 				return err
-			}
-			var approval catalogApproval
-			if err := common.UnmarshalJsonStr(row.Review, &approval); err != nil {
-				return err
-			}
-			r := approval.Change
-			if r.ChannelID != ch.Id || r.Action != op.action || r.Product.ID != name || approval.Operator <= 0 {
-				return errors.New("invalid catalog approval")
-			}
-			now, err := assessCatalogChange(tx, ch, r)
-			if err != nil {
-				return err
-			}
-			if now.Digest != approval.Digest {
-				return fmt.Errorf("catalog review changed for %s; preview again", name)
-			}
-			if result := tx.Delete(&row); result.Error != nil {
-				return result.Error
-			} else if result.RowsAffected != 1 {
-				return errors.New("catalog approval already consumed")
 			}
 		}
 	}
 	return nil
 }
 
-func assessCatalogChange(tx *gorm.DB, ch *model.Channel, r CatalogChange) (CatalogImpact, error) {
+func consumeCatalogApproval(tx *gorm.DB, ch, target *model.Channel, action, name string) error {
+	var row model.CatalogChangeApproval
+	key := catalogApprovalKey(ch.Id, action, name)
+	err := tx.Where("id = ?", key).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fmt.Errorf("catalog approval required for %s %s", action, name)
+	}
+	if err != nil {
+		return err
+	}
+	var approval catalogApproval
+	if err := common.UnmarshalJsonStr(row.Review, &approval); err != nil {
+		return err
+	}
+	r := approval.Change
+	if r.ChannelID != ch.Id || r.Action != action || r.Product.ID != name || approval.Operator <= 0 || (target != nil) != (r.Edit != nil) {
+		return errors.New("invalid catalog approval")
+	}
+	now, err := assessCatalogChange(tx, ch, target, r)
+	if err != nil {
+		return err
+	}
+	if now.Digest != approval.Digest {
+		return fmt.Errorf("catalog review changed for %s; preview again", name)
+	}
+	if result := tx.Delete(&row); result.Error != nil {
+		return result.Error
+	} else if result.RowsAffected != 1 {
+		return errors.New("catalog approval already consumed")
+	}
+	return nil
+}
+
+// Resolve the actual sales groups gaining and losing this model binding.
+func catalogRouteDelta(before, after *model.Channel, name string) (added, removed []string, err error) {
+	hasOld := slices.Contains(before.GetModels(), name)
+	hasNew := slices.Contains(after.GetModels(), name)
+	var oldGroups, newGroups []string
+	if hasOld {
+		oldGroups = strings.Split(before.Group, ",")
+	}
+	if hasNew {
+		newGroups = strings.Split(after.Group, ",")
+	}
+	if hasOld && hasNew && before.GetModelMapping() != after.GetModelMapping() {
+		previous, _, err := model.ResolveChannelModel(name, before.GetModelMapping())
+		if err != nil {
+			return nil, nil, err
+		}
+		next, _, err := model.ResolveChannelModel(name, after.GetModelMapping())
+		if err != nil {
+			return nil, nil, err
+		}
+		if next != previous {
+			return newGroups, oldGroups, nil
+		}
+	}
+	for _, g := range newGroups {
+		if !slices.Contains(oldGroups, g) {
+			added = append(added, g)
+		}
+	}
+	for _, g := range oldGroups {
+		if !slices.Contains(newGroups, g) {
+			removed = append(removed, g)
+		}
+	}
+	return added, removed, nil
+}
+
+func ReviewDirectChannelEdit(tx *gorm.DB, before, after *model.Channel) error {
+	if before.Models == after.Models && before.Group == after.Group && before.GetModelMapping() == after.GetModelMapping() {
+		return nil
+	}
+	names := append(before.GetModels(), after.GetModels()...)
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		added, removed, err := catalogRouteDelta(before, after, name)
+		if err != nil {
+			return err
+		}
+		if len(removed) > 0 {
+			if err := consumeCatalogApproval(tx, before, after, "remove", name); err != nil {
+				return err
+			}
+		}
+		if len(added) > 0 {
+			if err := consumeCatalogApproval(tx, before, after, "add", name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func assessCatalogChange(tx *gorm.DB, ch, target *model.Channel, r CatalogChange) (CatalogImpact, error) {
 	out := CatalogImpact{ChannelGroups: ch.GetGroups()}
 	now := common.GetTimestamp()
 	name := r.Product.ID
 	if name == "" || strings.TrimSpace(r.Reason) == "" || r.ExpiresAt <= now {
 		return out, errors.New("catalog change needs a model, reason and unexpired review")
 	}
+	var editBasis any
+	if target != nil {
+		added, removed, err := catalogRouteDelta(ch, target, name)
+		if err != nil {
+			return out, err
+		}
+		editBasis = []any{ch.Models, ch.Group, ch.GetModelMapping(), target.Models, target.Group, target.GetModelMapping()}
+		if r.Action == "add" {
+			out.ChannelGroups = added
+			ch = target
+		} else {
+			out.ChannelGroups = removed
+		}
+		if len(out.ChannelGroups) == 0 {
+			return out, errors.New("model binding is unchanged for this action")
+		}
+	}
 	settings := ch.GetOtherSettings()
 	var terms any
 	switch r.Action {
 	case "add":
-		if !slices.Contains(settings.UpstreamModelUpdateLastDetectedModels, name) || slices.Contains(ch.GetModels(), name) {
+		if target == nil && (!slices.Contains(settings.UpstreamModelUpdateLastDetectedModels, name) || slices.Contains(ch.GetModels(), name)) {
 			return out, errors.New("listing is not pending")
 		}
 		var err error
@@ -143,7 +254,7 @@ func assessCatalogChange(tx *gorm.DB, ch *model.Channel, r CatalogChange) (Catal
 			return out, err
 		}
 	case "remove":
-		if !slices.Contains(settings.UpstreamModelUpdateLastRemovedModels, name) || !slices.Contains(ch.GetModels(), name) {
+		if target == nil && (!slices.Contains(settings.UpstreamModelUpdateLastRemovedModels, name) || !slices.Contains(ch.GetModels(), name)) {
 			return out, errors.New("removal is not pending")
 		}
 		var routes []model.Ability
@@ -233,7 +344,11 @@ func assessCatalogChange(tx *gorm.DB, ch *model.Channel, r CatalogChange) (Catal
 	if err != nil {
 		return out, err
 	}
-	b, err := common.Marshal([]any{r, out, terms, transport, ch.Status, ch.Models})
+	basis := []any{r, out, terms, transport, ch.Status, ch.Models}
+	if editBasis != nil {
+		basis = append(basis, editBasis)
+	}
+	b, err := common.Marshal(basis)
 	if err != nil {
 		return out, err
 	}
