@@ -139,7 +139,7 @@ type AgentProgramSettings struct {
 }
 
 var defaultAgentProgramSettings = AgentProgramSettings{
-	Enabled:                true,
+	Enabled:                false,
 	SubdomainBase:          DefaultAgentSubdomainBase,
 	Pilot98PriceCNY:        DefaultCampus98PriceCNY,
 	Pilot98Months:          DefaultCampus98Months,

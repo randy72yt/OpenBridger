@@ -92,11 +92,13 @@ export function PublicFooter(props: PublicFooterProps) {
                   {t('Model Square')}
                 </Link>
               </li>
-              <li>
-                <Link to='/agent-join' className='ob-footer-link'>
-                  {t('Partner Program')}
-                </Link>
-              </li>
+              {status?.agent_program?.enabled === true && (
+                <li>
+                  <Link to='/agent-join' className='ob-footer-link'>
+                    {t('Partner Program')}
+                  </Link>
+                </li>
+              )}
               <li>
                 <Link to='/dashboard' className='ob-footer-link'>
                   {t('Console')}

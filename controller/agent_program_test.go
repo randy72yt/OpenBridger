@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/common/testdb"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -20,6 +22,11 @@ import (
 
 func setupAgentProgramTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
+	previousEnabled := system_setting.GetAgentProgramSettings().Enabled
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"agent.enabled": "true"}))
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"agent.enabled": strconv.FormatBool(previousEnabled)}))
+	})
 	db := testdb.Open()
 	model.DB = db
 	model.LOG_DB = db
@@ -292,6 +299,21 @@ func TestTopUpIdempotentRebateAndWithdrawalAccounting(t *testing.T) {
 		CreateTime:      common.GetTimestamp(),
 		Status:          common.TopUpStatusPending,
 	}
+	// An explicitly closed program still credits the buyer on payment.
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"agent.enabled": "false"}))
+	closedOrder := *order
+	closedOrder.TradeNo = "EPAY-REBATE-CLOSED"
+	require.NoError(t, closedOrder.Insert())
+	_, err := model.RechargeEpay(closedOrder.TradeNo, "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	var buyer model.User
+	require.NoError(t, db.First(&buyer, invitee.Id).Error)
+	assert.EqualValues(t, creditedQuota, buyer.Quota)
+	var closedRebates int64
+	require.NoError(t, db.Model(&model.AffRebateLog{}).Where("trade_no = ?", closedOrder.TradeNo).Count(&closedRebates).Error)
+	assert.Zero(t, closedRebates)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"agent.enabled": "true"}))
+
 	require.NoError(t, order.Insert())
 
 	alreadyDone, err := model.RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
@@ -714,4 +736,3 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), finalSite.ProfitQuotaBalance)
 }
-

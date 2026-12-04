@@ -22,10 +22,14 @@ import {
   updateSelfAgentSiteWorkspace,
 } from '@/features/agent-join/api'
 
+import { useStatus } from '@/hooks/use-status'
+import { NotFoundError } from '@/features/errors/not-found-error'
+
 import { CardsPlaybookTab } from './components/cards-playbook-tab'
 
 export function MySiteWorkspacePage() {
   const { t } = useTranslation()
+  const { status, loading } = useStatus()
   const queryClient = useQueryClient()
 
   const workspaceQuery = useQuery({
@@ -98,7 +102,7 @@ export function MySiteWorkspacePage() {
     },
   })
 
-  if (workspaceQuery.isLoading) {
+  if (workspaceQuery.isLoading || loading) {
     return (
       <SectionPageLayout>
         <SectionPageLayout.Title>{t('My Partner Site')}</SectionPageLayout.Title>
@@ -112,6 +116,7 @@ export function MySiteWorkspacePage() {
   }
 
   if (!data?.has_site || !site) {
+    if (status?.agent_program?.enabled !== true) return <NotFoundError />
     return (
       <SectionPageLayout>
         <SectionPageLayout.Title>{t('My Partner Site')}</SectionPageLayout.Title>

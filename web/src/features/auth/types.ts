@@ -88,6 +88,7 @@ export interface ApiResponse<T = unknown> {
 // ============================================================================
 
 export interface SystemStatus {
+  agent_program?: { enabled?: boolean }
   success?: boolean
   message?: string
   data?: {

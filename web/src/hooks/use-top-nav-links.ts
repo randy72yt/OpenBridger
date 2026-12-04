@@ -81,7 +81,7 @@ export function useTopNavLinks(): TopNavLink[] {
   }
 
   // Partner Program (/agent-join)
-  if (modules?.agentJoin !== false) {
+  if (status?.agent_program?.enabled === true && modules?.agentJoin !== false) {
     links.push({
       title: t('Partner Program'),
       href: '/agent-join',

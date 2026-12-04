@@ -367,12 +367,17 @@ func GetSelfAffOverview(c *gin.Context) {
 	minQuota, _ := model.MinWithdrawalQuota()
 	cfg := system_setting.GetAgentProgramSettings()
 
+	rebateRatio := cfg.RebateRatio
+	if !cfg.Enabled {
+		rebateRatio = 0
+	}
+
 	common.ApiSuccess(c, gin.H{
 		"aff_quota":               user.AffQuota,
 		"aff_history_quota":       user.AffHistoryQuota,
 		"aff_count":               user.AffCount,
 		"estimated_cny_available": model.QuotaToEstimatedCNY(int64(user.AffQuota)),
-		"rebate_ratio":            cfg.RebateRatio,
+		"rebate_ratio":            rebateRatio,
 		"min_withdrawal_cny":      cfg.MinWithdrawalCNY,
 		"min_withdrawal_quota":    minQuota,
 		"rebate_logs":             rebates,

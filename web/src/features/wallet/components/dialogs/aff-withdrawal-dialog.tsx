@@ -135,7 +135,7 @@ export function AffWithdrawalDialog(props: AffWithdrawalDialogProps) {
               {t('wallet.affWithdraw.rebateRule')}
             </span>
             <div className='text-foreground mt-0.5 text-base font-semibold'>
-              {Math.round((overview?.rebate_ratio ?? 0.12) * 100)}%
+              {Math.round((overview?.rebate_ratio ?? 0) * 100)}%
             </div>
           </div>
         </div>

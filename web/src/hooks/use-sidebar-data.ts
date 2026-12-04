@@ -122,7 +122,7 @@ export function useSidebarData(): SidebarData {
             url: '/wallet',
             icon: Wallet,
           },
-          ...(!isAgentSiteMode && !isVirtualSubsite
+          ...(status?.agent_program?.enabled === true && !isAgentSiteMode && !isVirtualSubsite
             ? [
                 {
                   title: t('My Partner Site'),

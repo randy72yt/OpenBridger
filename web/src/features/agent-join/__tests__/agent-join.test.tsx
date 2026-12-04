@@ -35,7 +35,7 @@ import {
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { AgentJoinPage } from '../index'
-import { agentApplicationFormSchema } from '../lib/schema'
+import { agentApplicationFormSchema, DEFAULT_AGENT_PROGRAM } from '../lib/schema'
 
 vi.mock('@/hooks/use-notifications', () => ({
   useNotifications: () => ({
@@ -79,7 +79,10 @@ function renderAgentJoinWithStatus(statusPayload: Record<string, unknown>) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  client.setQueryData(['status'], statusPayload)
+  client.setQueryData(['status'], {
+    agent_program: { ...DEFAULT_AGENT_PROGRAM, enabled: true },
+    ...statusPayload,
+  })
 
   const utils = render(
     <ThemeProvider>
@@ -93,6 +96,13 @@ function renderAgentJoinWithStatus(statusPayload: Record<string, unknown>) {
 }
 
 describe('AgentJoinPage', { timeout: 15000 }, () => {
+  it('hides offers when the program is disabled', async () => {
+    const { client } = renderAgentJoinWithStatus({ agent_program: { enabled: false } })
+    expect(await screen.findByText('404')).toBeInTheDocument()
+    expect(screen.queryByText('agentJoin.calc.title')).not.toBeInTheDocument()
+    client.clear()
+  })
+
   it('renders default support@openbridger.com and QR placeholder when WeChat is unconfigured', async () => {
     const { client } = renderAgentJoinWithStatus({
       docs_link: '/docs',

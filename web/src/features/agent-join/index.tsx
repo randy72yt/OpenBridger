@@ -38,9 +38,11 @@ import { IconWeChat } from '@/assets/brand-icons/icon-wechat'
 
 import { CopyButton } from '@/components/copy-button'
 import { PublicLayout } from '@/components/layout'
+import { LoadingState } from '@/components/loading-state'
 import { PageTransition } from '@/components/page-transition'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { NotFoundError } from '@/features/errors/not-found-error'
 import { ScrollReveal } from '@/features/landing/components/scroll-reveal'
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
@@ -138,7 +140,7 @@ export function AgentJoinPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { systemName } = useSystemConfig()
-  const { status } = useStatus()
+  const { status, loading } = useStatus()
   const currentUser = useAuthStore((s) => s.auth.user)
   const isAuthenticated = Boolean(currentUser)
   const [dialogOpen, setDialogOpen] = useState(false)
@@ -155,11 +157,14 @@ export function AgentJoinPage() {
   const selfAppQuery = useQuery({
     queryKey: ['agent-application-self'],
     queryFn: getSelfAgentApplication,
-    enabled: isAuthenticated,
+    enabled: isAuthenticated && program.enabled,
     retry: false,
   })
   const existingApp = selfAppQuery.data?.data?.application ?? null
   const existingSite = selfAppQuery.data?.data?.site ?? null
+
+  if (loading) return <LoadingState />
+  if (!program.enabled) return <NotFoundError />
 
   const scrollToSection = (sectionId: string) => {
     const el = document.querySelector(`#${sectionId}`)
