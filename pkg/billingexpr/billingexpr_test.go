@@ -426,6 +426,12 @@ func TestComputeTieredQuota_SameTier(t *testing.T) {
 // Compile errors
 // ---------------------------------------------------------------------------
 
+func TestCompileRejectsUnknownUsageInsidePriceTier(t *testing.T) {
+	expr := `len <= 272000 ? tier("standard", p * 2) : tier("long", p * 4 + cc12h * 10)`
+	_, err := billingexpr.CompileFromCache(expr)
+	require.ErrorContains(t, err, "cc12h")
+}
+
 func TestCompileError(t *testing.T) {
 	_, _, err := billingexpr.RunExpr("invalid +-+ syntax", billingexpr.TokenParams{})
 	if err == nil {
