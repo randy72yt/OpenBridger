@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -232,4 +233,42 @@ func TestCalcSubscriptionBalanceQuotaConvertsPlanCurrency(t *testing.T) {
 	quota, err = calcSubscriptionBalanceQuota(&SubscriptionPlan{PriceAmount: 0, Currency: "CNY"})
 	require.NoError(t, err)
 	assert.Equal(t, 0, quota)
+}
+
+func TestScheduledTermQuota(t *testing.T) {
+	// A Saturday purchase before the US DST transition and a Monday reset.
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	require.NoError(t, err)
+	prev := time.Local
+	time.Local = loc
+	t.Cleanup(func() { time.Local = prev })
+	start := time.Date(2026, 3, 7, 12, 0, 0, 0, loc)
+	monday := time.Date(2026, 3, 9, 0, 0, 0, 0, loc)
+	april := time.Date(2026, 4, 1, 0, 0, 0, 0, loc)
+	for _, tc := range []struct {
+		period               string
+		end                  time.Time
+		quota, seconds, want int64
+	}{
+		{SubscriptionResetNever, april, 100, 0, 100},
+		{SubscriptionResetDaily, monday, 100, 0, 200},
+		{SubscriptionResetDaily, monday.Add(time.Second), 100, 0, 300},
+		{SubscriptionResetWeekly, monday, 100, 0, 100},
+		{SubscriptionResetWeekly, monday.AddDate(0, 0, 7).Add(time.Second), 100, 0, 300},
+		{SubscriptionResetMonthly, april, 100, 0, 100},
+		{SubscriptionResetMonthly, april.AddDate(0, 1, 0).Add(time.Second), 100, 0, 300},
+		{SubscriptionResetCustom, start.Add(20 * time.Second), 100, 10, 200},
+		{SubscriptionResetCustom, start.Add(21 * time.Second), 100, 10, 300},
+		{SubscriptionResetCustom, april, 100, 0, 0},
+		{SubscriptionResetWeekly, april, math.MaxInt64, 0, 0},
+		{SubscriptionResetNever, april, 0, 0, 0},
+	} {
+		got := scheduledTermQuota(&SubscriptionPlan{QuotaResetPeriod: tc.period, QuotaResetCustomSeconds: tc.seconds}, &UserSubscription{StartTime: start.Unix(), EndTime: tc.end.Unix(), AmountTotal: tc.quota})
+		if tc.want == 0 {
+			assert.Nil(t, got, tc)
+			continue
+		}
+		require.NotNil(t, got, tc)
+		assert.Equal(t, tc.want, *got, tc)
+	}
 }

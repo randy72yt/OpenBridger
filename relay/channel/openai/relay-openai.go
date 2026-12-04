@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, forceFormat bool, thinkToContent bool) error {
@@ -290,8 +291,18 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		forceFormat = true
 	}
 
+	// Capture only numeric wire counters before local estimation or normalization.
+	wireUsage := gjson.GetBytes(responseBody, "usage")
+	evidence := map[string]any{"usage_present": wireUsage.IsObject()}
+	for _, field := range []string{"prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details.cached_tokens"} {
+		if value := wireUsage.Get(field); value.Type == gjson.Number {
+			evidence[field] = value.Int()
+		}
+	}
 	usageModified := false
 	if simpleResponse.Usage.PromptTokens == 0 {
+		evidence["prompt_estimated"] = true
+		evidence["completion_estimated"] = simpleResponse.Usage.CompletionTokens == 0
 		completionTokens := simpleResponse.Usage.CompletionTokens
 		if completionTokens == 0 {
 			for _, choice := range simpleResponse.Choices {
@@ -353,5 +364,9 @@ func OpenaiHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
+	common.SetContextKey(c, constant.ContextKeyChatResponseUsage, evidence)
+	if usageModified {
+		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+	}
 	return &simpleResponse.Usage, nil
 }

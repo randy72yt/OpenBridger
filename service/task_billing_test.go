@@ -49,7 +49,7 @@ func TestMain(m *testing.M) {
 		&model.SystemTaskLock{},
 		&model.Option{},
 		&model.UpstreamModelOffer{},
-		&model.UpstreamCostSnapshot{},
+		&model.UpstreamCostSnapshot{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.SupplierChargeSettlement{}, &model.SupplierScope{}, &model.SupplierLedgerCursor{}, &model.SupplierExposure{}, &model.SupplierReservation{}, &model.SupplierStatement{},
 		&model.ModelPricePolicy{},
 		&model.ModelPriceProposal{},
 		&model.PricingSyncRun{},
@@ -66,6 +66,8 @@ func TestMain(m *testing.M) {
 // ---------------------------------------------------------------------------
 
 func clearTables() {
+ model.DB.Exec("DELETE FROM supplier_reservations")
+ model.DB.Exec("DELETE FROM supplier_exposures")
 	model.DB.Exec("DELETE FROM tasks")
 	model.DB.Exec("DELETE FROM users")
 	model.DB.Exec("DELETE FROM tokens")

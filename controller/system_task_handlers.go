@@ -93,12 +93,7 @@ func (modelUpdateHandler) Interval() time.Duration {
 
 func (modelUpdateHandler) NewPayload() any { return nil }
 
-// modelUpdateTaskPayload controls one model_update run. A scheduled run
-// (Manual=false) respects the per-channel minimum check interval and may
-// auto-apply detected models when a channel has auto-sync enabled. A manual
-// "detect all" trigger sets Manual=true to reproduce the legacy detect-all
-// semantics: force a re-check regardless of the interval and never auto-apply,
-// so the admin reviews and applies changes explicitly.
+// Manual checks bypass the minimum interval. Both paths stage changes for review.
 type modelUpdateTaskPayload struct {
 	Manual bool `json:"manual,omitempty"`
 }
@@ -109,7 +104,7 @@ func (modelUpdateHandler) Run(ctx context.Context, task *model.SystemTask, runne
 		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
 		return
 	}
-	summary := runChannelUpstreamModelUpdateTaskOnce(ctx, payload.Manual, !payload.Manual, service.NewSystemTaskProgressReporter(task, runnerID))
+	summary := runChannelUpstreamModelUpdateTaskOnce(ctx, payload.Manual, service.NewSystemTaskProgressReporter(task, runnerID))
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
 }
 

@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	common2 "github.com/QuantumNous/new-api/common"
@@ -529,7 +532,22 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		}
 	}
 
+	managed := service.ActiveCostRoute(c)
+	var connected atomic.Bool
+	if managed {
+		trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
 	resp, err := relayClient.Do(req)
+	if managed && resp != nil {
+		c.Set("cost_route_upstream_status", resp.StatusCode)
+	}
+	if managed && err != nil && !connected.Load() {
+		var dial *net.OpError
+		if errors.As(err, &dial) && dial.Op == "dial" {
+			c.Set("cost_route_dial_failed", true)
+		}
+	}
 	if err != nil {
 		logger.LogError(c, "do request failed: "+err.Error())
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))

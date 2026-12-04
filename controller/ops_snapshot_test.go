@@ -144,7 +144,7 @@ func TestGetOpsSnapshotAuthAndPayload(t *testing.T) {
 
 	t.Run("valid bearer returns aggregated read-only snapshot without secrets", func(t *testing.T) {
 		t.Setenv(opsSnapshotTokenEnv, validSecret)
-		operation_setting.Price = 7.3
+		operation_setting.Price = 9.5
 		operation_setting.USDExchangeRate = 7.3
 		common.QuotaPerUnit = 500000
 
@@ -164,7 +164,8 @@ func TestGetOpsSnapshotAuthAndPayload(t *testing.T) {
 		}).Error)
 		require.NoError(t, model.DB.Create(&model.TopUp{
 			UserId:          1,
-			Money:           100,
+			Money:           120,
+			PaidReceipt:     model.NewPaymentReceipt("100", "CNY"),
 			PaymentProvider: model.PaymentProviderEpay,
 			PaymentMethod:   "alipay",
 			Status:          common.TopUpStatusSuccess,
@@ -188,7 +189,10 @@ func TestGetOpsSnapshotAuthAndPayload(t *testing.T) {
 		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &resp))
 		require.True(t, resp.Success)
 		assert.True(t, resp.Data.DBHealthy)
-		assert.Equal(t, 100.0, resp.Data.Today.CashRevenueCNY)
+		require.NotNil(t, resp.Data.Today.CashRevenueCNY)
+		assert.Equal(t, 100.0, *resp.Data.Today.CashRevenueCNY)
+		assert.Nil(t, confirmedCashCNY(0, 7.3, 1))
+		assert.Nil(t, confirmedCashCNY(12, 0, 0))
 		assert.Equal(t, int64(1), resp.Data.Today.PaidOrderCount)
 		assert.Equal(t, 2, resp.Data.Channels.Total)
 		assert.Equal(t, 1, resp.Data.Channels.Enabled)

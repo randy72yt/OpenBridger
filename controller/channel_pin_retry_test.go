@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,9 +87,30 @@ func TestSameChannelPinsMergeToStricterRetryMode(t *testing.T) {
 	assert.False(t, shouldRetry(c, types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, http.StatusInternalServerError), 1))
 }
 
+func TestCommittedResponsesCannotRetry(t *testing.T) {
+	c := newPinRetryContext()
+	c.Writer.WriteHeaderNow()
+	assert.False(t, shouldRetry(c, types.NewOpenAIError(errors.New("upstream"), types.ErrorCodeBadResponseStatusCode, 500), 1))
+	assert.False(t, shouldRetryTaskRelay(c, 1, &dto.TaskError{StatusCode: 500}, 1))
+}
+
 func newPinRetryContext() *gin.Context {
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	return c
+}
+
+func TestApprovedCostRouteRetryRequiresKnownNonAcceptance(t *testing.T) {
+	ctx := newPinRetryContext()
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx.Set("cost_route_decision", &service.CostRouteDecision{Mode: "active", SelectedChannel: 2})
+	upstream := types.NewOpenAIError(errors.New("failed"), types.ErrorCodeBadResponseStatusCode, http.StatusBadGateway)
+	assert.False(t, shouldRetry(ctx, upstream, 1), "an upstream 502 can occur after submission")
+	ctx.Set("cost_route_upstream_status", 429)
+	assert.False(t, shouldRetry(ctx, upstream, 1), "a 429 without settlement evidence is ambiguous")
+	ctx.Set("cost_route_dial_failed", true)
+	assert.True(t, shouldRetry(ctx, upstream, 1))
+	ctx.Writer.WriteHeaderNow()
+	assert.False(t, shouldRetry(ctx, upstream, 1))
 }

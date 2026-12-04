@@ -2,6 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -49,8 +52,8 @@ const (
 	// answers 429 with "retry after 5m17s". One request per model is fine, but
 	// retrying into the same window only pushes the next window further out, so
 	// a long Retry-After ends the pass instead of being waited out.
-	pricingCalibrationMaxRetries  = 2
-	pricingCalibrationMaxInlineWait = 15 * time.Second	// DefaultQuotaPerUnit is the new-api convention: one US dollar is worth
+	pricingCalibrationMaxRetries    = 2
+	pricingCalibrationMaxInlineWait = 15 * time.Second // DefaultQuotaPerUnit is the new-api convention: one US dollar is worth
 	// 500000 quota units. A provider that publishes a different snapshot in the
 	// per-request billing detail still lands on the same quotient because both
 	// the billed and the theoretical side use the same unit.
@@ -88,7 +91,7 @@ type PricingCalibrationModelResult struct {
 
 // PricingCalibrationChannelResult is one channel's calibration outcome.
 type PricingCalibrationChannelResult struct {
-	ChannelID int    `json:"channel_id"`
+	ChannelID   int    `json:"channel_id"`
 	ChannelName string `json:"channel_name"`
 	Models      int    `json:"models"`
 	Applied     int    `json:"applied"`
@@ -114,20 +117,58 @@ type PricingCalibrationResult struct {
 // Quota is what the provider actually charged; the token columns let us rebuild
 // what our own price table would have charged for the same request.
 type upstreamUsageLogRecord struct {
-	ID               int64   `json:"id"`
-	CreatedAt        int64   `json:"created_at"`
-	ModelName        string  `json:"model_name"`
-	Quota            float64 `json:"quota"`
-	PromptTokens     float64 `json:"prompt_tokens"`
-	CompletionTokens float64 `json:"completion_tokens"`
-	CacheReadTokens  float64 `json:"cache_read_tokens"`
-	Group            string  `json:"group"`
+	UserID            int                                          `json:"user_id"`
+	TokenID           int                                          `json:"token_id"`
+	ID                int64                                        `json:"id"`
+	Type              int                                          `json:"type"`
+	RequestID         string                                       `json:"request_id,omitempty"`
+	OriginalQuota     string                                       `json:"-"`
+	Settlement        *model.SupplierSettlementTerms               `json:"-"`
+	SettlementInvalid bool                                         `json:"-"`
+	TokenFields       struct{ Prompt, Completion, Cache *float64 } `json:"-"`
+	KeyRef            string                                       `json:"-"`
+	CreatedAt         int64                                        `json:"created_at"`
+	ModelName         string                                       `json:"model_name"`
+	Quota             float64                                      `json:"quota"`
+	PromptTokens      float64                                      `json:"prompt_tokens"`
+	CompletionTokens  float64                                      `json:"completion_tokens"`
+	CacheReadTokens   float64                                      `json:"cache_read_tokens"`
+	Group             string                                       `json:"group"`
 }
 
+// Some providers return a page object and older providers return the list directly.
 type upstreamUsageLogResponse struct {
-	Data    []upstreamUsageLogRecord `json:"data"`
-	Message string                   `json:"message"`
-	Success bool                     `json:"success"`
+	Data    json.RawMessage `json:"data"`
+	Message string          `json:"message"`
+	Success *bool           `json:"success"`
+}
+
+func (p upstreamUsageLogResponse) rows() ([]upstreamUsageLogRecord, error) {
+	if p.Success != nil && !*p.Success {
+		if p.Message != "" {
+			return nil, errors.New(p.Message)
+		}
+		return nil, errors.New("upstream rejected usage query")
+	}
+	var rows []upstreamUsageLogRecord
+	raw := strings.TrimSpace(string(p.Data))
+	if strings.HasPrefix(raw, "{") {
+		var page struct {
+			Items []upstreamUsageLogRecord `json:"items"`
+		}
+		if err := common.Unmarshal(p.Data, &page); err != nil {
+			return nil, err
+		}
+		rows = page.Items
+	} else if strings.HasPrefix(raw, "[") {
+		if err := common.Unmarshal(p.Data, &rows); err != nil {
+			return nil, err
+		}
+	}
+	if rows == nil {
+		return nil, errors.New("upstream response lacks a usage page")
+	}
+	return rows, nil
 }
 
 // calibrationSample is one request reduced to the two numbers that matter.
@@ -229,6 +270,9 @@ func upstreamUsageLogEndpoint(channel *model.Channel, baseURL *url.URL) (*url.UR
 		return nil, fmt.Errorf("invalid usage log endpoint %q: %w", endpoint, err)
 	}
 	if parsed.IsAbs() {
+		if parsed.User != nil || !strings.EqualFold(parsed.Host, baseURL.Host) || !strings.EqualFold(parsed.Scheme, baseURL.Scheme) {
+			return nil, errors.New("usage log endpoint must use the channel origin")
+		}
 		return parsed, nil
 	}
 	if !strings.HasPrefix(endpoint, "/") {
@@ -283,6 +327,9 @@ type upstreamUsageLogClient struct {
 }
 
 func newUpstreamUsageLogClient(ctx context.Context, channel *model.Channel) (*upstreamUsageLogClient, error) {
+	if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+		return nil, errors.New("browser statements do not certify per-request billing")
+	}
 	baseURL, err := url.Parse(strings.TrimSpace(channel.GetBaseURL()))
 	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
 		return nil, errors.New("channel has no valid upstream base URL")
@@ -290,6 +337,9 @@ func newUpstreamUsageLogClient(ctx context.Context, channel *model.Channel) (*up
 	endpoint, err := upstreamUsageLogEndpoint(channel, baseURL)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSuffix(endpoint.Path, "/") == "/api/log/self" {
+		return nil, errors.New("account-wide usage logs cannot establish the channel credential for each charge")
 	}
 	key, _, keyErr := channel.GetNextEnabledKey()
 	if keyErr != nil || strings.TrimSpace(key) == "" {
@@ -430,10 +480,36 @@ func (c *upstreamUsageLogClient) fetchPageOnce(page int, since, until int64, mod
 	if decodeErr != nil {
 		return nil, 0, decodeErr
 	}
-	if !payload.Success && payload.Message != "" {
-		return nil, 0, errors.New(payload.Message)
+	rows, err := payload.rows()
+	if err != nil {
+		return nil, 0, err
 	}
-	return payload.Data, 0, nil
+	c.identifyRows(rows)
+	return rows, 0, nil
+}
+
+func (c *upstreamUsageLogClient) identifyRows(rows []upstreamUsageLogRecord) {
+	keyRef := supplierKeyRef(c.key)
+	host := strings.ToLower(c.endpoint.Hostname())
+	positionalIDs := (host == "dddai.dev" || host == "api.dddai.dev" || host == "kuaipao.ai") && strings.TrimSuffix(c.endpoint.Path, "/") == defaultUpstreamUsageLogPath
+	for i := range rows {
+		rows[i].KeyRef = keyRef
+		if positionalIDs {
+			rows[i].ID = supplierRequestLineID(rows[i].RequestID)
+		}
+	}
+}
+
+// The supplier's user-facing log uses a position in the current result set.
+// A positive local reference fits exactly in JavaScript. The full request ID
+// is retained in the charge digest; a hash collision becomes a visible
+// revision and cannot certify a route or overwrite another charge.
+func supplierRequestLineID(requestID string) int64 {
+	if strings.TrimSpace(requestID) == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(requestID))
+	return int64(binary.BigEndian.Uint64(sum[:8])>>12) | (1 << 52)
 }
 
 func (c *upstreamUsageLogClient) tailWalk(since int64) ([]upstreamUsageLogRecord, error) {
@@ -696,7 +772,6 @@ func filterLooksIgnored(first, second []upstreamUsageLogRecord) bool {
 	return overlap*2 >= len(first)
 }
 
-
 // buildCalibrationSamples turns raw log rows into (billed, theory) pairs. The
 // theory side must use exactly the same unit prices the pricing path uses, which
 // is why it reads the offer rather than the pricing table.
@@ -707,7 +782,7 @@ func buildCalibrationSamples(records []upstreamUsageLogRecord, offers map[string
 	samples := make([]calibrationSample, 0, len(records))
 	skipped := 0
 	for _, record := range records {
-		if record.Quota <= 0 || record.ModelName == "" {
+		if (record.Type != 0 && record.Type != model.LogTypeConsume) || record.Quota <= 0 || record.ModelName == "" || record.SettlementInvalid {
 			skipped++
 			continue
 		}
@@ -717,24 +792,42 @@ func buildCalibrationSamples(records []upstreamUsageLogRecord, offers map[string
 			continue
 		}
 		cacheCost := offer.CacheReadCost
-		if cacheCost <= 0 {
-			// A provider that publishes no cache price still bills cache reads;
-			// treating them as full-price inputs keeps the theory side from
-			// understating cost and the factor from drifting high.
-			cacheCost = offer.InputCost
+		if record.PromptTokens < 0 || record.CompletionTokens < 0 || record.CacheReadTokens < 0 || record.CacheReadTokens > record.PromptTokens || (record.CacheReadTokens > 0 && cacheCost <= 0) {
+			skipped++
+			continue
 		}
-		cached := math.Max(record.CacheReadTokens, 0)
-		billableInput := math.Max(record.PromptTokens-cached, 0)
+		cached := record.CacheReadTokens
+		billableInput := record.PromptTokens - cached
 		theory := (billableInput*offer.InputCost + cached*cacheCost + math.Max(record.CompletionTokens, 0)*offer.OutputCost) / 1e6
 		if theory <= 1e-12 || math.IsNaN(theory) || math.IsInf(theory, 0) {
 			skipped++
 			continue
 		}
+		units := quotaPerUnit
+		if terms := record.Settlement; terms != nil {
+			// Vendor wallet units subject to another conversion cannot calibrate
+			// a USD quote. Preserve the invoice separately for reconciliation.
+			if terms.ConsumptionFactor != "" {
+				factor, err := terms.ConsumptionFactor.Float64()
+				if err != nil || factor != 1 {
+					skipped++
+					continue
+				}
+			}
+			if terms.QuotaPerUnit != "" {
+				snapshot, err := terms.QuotaPerUnit.Float64()
+				if err != nil || snapshot <= 0 || math.IsInf(snapshot, 0) || math.IsNaN(snapshot) {
+					skipped++
+					continue
+				}
+				units = snapshot
+			}
+		}
 		samples = append(samples, calibrationSample{
 			PublicModel:   offer.PublicModel,
 			UpstreamModel: record.ModelName,
 			Group:         strings.TrimSpace(record.Group),
-			BilledUSD:     record.Quota / quotaPerUnit,
+			BilledUSD:     record.Quota / units,
 			TheoryUSD:     theory,
 		})
 	}
@@ -767,9 +860,7 @@ func aggregateCalibration(samples []calibrationSample, minSamples int, maxDisper
 			ratios = append(ratios, row.BilledUSD/row.TheoryUSD)
 			billed += row.BilledUSD
 			theory += row.TheoryUSD
-			if row.Group != "" {
-				groups[row.Group]++
-			}
+			groups[row.Group]++
 			if upstreamModel == "" {
 				upstreamModel = row.UpstreamModel
 			}
@@ -795,6 +886,9 @@ func aggregateCalibration(samples []calibrationSample, minSamples int, maxDisper
 			Group:         dominantKey(groups),
 		}
 		switch {
+		case len(groups) != 1 || groups[""] > 0:
+			aggregate.Group = ""
+			aggregate.Reason = "结算组缺失或混用，无法用单个倍率校准"
 		case median <= 0 || math.IsNaN(median) || math.IsInf(median, 0):
 			aggregate.Reason = "测得倍率无效"
 		case len(rows) < minSamples:
@@ -911,6 +1005,9 @@ func RunPricingCalibration(ctx context.Context, channelIDs []int, trigger string
 	failures := make([]string, 0)
 	for i := range channels {
 		channel := channels[i]
+		if channel.GetSetting().SupplierLedgerSource == "krill_web" {
+			continue
+		}
 		channelResult := PricingCalibrationChannelResult{ChannelID: channel.Id, ChannelName: channel.Name}
 		offers, offerErr := calibrationOffersByUpstreamModel(channel.Id, now)
 		if offerErr != nil {
@@ -929,6 +1026,12 @@ func RunPricingCalibration(ctx context.Context, channelIDs []int, trigger string
 		}
 		channelResult.Records = len(records)
 		channelResult.FailedModels = failedModels
+		if err := storeSupplierUsage(channel.Id, records); err != nil {
+			channelResult.Error = err.Error()
+			result.Channels = append(result.Channels, channelResult)
+			failures = append(failures, fmt.Sprintf("channel %d: %s", channel.Id, err))
+			continue
+		}
 		samples, _ := buildCalibrationSamples(records, offers, quotaPerUnit)
 		aggregates := aggregateCalibration(samples, minSamples, maxDispersion)
 		channelResult.Models = len(aggregates)
@@ -1047,7 +1150,7 @@ func (pricingCalibrationHandler) Enabled() bool {
 	return strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true") && pricingCalibrationEnabled()
 }
 func (pricingCalibrationHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("PRICING_CALIBRATION_INTERVAL_MINUTES", 720)
+	minutes := common.GetEnvOrDefault("PRICING_CALIBRATION_INTERVAL_MINUTES", 1440)
 	if minutes < 15 {
 		minutes = 15
 	}

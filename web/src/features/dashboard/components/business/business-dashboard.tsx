@@ -128,17 +128,23 @@ function buildFinancialTrendSpec(
   labels: { revenue: string; consumption: string; cost: string }
 ): ISpec {
   const values = daily.flatMap((pt) => [
-    { date: pt.date.slice(5), metric: labels.revenue, value: pt.cash_revenue_usd },
+    ...((pt.unverified_cash_orders ?? 0) > 0 && pt.cash_revenue_usd === 0
+      ? []
+      : [{ date: pt.date.slice(5), metric: labels.revenue, value: pt.cash_revenue_usd }]),
     {
       date: pt.date.slice(5),
       metric: labels.consumption,
       value: pt.consumption_usd,
     },
-    {
-      date: pt.date.slice(5),
-      metric: labels.cost,
-      value: pt.estimated_cost_usd,
-    },
+    ...(pt.has_cost_estimate === false
+      ? []
+      : [
+          {
+            date: pt.date.slice(5),
+            metric: labels.cost,
+            value: pt.estimated_cost_usd,
+          },
+        ]),
   ])
 
   return {
@@ -273,6 +279,7 @@ export function BusinessDashboard() {
 
   const kpiCards = useMemo<KpiCardItem[]>(() => {
     if (!summary) return []
+    const hasCostEstimate = modelMargins.some((row) => row.cost_covered)
     const marginText =
       summary.estimated_gross_margin_pct != null
         ? `${summary.estimated_gross_margin_pct.toFixed(1)}%`
@@ -285,11 +292,14 @@ export function BusinessDashboard() {
       {
         id: 'cash-revenue',
         title: t('business.kpi.cashRevenue'),
-        value: formatUSD(summary.cash_revenue_usd),
+        value: (summary.unverified_cash_orders ?? 0) > 0 && summary.cash_revenue_usd === 0
+          ? '—'
+          : formatUSD(summary.cash_revenue_usd),
         subtitle: t('business.kpi.cashRevenueSub', {
           topup: formatUSD(summary.topup_revenue_usd),
           sub: formatUSD(summary.subscription_revenue_usd),
           orders: summary.paid_order_count,
+          pending: summary.unverified_cash_orders ?? 0,
         }),
         icon: DollarSign,
         tone: 'chart-1',
@@ -300,6 +310,7 @@ export function BusinessDashboard() {
         value: formatUSD(summary.consumption_usd),
         subtitle: t('business.kpi.consumptionSub', {
           requests: formatCompactInt(summary.total_requests),
+          tests: formatCompactInt(summary.channel_test_requests ?? 0),
           tokens: formatCompactInt(summary.total_tokens),
         }),
         icon: Activity,
@@ -308,7 +319,7 @@ export function BusinessDashboard() {
       {
         id: 'estimated-cost',
         title: t('business.kpi.estimatedCost'),
-        value: formatUSD(summary.estimated_cost_usd),
+        value: hasCostEstimate ? formatUSD(summary.estimated_cost_usd) : '—',
         subtitle: t('business.kpi.estimatedCostSub', {
           coverage: `${summary.cost_coverage_pct.toFixed(0)}%`,
           uncosted: formatUSD(summary.uncosted_consumption_usd),
@@ -319,7 +330,7 @@ export function BusinessDashboard() {
       {
         id: 'gross-profit',
         title: t('business.kpi.grossProfit'),
-        value: formatUSD(summary.estimated_gross_profit_usd),
+        value: hasCostEstimate ? formatUSD(summary.estimated_gross_profit_usd) : '—',
         subtitle: t('business.kpi.grossProfitSub'),
         icon: TrendingUp,
         tone: isNegativeMargin ? 'destructive' : 'success',
@@ -367,7 +378,7 @@ export function BusinessDashboard() {
         tone: 'chart-5',
       },
     ]
-  }, [summary, t])
+  }, [modelMargins, summary, t])
 
   const financialSpec = useMemo(
     () =>

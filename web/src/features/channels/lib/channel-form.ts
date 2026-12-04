@@ -262,6 +262,10 @@ export const channelFormSchema = z
       .optional()
       .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
     http_protocol: z.enum(['auto', 'http1']).optional(),
+    supplier_ledger_source: z
+      .enum(['auto', 'token_api', 'krill_web', 'dddai_web'])
+      .optional(),
+    pricing_endpoint: z.string().optional(),
     http2_connection_shards: z.number().int().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
@@ -282,7 +286,6 @@ export const channelFormSchema = z
     disable_task_polling_sleep: z.boolean().optional(),
     // Upstream model update settings (stored in settings JSON)
     upstream_model_update_check_enabled: z.boolean().optional(),
-    upstream_model_update_auto_sync_enabled: z.boolean().optional(),
     upstream_model_update_ignored_models: z.string().optional(),
   })
   .superRefine((data, ctx) => {
@@ -462,7 +465,6 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_beta_query: false,
   disable_task_polling_sleep: false,
   upstream_model_update_check_enabled: false,
-  upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
   advanced_custom: '',
 }
@@ -483,6 +485,8 @@ export function transformChannelToFormDefaults(
     force_format: false,
     thinking_to_content: false,
     proxy: '',
+    supplier_ledger_source: 'auto' as 'auto' | 'token_api' | 'krill_web' | 'dddai_web',
+    pricing_endpoint: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     pass_through_body_enabled: false,
@@ -501,6 +505,12 @@ export function transformChannelToFormDefaults(
         task_plugin_key: parsed.task_plugin_key || '',
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
+        supplier_ledger_source: ['krill_web', 'dddai_web', 'token_api'].includes(
+          parsed.supplier_ledger_source
+        )
+          ? parsed.supplier_ledger_source
+          : 'auto',
+        pricing_endpoint: parsed.pricing_endpoint || '',
         proxy: parsed.proxy || '',
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
@@ -528,7 +538,6 @@ export function transformChannelToFormDefaults(
   let claudeBetaQuery = false
   let disableTaskPollingSleep = false
   let upstreamModelUpdateCheckEnabled = false
-  let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
   let advancedCustom = ''
 
@@ -549,8 +558,6 @@ export function transformChannelToFormDefaults(
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
-      upstreamModelUpdateAutoSyncEnabled =
-        parsed.upstream_model_update_auto_sync_enabled === true
       upstreamModelUpdateIgnoredModels = Array.isArray(
         parsed.upstream_model_update_ignored_models
       )
@@ -607,7 +614,6 @@ export function transformChannelToFormDefaults(
     disable_task_polling_sleep: disableTaskPollingSleep,
     allow_safety_identifier: allowSafetyIdentifier,
     upstream_model_update_check_enabled: upstreamModelUpdateCheckEnabled,
-    upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
     upstream_model_update_ignored_models: upstreamModelUpdateIgnoredModels,
     advanced_custom: advancedCustom,
   }
@@ -630,6 +636,15 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     system_prompt_override: formData.system_prompt_override || false,
   }
 
+  if (
+    formData.supplier_ledger_source &&
+    formData.supplier_ledger_source !== 'auto'
+  ) {
+    settingObj.supplier_ledger_source = formData.supplier_ledger_source
+  }
+  if (formData.pricing_endpoint) {
+    settingObj.pricing_endpoint = formData.pricing_endpoint
+  }
   const protocol = normalizeHttpProtocol(formData.http_protocol)
   const shards =
     protocol === HTTP_PROTOCOL_HTTP1
@@ -747,9 +762,7 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   if (MODEL_FETCHABLE_TYPES.has(formData.type)) {
     settingsObj.upstream_model_update_check_enabled =
       formData.upstream_model_update_check_enabled === true
-    settingsObj.upstream_model_update_auto_sync_enabled =
-      settingsObj.upstream_model_update_check_enabled === true &&
-      formData.upstream_model_update_auto_sync_enabled === true
+    delete settingsObj.upstream_model_update_auto_sync_enabled
     settingsObj.upstream_model_update_ignored_models = [
       ...new Set(
         String(formData.upstream_model_update_ignored_models || '')

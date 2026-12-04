@@ -42,14 +42,18 @@ vi.mock('@/lib/lobe-icon', () => ({
 }))
 
 describe('BusinessDashboard', () => {
-  test('renders executive KPIs, payment channel breakdown, and model gross margins', async () => {
+  test.each([
+    { cash: 145.5, pending: 0, display: '$145.50' },
+    { cash: 0, pending: 8, display: '—' },
+  ])('renders the cash KPI as $display with $pending unverified orders', async ({ cash, pending, display }) => {
     vi.mocked(getAdminBusinessDashboard).mockResolvedValueOnce({
       success: true,
       data: {
         summary: {
-          cash_revenue_usd: 145.5,
-          topup_revenue_usd: 115.5,
-          subscription_revenue_usd: 30,
+          cash_revenue_usd: cash,
+          unverified_cash_orders: pending,
+          topup_revenue_usd: cash ? 115.5 : 0,
+          subscription_revenue_usd: cash ? 30 : 0,
           paid_order_count: 8,
           paying_users: 5,
           arppu_usd: 29.1,
@@ -74,7 +78,8 @@ describe('BusinessDashboard', () => {
           {
             date: '2026-11-25',
             timestamp: 1764028800,
-            cash_revenue_usd: 145.5,
+            cash_revenue_usd: cash,
+            unverified_cash_orders: pending,
             redemption_usd: 20,
             consumption_usd: 60,
             estimated_cost_usd: 22.5,
@@ -148,7 +153,7 @@ describe('BusinessDashboard', () => {
     expect(
       await screen.findByTestId('business-kpi-grid')
     ).toBeInTheDocument()
-    expect(screen.getByText('$145.50')).toBeInTheDocument()
+    expect(screen.getByTestId('business-kpi-grid')).toHaveTextContent(display)
     expect(screen.getByText('$310.25')).toBeInTheDocument()
     expect(screen.getByText('epay:alipay')).toBeInTheDocument()
     expect(screen.getByText('gpt-4o')).toBeInTheDocument()

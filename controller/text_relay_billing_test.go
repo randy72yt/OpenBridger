@@ -308,6 +308,10 @@ func countBalanceRises(steps []int) int {
 
 func useTextRelayBillingDatabase(t *testing.T) (*gorm.DB, *textRelayBalanceTrace) {
 	t.Helper()
+	return useTextRelayDatabase(t, nil, common.DatabaseTypeSQLite)
+}
+func useTextRelayDatabase(t *testing.T, db *gorm.DB, kind common.DatabaseType) (*gorm.DB, *textRelayBalanceTrace) {
+	t.Helper()
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
 	previousRedis := common.RedisEnabled
@@ -318,15 +322,19 @@ func useTextRelayBillingDatabase(t *testing.T) (*gorm.DB, *textRelayBalanceTrace
 	common.QuotaPerUnit = 500000
 	ratio_setting.InitRatioSettings()
 
-	dsn := filepath.Join(t.TempDir(), "relay.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
-	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
-	require.NoError(t, err)
+	if db == nil {
+		dsn := filepath.Join(t.TempDir(), "relay.db") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		var err error
+		db, err = gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+		require.NoError(t, err)
+	}
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
 	sqlDB.SetMaxIdleConns(4)
 	model.DB, model.LOG_DB = db, db
-	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.SetDatabaseTypes(kind, kind)
+	model.InitColumnNames()
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}))
 	trace := &textRelayBalanceTrace{}
 	require.NoError(t, db.Callback().Update().After("gorm:update").Register("textrelay:balance", func(tx *gorm.DB) {
@@ -347,6 +355,7 @@ func useTextRelayBillingDatabase(t *testing.T) (*gorm.DB, *textRelayBalanceTrace
 		}
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
+		model.InitColumnNames()
 		common.RedisEnabled = previousRedis
 		common.BatchUpdateEnabled = previousBatch
 		common.QuotaPerUnit = previousUnit
@@ -465,6 +474,11 @@ func insertTextRelayAccount(t *testing.T) (*model.User, *model.Token) {
 
 func callTextRelay(t *testing.T, user *model.User, token *model.Token, baseURL string, stream bool) *httptest.ResponseRecorder {
 	t.Helper()
+	return callTextRelayForModel(t, user, token, baseURL, stream, "gpt-4o-mini")
+}
+
+func callTextRelayForModel(t *testing.T, user *model.User, token *model.Token, baseURL string, stream bool, name string) *httptest.ResponseRecorder {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	autoBan := 0
 	channel := &model.Channel{
@@ -473,7 +487,7 @@ func callTextRelay(t *testing.T, user *model.User, token *model.Token, baseURL s
 		Name:          "text-relay-fixture",
 		Status:        common.ChannelStatusEnabled,
 		BaseURL:       &baseURL,
-		Models:        "gpt-4o-mini",
+		Models:        name,
 		Group:         "default",
 		OtherSettings: "{}",
 		AutoBan:       &autoBan,
@@ -484,13 +498,13 @@ func callTextRelay(t *testing.T, user *model.User, token *model.Token, baseURL s
 	if stream {
 		streamJSON = "true"
 	}
-	body := fmt.Sprintf(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":200,"stream":%s}`, streamJSON)
+	body := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"max_tokens":200,"stream":%s}`, name, streamJSON)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	ctx.Request.Header.Set("Content-Type", "application/json")
-	require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, channel, "gpt-4o-mini"))
-	common.SetContextKey(ctx, constant.ContextKeyOriginalModel, "gpt-4o-mini")
+	require.Nil(t, middleware.SetupContextForSelectedChannel(ctx, channel, name))
+	common.SetContextKey(ctx, constant.ContextKeyOriginalModel, name)
 	common.SetContextKey(ctx, constant.ContextKeyUserId, user.Id)
 	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
 	common.SetContextKey(ctx, constant.ContextKeyUsingGroup, "default")

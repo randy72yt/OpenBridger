@@ -3,15 +3,47 @@ package model
 import (
 	"strings"
 
+	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/migrator"
 	"gorm.io/gorm/schema"
 )
 
 // Embed the concrete dialectors to retain their transaction/savepoint and other
 // optional GORM interfaces. Only schema comparison needs normalization.
+type sqliteMigrationDialector struct{ sqlite.Dialector }
+
+func (d sqliteMigrationDialector) Migrator(db *gorm.DB) gorm.Migrator {
+	return sqliteSchemaMigrator{d.Dialector.Migrator(db).(sqlite.Migrator)}
+}
+
+type sqliteSchemaMigrator struct{ sqlite.Migrator }
+
+func (m sqliteSchemaMigrator) MigrateColumn(value any, field *schema.Field, column gorm.ColumnType) error {
+	want := strings.ToLower(strings.Join(strings.Fields(m.DataTypeOf(field)), ""))
+	stored, ok := column.(migrator.ColumnType)
+	if field.IgnoreMigration || field.PrimaryKey || !strings.HasPrefix(want, "decimal(") || !ok || stored.SQLColumnType == nil {
+		return m.Migrator.MigrateColumn(value, field, column)
+	}
+	// The SQLite DDL parser reports the precision of DECIMAL(p,s) as a
+	// character length. The SQL driver retains the complete declared type.
+	got := strings.Join(strings.Fields(stored.SQLColumnType.DatabaseTypeName()), "")
+	if !strings.EqualFold(got, want) {
+		if err := m.AlterColumn(value, field.DBName); err != nil {
+			return err
+		}
+		return m.MigrateColumnUnique(value, field, column)
+	}
+	return m.Migrator.MigrateColumn(value, field, sqliteDecimalColumn{column})
+}
+
+type sqliteDecimalColumn struct{ migrationColumnType }
+
+func (sqliteDecimalColumn) Length() (int64, bool) { return 0, false }
+
 type mysqlMigrationDialector struct{ mysql.Dialector }
 
 func (d mysqlMigrationDialector) Migrator(db *gorm.DB) gorm.Migrator {

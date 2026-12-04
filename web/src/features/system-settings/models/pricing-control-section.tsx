@@ -39,6 +39,8 @@ import { useDebounce } from '@/hooks/use-debounce'
 
 import { SettingsCard } from '../components/settings-card'
 import { SettingsSection } from '../components/settings-section'
+import { SupplierLedgerCard } from './supplier-ledger-card'
+import { ModelFallbackPreviewCard } from './model-fallback-preview'
 import {
   getPricingCalibrations,
   getPricingOffers,
@@ -472,6 +474,9 @@ export function PricingControlSection() {
         </SettingsCard>
       </div>
 
+      <SupplierLedgerCard />
+      <ModelFallbackPreviewCard policies={policies} />
+
       <div
         id='pricing-sync'
         className={sectionClass(highlight === 'pricing-sync')}
@@ -584,7 +589,10 @@ export function PricingControlSection() {
             setOfferOffset(0)
           }}
           onRemoveModel={(model, tier) =>
-            policyDisableMutation.mutate({ public_model: model, service_tier: tier })
+            policyDisableMutation.mutate({
+              public_model: model,
+              service_tier: tier,
+            })
           }
           removing={policyDisableMutation.isPending}
         />

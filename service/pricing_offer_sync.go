@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/samber/lo"
 )
 
 const pricingOfferSyncResponseLimit = 10 << 20
@@ -34,37 +36,52 @@ type PricingOfferSyncChannelResult struct {
 }
 
 type PricingOfferSyncResult struct {
+	Catalogs          int                             `json:"catalogs"`
 	Imported          int                             `json:"imported"`
 	Kept              int                             `json:"kept,omitempty"`
 	Skipped           int                             `json:"skipped"`
 	CreatedProposals  int                             `json:"created_proposals,omitempty"`
-	AutoPublish       *PricingAutoPublishStats        `json:"auto_publish,omitempty"`
 	Channels          []PricingOfferSyncChannelResult `json:"channels"`
 	Trigger           string                          `json:"trigger,omitempty"`
 	OfferVerification *MissingOfferVerification       `json:"offer_verification,omitempty"`
 }
 
+type supplierResolvedGroup struct {
+	Base          *float64 `json:"base_group_ratio"`
+	ModelOverride *float64 `json:"model_group_ratio"`
+	Resolved      *float64 `json:"resolved_base_group_ratio"`
+}
+type supplierMediaTerms struct {
+	Image bool `json:"image"`
+	Video bool `json:"video"`
+}
 type upstreamPricingResponse struct {
-	Success         bool                          `json:"success"`
-	Message         string                        `json:"message"`
-	PricingVersion  string                        `json:"pricing_version"`
-	GroupRatio      map[string]float64            `json:"group_ratio"`
-	ModelGroupRatio map[string]map[string]float64 `json:"model_group_ratio"`
-	AutoGroups      []string                      `json:"auto_groups"`
-	Data            []upstreamPriceItem           `json:"data"`
+	ResolvedGroupPricing map[string]map[string]supplierResolvedGroup `json:"model_group_pricing,omitempty"`
+	MediaPricing         map[string]map[string]supplierMediaTerms    `json:"media_model_pricing,omitempty"`
+	Currency             string                                      `json:"currency,omitempty"`
+	Success              bool                                        `json:"success"`
+	Message              string                                      `json:"message"`
+	PricingVersion       string                                      `json:"pricing_version"`
+	GroupRatio           map[string]float64                          `json:"group_ratio"`
+	ModelGroupRatio      map[string]map[string]float64               `json:"model_group_ratio"`
+	AutoGroups           []string                                    `json:"auto_groups"`
+	Data                 []upstreamPriceItem                         `json:"data"`
 }
 
 type upstreamPriceItem struct {
-	ModelName       string   `json:"model_name"`
-	QuotaType       int      `json:"quota_type"`
-	ModelRatio      float64  `json:"model_ratio"`
-	ModelPrice      float64  `json:"model_price"`
-	CompletionRatio float64  `json:"completion_ratio"`
-	CacheRatio      *float64 `json:"cache_ratio"`
-	EnableGroups    []string `json:"enable_groups"`
-	BillingMode     string   `json:"billing_mode"`
-	BillingExpr     string   `json:"billing_expr"`
-	PricingVersion  string   `json:"pricing_version"`
+	Currency             string   `json:"currency,omitempty"`
+	ModelName            string   `json:"model_name"`
+	QuotaType            int      `json:"quota_type"`
+	ModelRatio           float64  `json:"model_ratio"`
+	ModelPrice           float64  `json:"model_price"`
+	CompletionRatio      float64  `json:"completion_ratio"`
+	CacheCreationRatio   *float64 `json:"cache_creation_ratio,omitempty"`
+	CacheCreation1hRatio *float64 `json:"cache_creation_1h_ratio,omitempty"`
+	CacheRatio           *float64 `json:"cache_ratio"`
+	EnableGroups         []string `json:"enable_groups"`
+	BillingMode          string   `json:"billing_mode"`
+	BillingExpr          string   `json:"billing_expr"`
+	PricingVersion       string   `json:"pricing_version"`
 }
 
 func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (PricingOfferSyncResult, error) {
@@ -84,6 +101,15 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 				seen[policies[i].BackupChannelID] = struct{}{}
 			}
 		}
+		// A reviewed model route may have more candidates than the legacy
+		// primary/backup pair. Refresh each supplier's catalogue once per pass.
+		if costRoutes.ExpiresAt > common.GetTimestamp() {
+			for _, profile := range costRoutes.Profiles {
+				for _, candidate := range profile.Candidates {
+					seen[candidate.ChannelID] = struct{}{}
+				}
+			}
+		}
 		channelIDs = make([]int, 0, len(seen))
 		for id := range seen {
 			if id > 0 {
@@ -91,6 +117,8 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 			}
 		}
 		sort.Ints(channelIDs)
+	} else {
+		channelIDs = lo.Uniq(channelIDs)
 	}
 	if len(channelIDs) == 0 {
 		return PricingOfferSyncResult{}, errors.New("no pricing channels configured")
@@ -123,8 +151,8 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 			result.Channels = append(result.Channels, channelResult)
 			continue
 		}
+		result.Catalogs++
 		if len(offers) == 0 {
-			channelResult.Error = "upstream returned no importable token prices"
 			result.Channels = append(result.Channels, channelResult)
 			continue
 		}
@@ -140,7 +168,7 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 		result.Kept += stats.Kept
 		result.Channels = append(result.Channels, channelResult)
 	}
-	if result.Imported == 0 && result.Kept == 0 {
+	if result.Catalogs == 0 && result.Imported == 0 && result.Kept == 0 {
 		return result, errors.New("pricing sync did not import any offers")
 	}
 	return result, nil
@@ -177,6 +205,30 @@ func upstreamPricingEndpoint(channel *model.Channel, baseURL *url.URL) (*url.URL
 }
 
 func fetchPricingOffersForChannel(ctx context.Context, channel *model.Channel) ([]model.UpstreamModelOffer, []string, error) {
+	if channel.ChannelInfo.IsMultiKey {
+		keys := enabledSupplierKeys(channel)
+		if len(keys) == 0 {
+			return nil, nil, errors.New("channel has no enabled API key")
+		}
+		var failures []error
+		var warnings []string
+		for i, key := range keys {
+			single := *channel
+			single.ChannelInfo.IsMultiKey = false
+			single.Key = key
+			_, notes, err := fetchSingleSupplierCatalog(ctx, &single)
+			warnings = append(warnings, notes...)
+			if err != nil {
+				failures = append(failures, fmt.Errorf("credential %d: %w", i+1, err))
+			}
+		}
+		warnings = append(warnings, "per-key catalogs recorded; a shared scalar offer cannot represent a multi-key route")
+		return nil, warnings, errors.Join(failures...)
+	}
+	return fetchSingleSupplierCatalog(ctx, channel)
+}
+
+func fetchSingleSupplierCatalog(ctx context.Context, channel *model.Channel) ([]model.UpstreamModelOffer, []string, error) {
 	baseURL, err := url.Parse(strings.TrimSpace(channel.GetBaseURL()))
 	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
 		return nil, nil, errors.New("channel has no valid upstream base URL")
@@ -204,10 +256,18 @@ func fetchPricingOffersForChannel(ctx context.Context, channel *model.Channel) (
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, fmt.Errorf("upstream pricing returned %s", resp.Status)
 	}
-	var payload upstreamPricingResponse
-	if err := common.DecodeJson(io.LimitReader(resp.Body, pricingOfferSyncResponseLimit), &payload); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, pricingOfferSyncResponseLimit+1))
+	if err != nil {
 		return nil, nil, err
 	}
+	if len(raw) > pricingOfferSyncResponseLimit {
+		return nil, nil, errors.New("upstream catalog exceeds size limit")
+	}
+	var payload upstreamPricingResponse
+	if err := common.Unmarshal(raw, &payload); err != nil {
+		return nil, nil, err
+	}
+
 	if !payload.Success {
 		if payload.Message == "" {
 			payload.Message = "upstream pricing request failed"
@@ -215,41 +275,62 @@ func fetchPricingOffersForChannel(ctx context.Context, channel *model.Channel) (
 		return nil, nil, errors.New(payload.Message)
 	}
 
+	if payload.Data == nil {
+		return nil, nil, errors.New("upstream response lacks a model catalog")
+	}
+	now := common.GetTimestamp()
+	ttl := pricingOfferTTLSeconds()
+	if err := model.PutSupplierCatalog(channel.Id, supplierKeyRef(key), now+ttl, json.RawMessage(raw)); err != nil {
+		return nil, nil, err
+	}
+	if payload.Currency != "" && !strings.EqualFold(strings.TrimSpace(payload.Currency), "USD") {
+		return nil, []string{"supplier currency requires evidenced conversion to USD"}, nil
+	}
 	allowedModels := make(map[string]struct{})
 	for _, name := range strings.Split(channel.Models, ",") {
 		if name = strings.TrimSpace(name); name != "" {
 			allowedModels[name] = struct{}{}
 		}
 	}
-	modelMapping := make(map[string]string)
+	var modelMapping model.ChannelModelMapping
 	if raw := strings.TrimSpace(channel.GetModelMapping()); raw != "" {
 		if err := common.UnmarshalJsonStr(raw, &modelMapping); err != nil {
 			return nil, nil, fmt.Errorf("invalid channel model mapping: %w", err)
 		}
 	}
-	publicByUpstream := make(map[string]string, len(modelMapping))
-	for publicName, upstreamName := range modelMapping {
-		if _, exists := publicByUpstream[upstreamName]; !exists {
-			publicByUpstream[upstreamName] = publicName
+	publicByUpstream := make(map[string][]string, len(modelMapping))
+	warnings := make([]string, 0)
+	publicNames := allowedModels
+	if len(allowedModels) == 0 {
+		publicNames = make(map[string]struct{}, len(modelMapping))
+		for name := range modelMapping {
+			publicNames[name] = struct{}{}
 		}
 	}
-
-	policy := pricingGroupRatioPolicy()
-	now := common.GetTimestamp()
-	ttl := pricingOfferTTLSeconds()
-	offers := make([]model.UpstreamModelOffer, 0, len(payload.Data))
-	warnings := make([]string, 0)
-	for i := range payload.Data {
-		item := payload.Data[i]
-		publicModel := item.ModelName
-		if mapped := publicByUpstream[item.ModelName]; mapped != "" {
-			publicModel = mapped
-		}
-		_, upstreamAllowed := allowedModels[item.ModelName]
-		_, publicAllowed := allowedModels[publicModel]
-		if len(allowedModels) > 0 && !upstreamAllowed && !publicAllowed {
+	for publicName := range publicNames {
+		upstream, _, err := modelMapping.Resolve(publicName)
+		if err != nil {
+			warnings = append(warnings, publicName+": "+err.Error())
 			continue
 		}
+		publicByUpstream[upstream] = append(publicByUpstream[upstream], publicName)
+	}
+	sort.Strings(warnings)
+	policy := pricingGroupRatioPolicy()
+	offers := make([]model.UpstreamModelOffer, 0, len(payload.Data))
+	for i := range payload.Data {
+		item := payload.Data[i]
+		names := publicByUpstream[item.ModelName]
+		if len(allowedModels) == 0 && len(names) == 0 {
+			// Unlisted upstream IDs are candidates only when the relay would use that ID.
+			if target, _, err := modelMapping.Resolve(item.ModelName); err == nil && target == item.ModelName {
+				names = []string{item.ModelName}
+			}
+		}
+		if len(names) == 0 {
+			continue
+		}
+		sort.Strings(names)
 		groupRatio, warningsForModel := resolveUpstreamGroupRatio(&payload, item, policy)
 		if len(warningsForModel) > 0 {
 			warnings = append(warnings, warningsForModel...)
@@ -266,13 +347,15 @@ func fetchPricingOffersForChannel(ctx context.Context, channel *model.Channel) (
 			version = payload.PricingVersion
 		}
 		ratio := groupRatio.Ratio
-		offers = append(offers, model.UpstreamModelOffer{
-			ChannelID: channel.Id, UpstreamModel: item.ModelName, PublicModel: publicModel,
-			InputCost: inputCost, OutputCost: outputCost, CacheReadCost: cacheReadCost,
-			UpstreamGroupRatio: &ratio, UpstreamGroup: groupRatio.Group, Currency: "USD", SourceType: "new-api-pricing",
-			SourceURL: pricingURL.String(), SourceVersion: version, SuccessRateBPS: 10000,
-			CollectedAt: now, ExpiresAt: now + ttl, Enabled: true,
-		})
+		for _, publicModel := range names {
+			offers = append(offers, model.UpstreamModelOffer{
+				ChannelID: channel.Id, UpstreamModel: item.ModelName, PublicModel: publicModel,
+				InputCost: inputCost, OutputCost: outputCost, CacheReadCost: cacheReadCost,
+				UpstreamGroupRatio: &ratio, UpstreamGroup: groupRatio.Group, Currency: "USD", SourceType: "new-api-pricing",
+				SourceURL: pricingURL.String(), SourceVersion: version, SuccessRateBPS: 10000,
+				CollectedAt: now, ExpiresAt: now + ttl, Enabled: true,
+			})
+		}
 	}
 	return offers, warnings, nil
 }
@@ -448,33 +531,30 @@ func trimFloat(value float64) string {
 	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
-// pricingOfferTTLSeconds is the lifetime of a collected offer. It must be at
-// least as long as the sync interval, otherwise the inventory is empty and
-// every policy lands in the risk list between two successful syncs.
+const defaultPricingSyncMinutes = 8 * 60
+
+func pricingSyncMinutes() int {
+	return max(15, common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", defaultPricingSyncMinutes))
+}
+
+// Allow a slow refresh to complete, but never renew a baseline on a failed fetch.
 func pricingOfferTTLSeconds() int64 {
-	minutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", 120)
-	if minutes < 15 {
-		minutes = 15
-	}
-	return int64(minutes) * 60
+	minutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", pricingSyncMinutes()+60)
+	return int64(max(15, minutes)) * 60
+}
+
+// Apply a shorter current freshness policy to observations from older releases.
+// Lengthening the interval cannot extend a previously stored expiry.
+func supplierCatalogExpiry(row *model.SupplierCatalog) int64 {
+	return min(row.ExpiresAt, row.ObservedAt+pricingOfferTTLSeconds())
 }
 
 var pricingOfferTTLWarningOnce sync.Once
 
 func warnPricingOfferTTL(ctx context.Context) {
 	pricingOfferTTLWarningOnce.Do(func() {
-		ttlMinutes := common.GetEnvOrDefault("PRICING_OFFER_TTL_MINUTES", 120)
-		intervalMinutes := common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", 60)
-		if intervalMinutes < 15 {
-			intervalMinutes = 15
-		}
-		if ttlMinutes < intervalMinutes {
-			logger.LogWarn(ctx, fmt.Sprintf(
-				"PRICING_OFFER_TTL_MINUTES=%d is shorter than PRICING_OFFER_SYNC_INTERVAL_MINUTES=%d; offers will expire before the next sync, leaving the cost inventory empty and every policy in the risk list",
-				ttlMinutes, intervalMinutes))
-		}
-		if ttlMinutes < 15 {
-			logger.LogWarn(ctx, "PRICING_OFFER_TTL_MINUTES below 15 is clamped to 15")
+		if pricingOfferTTLSeconds() < int64(pricingSyncMinutes())*60 {
+			logger.LogWarn(ctx, "pricing offer TTL is shorter than the sync interval; costs can expire before the next scheduled refresh")
 		}
 	})
 }
@@ -486,33 +566,22 @@ func (pricingOfferSyncHandler) Enabled() bool {
 	return strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true")
 }
 func (pricingOfferSyncHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("PRICING_OFFER_SYNC_INTERVAL_MINUTES", 60)
-	if minutes < 15 {
-		minutes = 15
-	}
-	return time.Duration(minutes) * time.Minute
+	return time.Duration(pricingSyncMinutes()) * time.Minute
 }
 func (pricingOfferSyncHandler) NewPayload() any { return map[string]any{"scheduled": true} }
 func (pricingOfferSyncHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	result, err := RunPricingOfferSync(ctx, nil, "scheduled")
+	state, message := model.SystemTaskStatusSucceeded, ""
 	if err != nil {
-		if result.AutoPublish != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("pricing auto-publish failed: %s", err.Error()))
-			if finishErr := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, result, err.Error()); finishErr != nil {
-				logSystemTaskLockError(ctx, task, finishErr)
-			}
-			return
-		}
-		failSystemTask(task, runnerID, err)
-		return
+		state, message = model.SystemTaskStatusFailed, err.Error()
 	}
-	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, ""); err != nil {
+	if err := model.FinishSystemTask(task.TaskID, runnerID, state, result, message); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 	}
 }
 
 // RunPricingOfferSync is the single entry point for both the manual button and
-// the scheduled task: collect, recalculate, optionally auto-publish, then
+// the scheduled task: collect, recalculate reviewable proposals, then
 // persist the run so the console can show the last result after a refresh.
 func RunPricingOfferSync(ctx context.Context, channelIDs []int, trigger string) (PricingOfferSyncResult, error) {
 	startedAt := common.GetTimestamp()
@@ -520,6 +589,15 @@ func RunPricingOfferSync(ctx context.Context, channelIDs []int, trigger string) 
 	result.Trigger = trigger
 	if err == nil {
 		err = CompletePricingOfferSync(ctx, &result)
+		var failed []string
+		for _, ch := range result.Channels {
+			if ch.Error != "" {
+				failed = append(failed, strconv.Itoa(ch.ChannelID))
+			}
+		}
+		if len(failed) > 0 {
+			err = errors.Join(err, fmt.Errorf("pricing refresh failed for channels %s", strings.Join(failed, ", ")))
+		}
 	}
 	recordPricingSyncRun(ctx, trigger, startedAt, &result, err)
 	return result, err
@@ -531,7 +609,7 @@ func recordPricingSyncRun(ctx context.Context, trigger string, startedAt int64, 
 	if syncErr != nil {
 		status = "failed"
 		message = syncErr.Error()
-		if result.Imported > 0 || result.Kept > 0 {
+		if result.Catalogs > 0 {
 			status = "partial"
 		}
 	}
@@ -552,38 +630,33 @@ func recordPricingSyncRun(ctx context.Context, trigger string, startedAt int64, 
 
 // CompletePricingOfferSync recalculates proposals after a successful import.
 // Both the manual button and the scheduled task go through this function so the
-// same payload always produces the same outcome. Selling prices change only
-// when PRICING_AUTO_PUBLISH=true; the separate pricing_recalculate task stays
-// proposal-only.
+// sync and recalculation only produce reviewable proposals.
 func CompletePricingOfferSync(ctx context.Context, result *PricingOfferSyncResult) error {
-	created, ids, err := recalculatePricingProposals(ctx)
+	created, _, err := recalculatePricingProposals(ctx)
 	if err != nil {
 		return err
 	}
 	result.CreatedProposals = created
-	// One successful collection = one verified look at the offer inventory.
-	// Policies whose model vanished everywhere accumulate misses here and are
-	// auto-disabled after PRICING_OFFER_MISSING_DISABLE_CHECKS sweeps.
 	result.OfferVerification = VerifyMissingOffers(ctx)
 	if result.OfferVerification.Error != "" {
-		logger.LogWarn(ctx, "pricing: missing-offer verification failed: "+result.OfferVerification.Error)
+		return errors.New(result.OfferVerification.Error)
 	}
-	if !pricingAutoPublishEnabled() {
-		return nil
-	}
-	stats := AutoPublishEligibleProposals(ctx, ids)
-	result.AutoPublish = &stats
-	if stats.Error != "" {
-		return errors.New(stats.Error)
-	}
+	// A catalog refresh can create proposals. A partial refresh or a provider
+	// outage must never disable an OB policy or publish a price.
 	return nil
 }
 
 func init() { RegisterSystemTaskHandler(pricingOfferSyncHandler{}) }
 
 func normalizedUpstreamTokenCosts(item upstreamPriceItem) (float64, float64, float64, error) {
+	if item.Currency != "" && !strings.EqualFold(strings.TrimSpace(item.Currency), "USD") {
+		return 0, 0, 0, errors.New("supplier currency requires evidenced conversion to USD")
+	}
 	if item.QuotaType == 1 {
 		return 0, 0, 0, errors.New("fixed-price model is not token-priced")
+	}
+	if item.QuotaType != 0 {
+		return 0, 0, 0, errors.New("unknown supplier billing mode")
 	}
 	if item.BillingMode == billing_setting.BillingModeTieredExpr {
 		if strings.TrimSpace(item.BillingExpr) == "" {

@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -108,7 +109,16 @@ func TestPricingGroupRatioPolicyDefaultsToMedian(t *testing.T) {
 
 func TestPricingOfferTTLConfig(t *testing.T) {
 	t.Setenv("PRICING_OFFER_TTL_MINUTES", "")
-	assert.Equal(t, int64(120*60), pricingOfferTTLSeconds())
+	t.Setenv("PRICING_OFFER_SYNC_INTERVAL_MINUTES", "")
+	assert.Equal(t, 8*time.Hour, (pricingOfferSyncHandler{}).Interval())
+	assert.Equal(t, int64(9*3600), pricingOfferTTLSeconds())
+	now := common.GetTimestamp()
+	old := model.SupplierCatalog{ObservedAt: now - 10*3600, ExpiresAt: now + 16*3600}
+	assert.Less(t, supplierCatalogExpiry(&old), now)
+	t.Setenv("PRICING_OFFER_SYNC_INTERVAL_MINUTES", "1440")
+	assert.Equal(t, int64(25*3600), pricingOfferTTLSeconds())
+	old.ExpiresAt = now - 1
+	assert.Equal(t, old.ExpiresAt, supplierCatalogExpiry(&old))
 
 	t.Setenv("PRICING_OFFER_TTL_MINUTES", "840")
 	assert.Equal(t, int64(840*60), pricingOfferTTLSeconds(), "two syncs a day need a TTL longer than the interval")

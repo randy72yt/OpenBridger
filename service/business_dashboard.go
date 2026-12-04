@@ -1,9 +1,11 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,7 +17,9 @@ import (
 
 const (
 	MaxBusinessDashboardRangeSeconds int64 = 366 * 86400
-	maxDirectDailyLogScan            int64 = 100000
+	// Use all three fields so a real API key named 模型测试 still counts.
+	channelTestLogSQL = "token_id = 0 AND token_name = '" + model.ChannelTestLogLabel + "' AND content = '" + model.ChannelTestLogLabel + "'"
+	customerQuotaSQL  = "COALESCE(SUM(CASE WHEN " + channelTestLogSQL + " THEN 0 ELSE quota END), 0)"
 )
 
 type BusinessDashboardRates struct {
@@ -29,6 +33,7 @@ type BusinessDashboardSummary struct {
 	CashRevenueUSD          float64  `json:"cash_revenue_usd"`
 	TopUpRevenueUSD         float64  `json:"topup_revenue_usd"`
 	SubscriptionRevenueUSD  float64  `json:"subscription_revenue_usd"`
+	UnverifiedCashOrders    int64    `json:"unverified_cash_orders"`
 	PaidOrderCount          int64    `json:"paid_order_count"`
 	PayingUsers             int64    `json:"paying_users"`
 	ARPPUUSD                float64  `json:"arppu_usd"`
@@ -41,6 +46,7 @@ type BusinessDashboardSummary struct {
 	EstimatedGrossProfitUSD float64  `json:"estimated_gross_profit_usd"`
 	EstimatedGrossMarginPct *float64 `json:"estimated_gross_margin_pct"`
 	CostCoveragePct         float64  `json:"cost_coverage_pct"`
+	ChannelTestRequests     int64    `json:"channel_test_requests"`
 	TotalRequests           int64    `json:"total_requests"`
 	TotalTokens             int64    `json:"total_tokens"`
 	TotalUsers              int64    `json:"total_users"`
@@ -51,14 +57,16 @@ type BusinessDashboardSummary struct {
 }
 
 type BusinessDailyPoint struct {
-	Date             string  `json:"date"`
-	Timestamp        int64   `json:"timestamp"`
-	CashRevenueUSD   float64 `json:"cash_revenue_usd"`
-	RedemptionUSD    float64 `json:"redemption_usd"`
-	ConsumptionUSD   float64 `json:"consumption_usd"`
-	EstimatedCostUSD float64 `json:"estimated_cost_usd"`
-	NewUsers         int64   `json:"new_users"`
-	PaidOrders       int64   `json:"paid_orders"`
+	Date                 string  `json:"date"`
+	Timestamp            int64   `json:"timestamp"`
+	CashRevenueUSD       float64 `json:"cash_revenue_usd"`
+	RedemptionUSD        float64 `json:"redemption_usd"`
+	ConsumptionUSD       float64 `json:"consumption_usd"`
+	EstimatedCostUSD     float64 `json:"estimated_cost_usd"`
+	HasCostEstimate      bool    `json:"has_cost_estimate"`
+	NewUsers             int64   `json:"new_users"`
+	UnverifiedCashOrders int64   `json:"unverified_cash_orders"`
+	PaidOrders           int64   `json:"paid_orders"`
 }
 
 type PaymentChannelStat struct {
@@ -235,17 +243,14 @@ func ComputeBusinessDashboard(
 	}
 
 	// 3. Cash Top-Ups + Cash Subscriptions + Redemptions
-	var topUpRows []struct {
-		UserID          int     `gorm:"column:user_id"`
-		Amount          int64   `gorm:"column:amount"`
-		Money           float64 `gorm:"column:money"`
-		CreditQuota     int64   `gorm:"column:credit_quota"`
-		PaymentMethod   string  `gorm:"column:payment_method"`
-		PaymentProvider string  `gorm:"column:payment_provider"`
-		CompleteTime    int64   `gorm:"column:complete_time"`
-	}
+	var topUpRows []model.TopUp
+	// Subscription checkout also writes a TopUp with the same trade number.
+	// Use the subscription order for both external and wallet-funded purchases.
+	subscriptionTrades := db.Model(&model.SubscriptionOrder{}).Select("trade_no").
+		Where("trade_no IS NOT NULL AND trade_no <> ''")
 	if err := db.Model(&model.TopUp{}).
-		Select("user_id, amount, money, credit_quota, payment_method, payment_provider, complete_time").
+		Where("trade_no IS NULL OR trade_no NOT IN (?)", subscriptionTrades).
+		Select("user_id, paid_receipt, payment_method, payment_provider, complete_time").
 		Where("status = ? AND complete_time >= ? AND complete_time <= ?", common.TopUpStatusSuccess, startTimestamp, endTimestamp).
 		Find(&topUpRows).Error; err != nil {
 		return nil, err
@@ -282,176 +287,61 @@ func ComputeBusinessDashboard(
 		stat.RevenueUSD += usd
 	}
 
-	var topUpRevenueUSD float64
-	var paidOrderCount int64
-	for _, row := range topUpRows {
-		provider := strings.ToLower(strings.TrimSpace(row.PaymentProvider))
-		method := strings.ToLower(strings.TrimSpace(row.PaymentMethod))
-		effectiveProvider := provider
-		if effectiveProvider == "" {
-			effectiveProvider = method
-		}
-
-		var usd float64
-		origCurrency := "USD"
-		origAmount := row.Money
-
-		switch effectiveProvider {
-		case model.PaymentProviderStripe:
-			usd = row.Money
-			origCurrency = "USD"
-			origAmount = row.Money
-		case model.PaymentProviderCreem:
-			if row.CreditQuota > 0 {
-				usd = float64(row.CreditQuota) / quotaPerUnit
-			} else {
-				usd = float64(row.Amount) / quotaPerUnit
-			}
-			origCurrency = "USD"
-			if origAmount <= 0 {
-				origAmount = usd
-			}
-		case model.PaymentProviderWaffo, model.PaymentProviderWaffoPancake:
-			if row.Amount > 0 {
-				usd = float64(row.Amount)
-			} else if row.CreditQuota > 0 {
-				usd = float64(row.CreditQuota) / quotaPerUnit
-			} else {
-				usd = row.Money
-			}
-			origCurrency = "USD"
-			if origAmount <= 0 {
-				origAmount = usd
-			}
-		case model.PaymentProviderEpay, "alipay", "wxpay":
-			origCurrency = "CNY"
-			if row.Money > 0 {
-				origAmount = row.Money
-				usd = row.Money / priceRatio
-			} else if row.Amount > 0 {
-				usd = float64(row.Amount)
-				origAmount = usd * priceRatio
-			}
-		default:
-			if method == "alipay" || method == "wxpay" {
-				origCurrency = "CNY"
-				if row.Money > 0 {
-					origAmount = row.Money
-					usd = row.Money / priceRatio
-				} else {
-					usd = float64(row.Amount)
-					origAmount = usd * priceRatio
-				}
-			} else {
-				origCurrency = "USD"
-				if row.Money > 0 {
-					usd = row.Money
-					origAmount = row.Money
-				} else if row.CreditQuota > 0 {
-					usd = float64(row.CreditQuota) / quotaPerUnit
-					origAmount = usd
-				} else {
-					usd = float64(row.Amount)
-					origAmount = usd
-				}
-			}
-		}
-
-		if usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
-			usd = 0
-		}
-		topUpRevenueUSD += usd
+	var topUpRevenueUSD, subscriptionRevenueUSD float64
+	var paidOrderCount, unverifiedCashOrders int64
+	addReceipt := func(orderType, provider, method string, userID int, ts int64, receipt *model.PaymentReceipt) float64 {
+		pt := ensureDay(ts)
 		paidOrderCount++
-		if row.UserID > 0 {
-			payingUserSet[row.UserID] = struct{}{}
-		}
-		addPaymentChannelOrder("topup", effectiveProvider, method, origCurrency, origAmount, usd)
-		if pt := ensureDay(row.CompleteTime); pt != nil {
-			pt.CashRevenueUSD += usd
+		if pt != nil {
 			pt.PaidOrders++
 		}
+		var usd, original float64
+		if receipt != nil {
+			original, _ = strconv.ParseFloat(receipt.Amount, 64)
+			switch receipt.Currency {
+			case "USD":
+				usd = original
+			case "CNY":
+				if rates.USDExchangeRate > 0 {
+					usd = original / rates.USDExchangeRate
+				}
+			}
+		}
+		if usd <= 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
+			unverifiedCashOrders++
+			if pt != nil {
+				pt.UnverifiedCashOrders++
+			}
+			return 0
+		}
+		if userID > 0 {
+			payingUserSet[userID] = struct{}{}
+		}
+		addPaymentChannelOrder(orderType, provider, method, receipt.Currency, original, usd)
+		if pt != nil {
+			pt.CashRevenueUSD += usd
+		}
+		return usd
 	}
-
-	// Cash Subscription Orders (exclude balance-paid subscriptions to avoid double-counting wallet deposits)
-	var subOrders []struct {
-		UserID          int     `gorm:"column:user_id"`
-		PlanID          int     `gorm:"column:plan_id"`
-		Money           float64 `gorm:"column:money"`
-		PaymentMethod   string  `gorm:"column:payment_method"`
-		PaymentProvider string  `gorm:"column:payment_provider"`
-		CompleteTime    int64   `gorm:"column:complete_time"`
+	for _, row := range topUpRows {
+		if row.PaymentProvider == model.PaymentProviderBalance || row.PaymentMethod == model.PaymentMethodBalance {
+			continue
+		}
+		topUpRevenueUSD += addReceipt("topup", row.PaymentProvider, row.PaymentMethod, row.UserId, row.CompleteTime, row.PaidReceipt)
 	}
+	var subOrders []model.SubscriptionOrder
 	if err := db.Model(&model.SubscriptionOrder{}).
-		Select("user_id, plan_id, money, payment_method, payment_provider, complete_time").
+		Select("user_id, trade_no, payment_method, payment_provider, status, complete_time, provider_payload, paid_receipt").
 		Where("status = ? AND complete_time >= ? AND complete_time <= ?", common.TopUpStatusSuccess, startTimestamp, endTimestamp).
 		Find(&subOrders).Error; err != nil {
 		return nil, err
 	}
-
-	planCurrencyByID := make(map[int]string)
-	if len(subOrders) > 0 {
-		planIDs := make([]int, 0, len(subOrders))
-		seenPlan := make(map[int]struct{})
-		for _, ord := range subOrders {
-			if ord.PlanID > 0 {
-				if _, ok := seenPlan[ord.PlanID]; !ok {
-					seenPlan[ord.PlanID] = struct{}{}
-					planIDs = append(planIDs, ord.PlanID)
-				}
-			}
-		}
-		if len(planIDs) > 0 {
-			var plans []struct {
-				ID       int    `gorm:"column:id"`
-				Currency string `gorm:"column:currency"`
-			}
-			if err := db.Model(&model.SubscriptionPlan{}).
-				Select("id, currency").
-				Where("id IN ?", planIDs).
-				Find(&plans).Error; err != nil {
-				return nil, err
-			}
-			for _, pl := range plans {
-				planCurrencyByID[pl.ID] = model.NormalizePlanCurrency(pl.Currency)
-			}
-		}
-	}
-
-	var subscriptionRevenueUSD float64
-	for _, ord := range subOrders {
-		provider := strings.ToLower(strings.TrimSpace(ord.PaymentProvider))
-		method := strings.ToLower(strings.TrimSpace(ord.PaymentMethod))
-		if provider == model.PaymentProviderBalance || method == model.PaymentMethodBalance {
+	for i := range subOrders {
+		order := &subOrders[i]
+		if order.PaymentProvider == model.PaymentProviderBalance || order.PaymentMethod == model.PaymentMethodBalance {
 			continue
 		}
-		effectiveProvider := provider
-		if effectiveProvider == "" {
-			effectiveProvider = method
-		}
-
-		planCurrency := planCurrencyByID[ord.PlanID]
-		isCNY := planCurrency == "CNY" || effectiveProvider == model.PaymentProviderEpay || method == "alipay" || method == "wxpay"
-		origCurrency := "USD"
-		origAmount := ord.Money
-		usd := ord.Money
-		if isCNY {
-			origCurrency = "CNY"
-			usd = ord.Money / priceRatio
-		}
-		if usd < 0 || math.IsNaN(usd) || math.IsInf(usd, 0) {
-			usd = 0
-		}
-
-		subscriptionRevenueUSD += usd
-		paidOrderCount++
-		if ord.UserID > 0 {
-			payingUserSet[ord.UserID] = struct{}{}
-		}
-		addPaymentChannelOrder("subscription", effectiveProvider, method, origCurrency, origAmount, usd)
-		if pt := ensureDay(ord.CompleteTime); pt != nil {
-			pt.CashRevenueUSD += usd
-			pt.PaidOrders++
-		}
+		subscriptionRevenueUSD += addReceipt("subscription", order.PaymentProvider, order.PaymentMethod, order.UserId, order.CompleteTime, subscriptionOrderReceipt(order))
 	}
 
 	// Redemptions (separate promo/voucher bucket, not mixed into cash revenue)
@@ -498,24 +388,43 @@ func ComputeBusinessDashboard(
 	offerMapKey := func(channelID int, modelName string) string {
 		return fmt.Sprintf("%d\x00%s", channelID, strings.ToLower(strings.TrimSpace(modelName)))
 	}
+	seenOffers := make(map[string]bool, len(activeOffers))
 	for i := range activeOffers {
 		offer := &activeOffers[i]
-		if offer.InputCost < 0 || offer.OutputCost < 0 ||
-			(offer.InputCost == 0 && offer.OutputCost == 0) {
+		key := offerMapKey(offer.ChannelID, offer.PublicModel)
+		if seenOffers[key] {
 			continue
 		}
-		key := offerMapKey(offer.ChannelID, offer.PublicModel)
-		if _, exists := offerUnitCostMap[key]; exists {
+		seenOffers[key] = true
+		if offer.ExpiresAt <= nowTs {
+			continue
+		}
+		if offer.SourceType == "new-api-pricing" {
+			verified, err := currentOfferWithDB(db, offer.PublicModel, offer.ChannelID, nowTs)
+			if errors.Is(err, ErrPricingCostInvalid) || errors.Is(err, ErrPricingOfferMissing) || errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			offer = verified
+		}
+		// This dashboard projects only input and output tokens. A tiered
+		// rate card needs per-request pricing before it can contribute.
+		if offer.ExpiresAt <= nowTs || offer.SourceType == "new-api-verified-complex" || offer.InputCost <= 0 || offer.OutputCost <= 0 {
 			continue
 		}
 		mult, _, usable := costMultiplierForOffer(offer, calibrations, nowTs)
 		if !usable || mult <= 0 {
-			mult = 1.0
+			continue
 		}
 		currencyDivisor := 1.0
-		if strings.EqualFold(strings.TrimSpace(offer.Currency), "CNY") ||
-			strings.EqualFold(strings.TrimSpace(offer.Currency), "RMB") {
+		switch strings.ToUpper(strings.TrimSpace(offer.Currency)) {
+		case "CNY", "RMB":
 			currencyDivisor = usdExchangeRate
+		case "USD":
+		default:
+			continue
 		}
 		offerUnitCostMap[key] = resolvedOfferUnitCost{
 			inputUSDPerMillion:  (offer.InputCost * mult) / currencyDivisor,
@@ -527,8 +436,8 @@ func ComputeBusinessDashboard(
 	var activeLogUsers int64
 	if err := logDB.Model(&model.Log{}).
 		Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
-		Distinct("user_id").
-		Count(&activeLogUsers).Error; err != nil {
+		Select("COUNT(DISTINCT CASE WHEN " + channelTestLogSQL + " THEN NULL ELSE user_id END)").
+		Scan(&activeLogUsers).Error; err != nil {
 		return nil, err
 	}
 
@@ -536,12 +445,13 @@ func ComputeBusinessDashboard(
 		ChannelID        int    `gorm:"column:channel_id"`
 		ModelName        string `gorm:"column:model_name"`
 		Requests         int64  `gorm:"column:requests"`
+		ChannelTests     int64  `gorm:"column:channel_tests"`
 		Quota            int64  `gorm:"column:quota"`
 		PromptTokens     int64  `gorm:"column:prompt_tokens"`
 		CompletionTokens int64  `gorm:"column:completion_tokens"`
 	}
 	if err := logDB.Model(&model.Log{}).
-		Select("channel_id, model_name, COUNT(*) AS requests, COALESCE(SUM(quota), 0) AS quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens").
+		Select("channel_id, model_name, COUNT(*) AS requests, SUM(CASE WHEN "+channelTestLogSQL+" THEN 1 ELSE 0 END) AS channel_tests, "+customerQuotaSQL+" AS quota, COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, COALESCE(SUM(completion_tokens), 0) AS completion_tokens").
 		Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
 		Group("channel_id, model_name").
 		Scan(&logGroupRows).Error; err != nil {
@@ -550,6 +460,7 @@ func ComputeBusinessDashboard(
 
 	var (
 		totalRequests          int64
+		totalChannelTests      int64
 		totalTokens            int64
 		totalConsumptionUSD    float64
 		costedConsumptionUSD   float64
@@ -563,6 +474,7 @@ func ComputeBusinessDashboard(
 
 	for _, row := range logGroupRows {
 		totalRequests += row.Requests
+		totalChannelTests += row.ChannelTests
 		totalTokens += row.PromptTokens + row.CompletionTokens
 		consUSD := float64(row.Quota) / quotaPerUnit
 		totalConsumptionUSD += consUSD
@@ -626,14 +538,16 @@ func ComputeBusinessDashboard(
 		ModelName string `gorm:"column:model_name"`
 		Quota     int64  `gorm:"column:quota"`
 	}
-	if err := db.Model(&model.QuotaData{}).
-		Select("created_at, channel_id, model_name, COALESCE(SUM(quota), 0) AS quota").
-		Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
-		Group("created_at, channel_id, model_name").
-		Scan(&quotaHourlyRows).Error; err != nil {
-		return nil, err
-	}
+	if totalChannelTests == 0 {
+		if err := db.Model(&model.QuotaData{}).
+			Select("created_at, channel_id, model_name, COALESCE(SUM(quota), 0) AS quota").
+			Where("created_at >= ? AND created_at <= ?", startTimestamp, endTimestamp).
+			Group("created_at, channel_id, model_name").
+			Scan(&quotaHourlyRows).Error; err != nil {
+			return nil, err
+		}
 
+	}
 	if len(quotaHourlyRows) > 0 {
 		for _, qRow := range quotaHourlyRows {
 			pt := ensureDay(qRow.CreatedAt)
@@ -644,10 +558,11 @@ func ComputeBusinessDashboard(
 			pt.ConsumptionUSD += consUSD
 			sliceKey := offerMapKey(qRow.ChannelID, qRow.ModelName)
 			if ratio, ok := costPerDollarBySlice[sliceKey]; ok {
+				pt.HasCostEstimate = true
 				pt.EstimatedCostUSD += consUSD * ratio
 			}
 		}
-	} else if totalRequests > 0 && totalRequests <= maxDirectDailyLogScan {
+	} else if totalRequests > 0 {
 		var rawLogs []struct {
 			CreatedAt        int64  `gorm:"column:created_at"`
 			ChannelID        int    `gorm:"column:channel_id"`
@@ -656,20 +571,25 @@ func ComputeBusinessDashboard(
 			PromptTokens     int64  `gorm:"column:prompt_tokens"`
 			CompletionTokens int64  `gorm:"column:completion_tokens"`
 		}
+		// Hourly quota rows combine paid usage and test quotes. Read both
+		// amounts and tokens from the same log rows for these UTC days.
+		const dayBucket = "(created_at - (created_at % 86400))"
 		if err := logDB.Model(&model.Log{}).
-			Select("created_at, channel_id, model_name, quota, prompt_tokens, completion_tokens").
+			Select(dayBucket+" AS created_at, channel_id, model_name, "+customerQuotaSQL+" AS quota, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens").
 			Where("type = ? AND created_at >= ? AND created_at <= ?", model.LogTypeConsume, startTimestamp, endTimestamp).
-			Find(&rawLogs).Error; err == nil {
-			for _, rl := range rawLogs {
-				pt := ensureDay(rl.CreatedAt)
-				if pt == nil {
-					continue
-				}
-				pt.ConsumptionUSD += float64(rl.Quota) / quotaPerUnit
-				if unitCost, ok := offerUnitCostMap[offerMapKey(rl.ChannelID, rl.ModelName)]; ok {
-					pt.EstimatedCostUSD += (float64(rl.PromptTokens)*unitCost.inputUSDPerMillion +
-						float64(rl.CompletionTokens)*unitCost.outputUSDPerMillion) / 1e6
-				}
+			Group(dayBucket + ", channel_id, model_name").Scan(&rawLogs).Error; err != nil {
+			return nil, err
+		}
+		for _, rl := range rawLogs {
+			pt := ensureDay(rl.CreatedAt)
+			if pt == nil {
+				continue
+			}
+			pt.ConsumptionUSD += float64(rl.Quota) / quotaPerUnit
+			if unitCost, ok := offerUnitCostMap[offerMapKey(rl.ChannelID, rl.ModelName)]; ok {
+				pt.HasCostEstimate = true
+				pt.EstimatedCostUSD += (float64(rl.PromptTokens)*unitCost.inputUSDPerMillion +
+					float64(rl.CompletionTokens)*unitCost.outputUSDPerMillion) / 1e6
 			}
 		}
 	}
@@ -722,6 +642,7 @@ func ComputeBusinessDashboard(
 		TopUpRevenueUSD:         roundMoney(topUpRevenueUSD),
 		SubscriptionRevenueUSD:  roundMoney(subscriptionRevenueUSD),
 		PaidOrderCount:          paidOrderCount,
+		UnverifiedCashOrders:    unverifiedCashOrders,
 		PayingUsers:             payingUsers,
 		ARPPUUSD:                roundMoney(arppu),
 		RedemptionUSD:           roundMoney(redemptionUSD),
@@ -734,6 +655,7 @@ func ComputeBusinessDashboard(
 		EstimatedGrossMarginPct: grossMarginPct,
 		CostCoveragePct:         costCoveragePct,
 		TotalRequests:           totalRequests,
+		ChannelTestRequests:     totalChannelTests,
 		TotalTokens:             totalTokens,
 		TotalUsers:              userSnapshot.TotalUsers,
 		NewUsers:                int64(len(newUserCreatedTimes)),

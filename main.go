@@ -298,6 +298,9 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	if err := service.LoadCostRoutes(os.Getenv("OB_COST_ROUTE_FILE")); err != nil {
+		return fmt.Errorf("load model cost routes: %w", err)
+	}
 
 	logger.SetupLogger()
 

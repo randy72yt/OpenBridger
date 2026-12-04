@@ -37,8 +37,12 @@ export function formatDuration(
   }
   if (unit === 'custom') {
     const seconds = plan?.custom_seconds || 0
-    if (seconds >= 86400) return `${Math.floor(seconds / 86400)} ${t('days')}`
-    if (seconds >= 3600) return `${Math.floor(seconds / 3600)} ${t('hours')}`
+    if (seconds >= 86400 && seconds % 86400 === 0) {
+      return `${Math.floor(seconds / 86400)} ${t('days')}`
+    }
+    if (seconds >= 3600 && seconds % 3600 === 0) {
+      return `${Math.floor(seconds / 3600)} ${t('hours')}`
+    }
     return `${seconds} ${t('seconds')}`
   }
   return `${value} ${unitLabels[unit] || unit}`
@@ -54,12 +58,47 @@ export function formatResetPeriod(
   if (period === 'monthly') return t('Monthly')
   if (period === 'custom') {
     const seconds = Number(plan?.quota_reset_custom_seconds || 0)
-    if (seconds >= 86400) return `${Math.floor(seconds / 86400)} ${t('days')}`
-    if (seconds >= 3600) return `${Math.floor(seconds / 3600)} ${t('hours')}`
-    if (seconds >= 60) return `${Math.floor(seconds / 60)} ${t('minutes')}`
+    if (seconds >= 86400 && seconds % 86400 === 0) {
+      return `${Math.floor(seconds / 86400)} ${t('days')}`
+    }
+    if (seconds >= 3600 && seconds % 3600 === 0) {
+      return `${Math.floor(seconds / 3600)} ${t('hours')}`
+    }
+    if (seconds >= 60 && seconds % 60 === 0) {
+      return `${Math.floor(seconds / 60)} ${t('minutes')}`
+    }
     return `${seconds} ${t('seconds')}`
   }
   return t('No Reset')
+}
+
+export function formatPlanPrice(plan: SubscriptionPlan): string {
+  const symbol = plan.currency?.toUpperCase() === 'CNY' ? '¥' : '$'
+  return `${symbol}${Number(plan.price_amount).toFixed(2)}`
+}
+
+export function formatPlanAllowance(
+  plan: SubscriptionPlan,
+  t: TFunction
+): string {
+  if (plan.total_amount === 0) return t('No plan quota cap')
+  const amount = plan.total_amount.toLocaleString()
+  return !plan.quota_reset_period || plan.quota_reset_period === 'never'
+    ? t('{{amount}} quota for the full term', { amount })
+    : t('{{amount}} quota per reset period', { amount })
+}
+
+export function formatPlanWalletFallback(
+  plan: SubscriptionPlan,
+  t: TFunction
+): string {
+  return plan.allow_wallet_overflow === false
+    ? t(
+        'This plan blocks wallet fallback when subscription quota is exhausted.'
+      )
+    : t(
+        'Wallet fallback requires Subscription First and all active plans to allow it.'
+      )
 }
 
 export function formatTimestamp(ts: number): string {

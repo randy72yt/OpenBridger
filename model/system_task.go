@@ -25,6 +25,7 @@ const (
 	SystemTaskTypePricingRecalculate = "pricing_recalculate"
 	SystemTaskTypePricingOfferSync   = "pricing_offer_sync"
 	SystemTaskTypePricingRetention   = "pricing_retention"
+	SystemTaskTypeSupplierLedger     = "supplier_ledger"
 	SystemTaskTypePricingCalibration = "pricing_calibration"
 )
 

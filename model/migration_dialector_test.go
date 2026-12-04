@@ -114,6 +114,30 @@ func TestMigrationSchemaStability(t *testing.T) {
 			recorder := &migrationSQLRecorder{}
 			db = db.Session(&gorm.Session{Logger: recorder})
 
+			if dialect == "sqlite" {
+				t.Run("decimal_pricing_restart", func(t *testing.T) {
+					const table = "migration_pricing_test"
+					type price struct {
+						Amount float64 `gorm:"type:decimal(20,8);not null"`
+					}
+					require.NoError(t, db.Exec("CREATE TABLE "+table+" (amount DECIMAL(12, 6) NOT NULL)").Error)
+					require.NoError(t, db.Table(table).Create(&price{Amount: 1.234567}).Error)
+					require.NoError(t, db.Table(table).AutoMigrate(&price{}))
+					var declared string
+					require.NoError(t, db.Raw("SELECT type FROM pragma_table_info(?) WHERE name = 'amount'", table).Scan(&declared).Error)
+					require.Equal(t, "decimal(20,8)", strings.ToLower(declared))
+					require.NoError(t, db.Exec("CREATE INDEX pricing_amount_audit ON "+table+" (amount)").Error)
+
+					recorder.reset()
+					require.NoError(t, db.Table(table).AutoMigrate(&price{}))
+					assert.Empty(t, recorder.schemaMutations())
+					assert.True(t, db.Migrator().HasIndex(table, "pricing_amount_audit"))
+					var saved price
+					require.NoError(t, db.Table(table).Take(&saved).Error)
+					assert.Equal(t, 1.234567, saved.Amount)
+				})
+			}
+
 			t.Run("identity_and_indexes", func(t *testing.T) {
 				const table = "migration_identity_test"
 				t.Cleanup(func() { _ = db.Migrator().DropTable(table) })

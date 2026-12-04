@@ -185,6 +185,7 @@ export interface UptimeGroupResult {
 // ============================================================================
 
 export interface BusinessDashboardSummary {
+  unverified_cash_orders?: number
   cash_revenue_usd: number
   topup_revenue_usd: number
   subscription_revenue_usd: number
@@ -200,6 +201,7 @@ export interface BusinessDashboardSummary {
   estimated_gross_profit_usd: number
   estimated_gross_margin_pct: number | null
   cost_coverage_pct: number
+  channel_test_requests?: number
   total_requests: number
   total_tokens: number
   total_users: number
@@ -212,9 +214,11 @@ export interface BusinessDashboardSummary {
 export interface BusinessDailyPoint {
   date: string
   timestamp: number
+  unverified_cash_orders?: number
   cash_revenue_usd: number
   redemption_usd: number
   consumption_usd: number
+  has_cost_estimate?: boolean
   estimated_cost_usd: number
   new_users: number
   paid_orders: number

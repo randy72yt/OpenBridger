@@ -18,6 +18,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChatResponseUsageEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, body         string
+		estimated          bool
+		prompt, completion int
+		evidence           map[string]any
+	}{
+		{"provider", `{"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}`, false, 9, 1,
+			map[string]any{"usage_present": true, "prompt_tokens": int64(9), "completion_tokens": int64(1), "total_tokens": int64(10)}},
+		{"provider output only", `{"usage":{"completion_tokens":5}}`, true, 9, 5,
+			map[string]any{"usage_present": true, "completion_tokens": int64(5), "prompt_estimated": true, "completion_estimated": false}},
+		{"missing usage", `{"choices":[]}`, true, 9, 0,
+			map[string]any{"usage_present": false, "prompt_estimated": true, "completion_estimated": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, resp, info := newResponsesChatTestContext(t, tc.body, false)
+			resp.Header.Set("Content-Type", "application/json")
+			info.SetEstimatePromptTokens(9)
+			u, err := OpenaiHandler(c, info, resp)
+			require.Nil(t, err)
+			require.NotNil(t, u)
+			assert.Equal(t, tc.prompt, u.PromptTokens)
+			assert.Equal(t, tc.completion, u.CompletionTokens)
+			assert.Equal(t, tc.estimated, common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens))
+			obs, ok := c.Get(string(constant.ContextKeyChatResponseUsage))
+			require.True(t, ok)
+			assert.Equal(t, tc.evidence, obs)
+		})
+	}
+}
+
 func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	operation_setting.SetToolPriceForTest("priced_fn", 5.0)

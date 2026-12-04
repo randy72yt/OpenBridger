@@ -86,7 +86,15 @@ func TestRechargeEpayCreditsRecordedQuota(t *testing.T) {
 	}
 	require.NoError(t, DB.Create(&topUp).Error)
 
-	_, err := RechargeEpay(topUp.TradeNo, "alipay", "127.0.0.1")
+	_, err := RechargeEpay(topUp.TradeNo, "alipay", "127.0.0.1", NewPaymentReceipt("8.80", "CNY"))
 	require.NoError(t, err)
+	assert.Equal(t, 694_444, getUserQuotaForPaymentGuardTest(t, user.Id))
+	stored := GetTopUpByTradeNo(topUp.TradeNo)
+	require.NotNil(t, stored)
+	require.NotNil(t, stored.PaidReceipt)
+	assert.Equal(t, PaymentReceipt{Amount: "8.8", Currency: "CNY"}, *stored.PaidReceipt)
+	duplicate, err := RechargeEpay(topUp.TradeNo, "alipay", "127.0.0.1", NewPaymentReceipt("8.80", "CNY"))
+	require.NoError(t, err)
+	assert.True(t, duplicate)
 	assert.Equal(t, 694_444, getUserQuotaForPaymentGuardTest(t, user.Id))
 }

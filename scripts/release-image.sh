@@ -107,6 +107,33 @@ remote_ssh() {
   ssh -o BatchMode=yes -o ConnectTimeout=20 "$REMOTE_HOST" "$@"
 }
 
+stage_image() {
+  local tag="$1" image_id="$2" existing load_command
+  [[ "$tag" =~ ^[0-9a-f]{9,40}$ && "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || die "无效的发布标识"
+  # Only fixed hex identifiers enter the remote shell. Serialize staging and
+  # cutovers so that another release cannot retag a rollback image mid-switch.
+  existing=$(remote_ssh "docker image ls --no-trunc --quiet openbridger:$tag") || die "无法检查远端镜像"
+  if [ "$existing" != "$image_id" ]; then
+    [ -z "$existing" ] || die "服务器同名标签指向不同镜像；保留现有镜像"
+    printf '传入 %s：docker load openbridger:%s\n' "$REMOTE_HOST" "$tag"
+    load_command="set -e
+exec 9>/srv/openbridger/.deploy.lock
+flock -n 9
+existing=\$(docker image ls --no-trunc --quiet openbridger:$tag)
+if [ -z \"\$existing\" ]; then
+  gunzip | docker load
+elif [ \"\$existing\" = '$image_id' ]; then
+  cat >/dev/null
+else
+  echo '服务器同名标签在传输前已变更' >&2; exit 1
+fi"
+    docker save "openbridger:$tag" | gzip | remote_ssh "$load_command" || die "镜像传输或加载失败"
+  fi
+  local received
+  received=$(remote_ssh "docker image inspect 'openbridger:$tag' --format '{{.Id}} {{.Os}}/{{.Architecture}}'") || die "无法验证远端镜像"
+  [[ "$received" == "$image_id linux/amd64" ]] || die "服务器镜像 ID 或平台与本地构建不符"
+}
+
 main() {
   local ref=""
   if [ "$#" -gt 1 ]; then
@@ -131,7 +158,7 @@ main() {
   command -v gzip >/dev/null 2>&1 || die "找不到 gzip。"
   command -v ssh >/dev/null 2>&1 || die "找不到 ssh。"
 
-  docker info >/dev/null 2>&1 || die "Docker daemon 未运行。打开 Docker Desktop 后再试。"
+  docker info --format '{{.OSType}}' >/dev/null || die "当前发布进程无法访问 Docker API，请按上方错误检查 Docker Desktop 状态或套接字访问权限。"
   docker buildx version >/dev/null 2>&1 || die "docker buildx 不可用。"
   if ! docker buildx ls 2>/dev/null | grep -q 'linux/amd64'; then
     die "docker buildx 未提供 linux/amd64。生产镜像必须是 linux/amd64，已中止。"
@@ -152,27 +179,22 @@ main() {
   printf '构建 openbridger:%s（platform linux/amd64）\n' "$tag"
   docker buildx build --platform linux/amd64 -f "$root/Dockerfile.dev" -t "openbridger:$tag" --load "$root"
 
-  local platform
+  local platform image_id
   platform=$(docker image inspect "openbridger:$tag" --format '{{.Os}}/{{.Architecture}}') \
     || die "无法检查本地镜像 openbridger:${tag} 的平台。未向服务器传输。"
   [ "$platform" = "linux/amd64" ] || die "本地镜像平台是 ${platform}，必须是 linux/amd64。未向服务器传输。"
-
+  image_id=$(docker image inspect "openbridger:$tag" --format '{{.Id}}') || die "无法检查本地镜像 ID"
+  [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || die "本地镜像 ID 无效"
   printf '再次检查 %s 磁盘（docker load 之前）\n' "$REMOTE_HOST"
   report=$(remote_ssh 'df -P / /var/lib/docker 2>/dev/null || df -P /') \
     || die "无法读取 ${REMOTE_HOST} 磁盘。未执行 docker load。"
   printf '%s\n' "$report" | disk_within_limit "$DISK_LIMIT" \
     || die "服务器磁盘未低于 ${DISK_LIMIT}%。未执行 docker load。"
 
-  printf '传入 %s：docker load openbridger:%s（不执行 deploy）\n' "$REMOTE_HOST" "$tag"
-  docker save "openbridger:$tag" | gzip | remote_ssh 'gunzip | docker load'
-
-  local remote_platform
-  remote_platform=$(remote_ssh "docker image inspect 'openbridger:${tag}' --format '{{.Os}}/{{.Architecture}}'") \
-    || die "docker load 之后在 ${REMOTE_HOST} 上看不到 openbridger:${tag}"
-  [ "$remote_platform" = "linux/amd64" ] || die "服务器镜像平台是 ${remote_platform}，必须是 linux/amd64。"
+  stage_image "$tag" "$image_id"
 
   cat <<EOF
-已加载 openbridger:${tag}（linux/amd64）
+已核验 openbridger:${tag}（linux/amd64，${image_id}）
 前端在镜像内，运行容器只挂载 /data。不需要 rsync web/dist。
 本脚本没有执行 deploy，也没有打印密钥。下一步：
   ssh ${REMOTE_HOST} '/srv/openbridger/obctl backup'

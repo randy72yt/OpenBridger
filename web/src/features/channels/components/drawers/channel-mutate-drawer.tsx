@@ -301,7 +301,6 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_beta_query',
   'disable_task_polling_sleep',
   'upstream_model_update_check_enabled',
-  'upstream_model_update_auto_sync_enabled',
   'upstream_model_update_ignored_models',
 ] satisfies (keyof ChannelFormValues)[]
 
@@ -349,7 +348,6 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
       values.http2_connection_shards > 1) ||
     values.claude_beta_query ||
     values.upstream_model_update_check_enabled ||
-    values.upstream_model_update_auto_sync_enabled ||
     values.upstream_model_update_ignored_models?.trim()
   )
 }
@@ -750,9 +748,6 @@ export function ChannelMutateDrawer({
   const currentAllowInferenceGeo = form.watch('allow_inference_geo')
   const currentAllowSpeed = form.watch('allow_speed')
   const currentClaudeBetaQuery = form.watch('claude_beta_query')
-  const currentUpstreamModelUpdateAutoSyncEnabled = form.watch(
-    'upstream_model_update_auto_sync_enabled'
-  )
   const currentUpstreamModelUpdateIgnoredModels = form.watch(
     'upstream_model_update_ignored_models'
   )
@@ -1043,7 +1038,6 @@ export function ChannelMutateDrawer({
   }
   const upstreamModelDetectionConfigured = Boolean(
     upstreamModelUpdateCheckEnabled ||
-    currentUpstreamModelUpdateAutoSyncEnabled ||
     currentUpstreamModelUpdateIgnoredModels?.trim()
   )
   const advancedConfigured = Boolean(
@@ -4213,6 +4207,58 @@ export function ChannelMutateDrawer({
 
                             <FormField
                               control={form.control}
+                              name='supplier_ledger_source'
+                              render={({ field }) => (
+                                <FormItem>
+                                  <FormLabel>
+                                    {t('Supplier billing source')}
+                                  </FormLabel>
+                                  <Select
+                                    items={[
+                                      { value: 'auto', label: t('Auto') },
+                                      {
+                                        value: 'token_api',
+                                        label: t('Token usage API'),
+                                      },
+                                      {
+                                        value: 'dddai_web',
+                                        label: t('dddai billing page'),
+                                      },
+                                      {
+                                        value: 'krill_web',
+                                        label: t('Krill billing page'),
+                                      },
+                                    ]}
+                                    value={field.value ?? 'auto'}
+                                    onValueChange={(value) =>
+                                      field.onChange(value ?? 'auto')
+                                    }
+                                  >
+                                    <FormControl>
+                                      <SelectTrigger>
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                    </FormControl>
+                                    <SelectContent alignItemWithTrigger={false}>
+                                      <SelectGroup>
+                                        <SelectItem value='auto'>
+                                          {t('Auto')}
+                                        </SelectItem>
+                                        <SelectItem value='token_api'>
+                                          {t('Token usage API')}
+                                        </SelectItem>
+                                        <SelectItem value='krill_web'>
+                                          {t('Krill billing page')}
+                                        </SelectItem>
+                                      </SelectGroup>
+                                    </SelectContent>
+                                  </Select>
+                                  <FormMessage />
+                                </FormItem>
+                              )}
+                            />
+                            <FormField
+                              control={form.control}
                               name='http_protocol'
                               render={({ field }) => (
                                 <FormItem>
@@ -4667,7 +4713,7 @@ export function ChannelMutateDrawer({
                                         </FormLabel>
                                         <FormDescription>
                                           {t(
-                                            'Periodically check for upstream model changes'
+                                            'Review additions and removals detected by scheduled upstream checks'
                                           )}
                                         </FormDescription>
                                         <FormMessage />
@@ -4675,33 +4721,6 @@ export function ChannelMutateDrawer({
                                       <FormControl>
                                         <Switch
                                           checked={field.value}
-                                          onCheckedChange={field.onChange}
-                                        />
-                                      </FormControl>
-                                    </FormItem>
-                                  )}
-                                />
-                                <FormField
-                                  control={form.control}
-                                  name='upstream_model_update_auto_sync_enabled'
-                                  render={({ field }) => (
-                                    <FormItem className='flex items-center justify-between px-4 py-3'>
-                                      <div className='space-y-0.5'>
-                                        <FormLabel>
-                                          {t('Auto Sync Upstream Models')}
-                                        </FormLabel>
-                                        <FormDescription>
-                                          {t(
-                                            'Automatically sync model list when upstream changes are detected'
-                                          )}
-                                        </FormDescription>
-                                      </div>
-                                      <FormControl>
-                                        <Switch
-                                          checked={field.value}
-                                          disabled={
-                                            !upstreamModelUpdateCheckEnabled
-                                          }
                                           onCheckedChange={field.onChange}
                                         />
                                       </FormControl>

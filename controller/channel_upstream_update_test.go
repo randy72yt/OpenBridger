@@ -329,6 +329,66 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	require.Empty(t, headers.Get("X-Saved"))
 }
 
+func TestUpstreamDiscoveryStagesChangesWithLegacyAutoSync(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"unchanged"},{"id":"new"}]}`))
+	}))
+	defer server.Close()
+
+	channel := newAdvancedCustomModelListChannel(server.URL, "fixture", "/v1/models", nil)
+	channel.Models = "unchanged,retired"
+	channel.Group = "default"
+	settings := channel.GetOtherSettings()
+	settings.UpstreamModelUpdateCheckEnabled = true
+	settings.UpstreamModelUpdateAutoSyncEnabled = true
+	channel.SetOtherSettings(settings)
+	channel.OtherSettings = channel.OtherSettings[:len(channel.OtherSettings)-1] + `,"vendor_extension":9007199254740993}`
+	require.NoError(t, db.Create(channel).Error)
+	require.NoError(t, channel.UpdateAbilities(nil))
+
+	require.NoError(t, checkAndPersistChannelUpstreamModelUpdates(channel, &settings, false))
+	channel, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "unchanged,retired", channel.Models)
+	require.Contains(t, channel.OtherSettings, `"vendor_extension":9007199254740993`)
+	require.Equal(t, []string{"new"}, channel.GetOtherSettings().UpstreamModelUpdateLastDetectedModels)
+	require.Equal(t, []string{"retired"}, channel.GetOtherSettings().UpstreamModelUpdateLastRemovedModels)
+	var routable []string
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", channel.Id).Pluck("model", &routable).Error)
+	require.ElementsMatch(t, []string{"unchanged", "retired"}, routable)
+	stale, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TRIGGER fixture_reject_new BEFORE INSERT ON abilities WHEN NEW.model = 'new' BEGIN SELECT RAISE(ABORT, 'fixture insertion failure'); END").Error)
+	_, _, _, _, _, err = applyChannelUpstreamModelUpdates(channel, []string{"new"}, nil, nil)
+	require.ErrorContains(t, err, "fixture insertion failure")
+	retained, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, stale.Models, retained.Models)
+	require.Equal(t, stale.OtherSettings, retained.OtherSettings)
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", channel.Id).Pluck("model", &routable).Error)
+	require.ElementsMatch(t, []string{"unchanged", "retired"}, routable)
+	require.NoError(t, db.Exec("DROP TRIGGER fixture_reject_new").Error)
+	added, _, _, pendingRemoval, changed, err := applyChannelUpstreamModelUpdates(channel, []string{"new"}, nil, nil)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, []string{"new"}, added)
+	require.Equal(t, []string{"retired"}, pendingRemoval)
+	require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", channel.Id).Pluck("model", &routable).Error)
+	require.ElementsMatch(t, []string{"unchanged", "retired", "new"}, routable)
+	staleSettings := stale.GetOtherSettings()
+	require.ErrorContains(t, checkAndPersistChannelUpstreamModelUpdates(stale, &staleSettings, true), "refresh the review")
+
+	require.NoError(t, db.Model(channel).Update("settings", "malformed").Error)
+	broken, err := model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	brokenSettings := broken.GetOtherSettings()
+	require.Error(t, broken.SaveUpstreamModelReview(brokenSettings, nil))
+	broken, err = model.GetChannelById(channel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "malformed", broken.OtherSettings)
+}
+
 func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -345,10 +405,8 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	channel.SetOtherSettings(settings)
 	require.NoError(t, db.Create(channel).Error)
 
-	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, true)
+	err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true)
 	require.ErrorContains(t, err, "no valid model IDs")
-	require.False(t, modelsChanged)
-	require.Zero(t, autoAdded)
 	require.Empty(t, settings.UpstreamModelUpdateLastDetectedModels)
 	require.Empty(t, settings.UpstreamModelUpdateLastRemovedModels)
 
@@ -547,7 +605,6 @@ func TestBuildUpstreamModelUpdateTaskNotificationContent_OmitOverflowDetails(t *
 		12,
 		56,
 		21,
-		9,
 		[]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
 		channelSummaries,
 		[]string{

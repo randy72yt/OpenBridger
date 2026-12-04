@@ -136,19 +136,6 @@ export function PricingControlInventory(props: PricingControlInventoryProps) {
                         ).toLocaleString()}`
                       : ''}
                   </span>
-                  {risk.code.endsWith('_offer_missing_or_expired') &&
-                    typeof risk.missing_checks === 'number' &&
-                    risk.missing_checks > 0 && (
-                      <span className='text-warning text-xs font-medium'>
-                        {t(
-                          'Verified missing {{checks}}/{{threshold}} sweeps — auto-disables after the last one',
-                          {
-                            checks: risk.missing_checks,
-                            threshold: risk.missing_disable_after,
-                          }
-                        )}
-                      </span>
-                    )}
                   <span className='ml-auto flex items-center gap-1'>
                     <Button
                       size='sm'
@@ -164,7 +151,10 @@ export function PricingControlInventory(props: PricingControlInventoryProps) {
                       className='text-destructive h-6 px-2 text-xs'
                       disabled={props.removing}
                       onClick={() =>
-                        props.onRemoveModel(risk.public_model, risk.service_tier)
+                        props.onRemoveModel(
+                          risk.public_model,
+                          risk.service_tier
+                        )
                       }
                     >
                       {t('Remove model')}
@@ -173,16 +163,6 @@ export function PricingControlInventory(props: PricingControlInventoryProps) {
                 </li>
               ))}
             </ul>
-            <p className='text-muted-foreground mt-3 text-xs'>
-              {t(
-                'Each successful sync verifies missing models across every channel. After {{threshold}} verified sweeps with no offer anywhere, the model is taken out of repricing automatically.',
-                {
-                  threshold:
-                    props.risks.find((r) => r.missing_disable_after)
-                      ?.missing_disable_after ?? 3,
-                }
-              )}
-            </p>
           </div>
         )}
 

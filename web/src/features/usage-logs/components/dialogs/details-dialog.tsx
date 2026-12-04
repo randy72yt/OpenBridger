@@ -1225,7 +1225,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
             {other.subscription_consumed != null && (
               <DetailRow
                 label={t('Final Consumed')}
-                value={formatLogQuota(other.subscription_consumed)}
+                value={t('{{amount}} quota', { amount: other.subscription_consumed.toLocaleString() })}
                 mono
               />
             )}

@@ -85,21 +85,21 @@ func TestQAPricingCalc(t *testing.T) {
 		qaSeedOffers(t, qaOffer(1, "calc-002", 1, 5), qaOffer(2, "calc-002", 2, 10))
 		p := qaBuild(t, qaPolicy("calc-002", "default", 1, 2, 3500, 2000, 500, 1000))
 		qaReport(t, p)
-		assert.InDelta(t, 1.155, p.ExpectedInputCost, 1e-9)
-		assert.InDelta(t, 5.775, p.ExpectedOutputCost, 1e-9)
-		assert.InDelta(t, 1.77692308, p.ProposedInputPrice, 1e-9)
-		assert.InDelta(t, 8.88461538, p.ProposedOutputPrice, 1e-9)
+		assert.InDelta(t, 1.05, p.ExpectedInputCost, 1e-9)
+		assert.InDelta(t, 5.25, p.ExpectedOutputCost, 1e-9)
+		assert.InDelta(t, 1.61538462, p.ProposedInputPrice, 1e-9)
+		assert.InDelta(t, 8.07692308, p.ProposedOutputPrice, 1e-9)
 		assert.Equal(t, 3500, p.ExpectedMarginBPS)
 	})
 
-	t.Run("CALC-003 stable档压力保护价生效", func(t *testing.T) {
+	t.Run("CALC-003 stable档保留主渠道建议价", func(t *testing.T) {
 		truncate(t)
 		qaSeedOffers(t, qaOffer(1, "calc-003", 1, 5), qaOffer(2, "calc-003", 2, 10))
 		p := qaBuild(t, qaPolicy("calc-003", "stable", 1, 2, 3500, 2000, 500, 1000))
 		qaReport(t, p)
-		assert.InDelta(t, 2.625, p.ProposedInputPrice, 1e-9)
-		assert.InDelta(t, 13.125, p.ProposedOutputPrice, 1e-9)
-		assert.Equal(t, 5600, p.ExpectedMarginBPS)
+		assert.InDelta(t, 1.61538462, p.ProposedInputPrice, 1e-9)
+		assert.InDelta(t, 8.07692308, p.ProposedOutputPrice, 1e-9)
+		assert.Equal(t, 3500, p.ExpectedMarginBPS)
 	})
 
 	t.Run("CALC-004 stable档无备用渠道退化为default", func(t *testing.T) {
@@ -111,13 +111,13 @@ func TestQAPricingCalc(t *testing.T) {
 		assert.InDelta(t, 8.07692308, p.ProposedOutputPrice, 1e-9)
 	})
 
-	t.Run("CALC-005 压力价抬高售价后毛利回算跟随", func(t *testing.T) {
+	t.Run("CALC-005 主备成本分别核算", func(t *testing.T) {
 		truncate(t)
 		qaSeedOffers(t, qaOffer(1, "calc-005", 1, 5), qaOffer(2, "calc-005", 2, 10))
 		p := qaBuild(t, qaPolicy("calc-005", "stable", 1, 2, 3500, 2000, 500, 1000))
 		qaReport(t, p)
-		assert.NotEqual(t, 3500, p.ExpectedMarginBPS, "售价被压力价抬高后，预期毛利不应仍等于目标毛利")
-		assert.Equal(t, 5600, p.ExpectedMarginBPS)
+		assert.InDelta(t, 2.1, p.StressInputCost, 1e-9)
+		assert.Equal(t, 3500, p.ExpectedMarginBPS)
 	})
 
 	t.Run("CALC-006 overhead为0", func(t *testing.T) {
@@ -125,10 +125,10 @@ func TestQAPricingCalc(t *testing.T) {
 		qaSeedOffers(t, qaOffer(1, "calc-006", 1, 5), qaOffer(2, "calc-006", 2, 10))
 		p := qaBuild(t, qaPolicy("calc-006", "default", 1, 2, 3500, 2000, 0, 1000))
 		qaReport(t, p)
-		assert.InDelta(t, 1.1, p.ExpectedInputCost, 1e-9)
-		assert.InDelta(t, 5.5, p.ExpectedOutputCost, 1e-9)
-		assert.InDelta(t, 1.69230769, p.ProposedInputPrice, 1e-9)
-		assert.InDelta(t, 8.46153846, p.ProposedOutputPrice, 1e-9)
+		assert.InDelta(t, 1.0, p.ExpectedInputCost, 1e-9)
+		assert.InDelta(t, 5.0, p.ExpectedOutputCost, 1e-9)
+		assert.InDelta(t, 1.53846154, p.ProposedInputPrice, 1e-9)
+		assert.InDelta(t, 7.69230770, p.ProposedOutputPrice, 1e-9)
 	})
 
 	t.Run("CALC-007 发布表达式与建议价一致", func(t *testing.T) {
@@ -208,12 +208,12 @@ func TestQAPricingEdge(t *testing.T) {
 		def := qaBuild(t, qaPolicy("edge-004", "default", 1, 2, 3500, 2000, 0, 0))
 		qaReport(t, def)
 		assert.InDelta(t, 1.53846154, def.ProposedInputPrice, 1e-9, "fallback=0 时加权成本应等于主渠道成本")
-		assert.InDelta(t, 7.69230769, def.ProposedOutputPrice, 1e-9)
+		assert.InDelta(t, 7.69230770, def.ProposedOutputPrice, 1e-9)
 
 		stable := qaBuild(t, qaPolicy("edge-004", "stable", 1, 2, 3500, 2000, 0, 0))
 		qaReport(t, stable)
-		assert.InDelta(t, 2.5, stable.ProposedInputPrice, 1e-9, "stable 档压力成本仍应取备用渠道成本")
-		assert.InDelta(t, 12.5, stable.ProposedOutputPrice, 1e-9)
+		assert.InDelta(t, 2, stable.StressInputCost, 1e-9)
+		assert.InDelta(t, def.ProposedOutputPrice, stable.ProposedOutputPrice, 1e-9)
 	})
 
 	t.Run("EDGE-005 fallback为10000全部切备用", func(t *testing.T) {
@@ -221,8 +221,8 @@ func TestQAPricingEdge(t *testing.T) {
 		qaSeedOffers(t, qaOffer(1, "edge-005", 1, 5), qaOffer(2, "edge-005", 2, 10))
 		p := qaBuild(t, qaPolicy("edge-005", "default", 1, 2, 3500, 2000, 0, 10000))
 		qaReport(t, p)
-		assert.InDelta(t, 3.07692308, p.ProposedInputPrice, 1e-9)
-		assert.InDelta(t, 15.38461538, p.ProposedOutputPrice, 1e-9)
+		assert.InDelta(t, 1.53846154, p.ProposedInputPrice, 1e-9)
+		assert.InDelta(t, 7.69230770, p.ProposedOutputPrice, 1e-9)
 	})
 
 	t.Run("EDGE-006 极端目标毛利9999不溢出", func(t *testing.T) {
@@ -237,14 +237,14 @@ func TestQAPricingEdge(t *testing.T) {
 		assert.InDelta(t, 50000, p.ProposedOutputPrice, 1e-7)
 	})
 
-	t.Run("EDGE-007 备用远贵于主时取保护价", func(t *testing.T) {
+	t.Run("EDGE-007 备用过贵时标出毛利风险", func(t *testing.T) {
 		truncate(t)
 		qaSeedOffers(t, qaOffer(1, "edge-007", 1, 5), qaOffer(2, "edge-007", 50, 100))
 		p := qaBuild(t, qaPolicy("edge-007", "stable", 1, 2, 3500, 2000, 0, 5000))
 		qaReport(t, p)
-		assert.InDelta(t, 62.5, p.ProposedInputPrice, 1e-9)
-		assert.InDelta(t, 125.0, p.ProposedOutputPrice, 1e-9)
-		assert.Equal(t, 2000, minimumPriceMarginBPS(p.ProposedInputPrice, p.ProposedOutputPrice, p.StressInputCost, p.StressOutputCost))
+		assert.InDelta(t, 1.53846154, p.ProposedInputPrice, 1e-9)
+		assert.InDelta(t, 7.69230770, p.ProposedOutputPrice, 1e-9)
+		assert.Equal(t, -315000, minimumPriceMarginBPS(p.ProposedInputPrice, p.ProposedOutputPrice, p.StressInputCost, p.StressOutputCost))
 	})
 
 	t.Run("EDGE-008 舍入后表达式无二次精度损失", func(t *testing.T) {
