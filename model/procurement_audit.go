@@ -9,6 +9,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// CatalogChangeApproval authorizes a specific reviewed addition or removal.
+// Applying the change consumes the record atomically with the channel update.
+type CatalogChangeApproval struct {
+	ID     string `gorm:"primaryKey;type:char(64)"`
+	Review string `gorm:"type:text;not null"`
+}
+
 // SupplierCatalog is a read-only observation of the published catalog for one
 // credential. Seeing a group here does not establish settlement eligibility.
 type SupplierCatalog struct {

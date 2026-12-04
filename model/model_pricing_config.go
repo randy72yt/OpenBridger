@@ -178,6 +178,15 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 	return result
 }
 
+// RetailTermsForReview reads the effective price within the catalog change transaction.
+func RetailTermsForReview(tx *gorm.DB, name string) (PricingValues, error) {
+	values, err := readModelPricingMaps(tx)
+	if err != nil {
+		return nil, err
+	}
+	return effectiveModelPricing(values, name), nil
+}
+
 func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 	values, err := readModelPricingMaps(DB)
 	if err != nil {

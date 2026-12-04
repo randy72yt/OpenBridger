@@ -53,6 +53,10 @@ type CatalogReview struct {
 }
 
 func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview, error) {
+	return reviewModelCatalog(model.DB, input, now.Unix())
+}
+
+func reviewModelCatalog(db *gorm.DB, input CatalogReviewInput, now int64) (CatalogReview, error) {
 	out := CatalogReview{Unavailable: make(map[int]string)}
 	if len(input.Products) == 0 || len(input.Products) > 4096 || len(input.Sources) == 0 || len(input.Sources) > 64 {
 		return out, errors.New("canonical products and supplier sources required")
@@ -65,7 +69,7 @@ func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview,
 		products[p.ID] = i
 		decision := "review_supply"
 		switch {
-		case strings.TrimSpace(p.OfficialEvidence) == "" || p.ValidUntil <= now.Unix():
+		case strings.TrimSpace(p.OfficialEvidence) == "" || p.ValidUntil <= now:
 			decision = "identity_unverified"
 		case p.Status == "retired":
 			decision = "review_retirement"
@@ -97,7 +101,7 @@ func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview,
 			return out, errors.New("a single scoped catalog per supplier channel is required")
 		}
 		seenSources[source.ChannelID] = true
-		row, err := model.LatestSupplierCatalog(model.DB, source.ChannelID, source.KeyRef)
+		row, err := model.LatestSupplierCatalog(db, source.ChannelID, source.KeyRef)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			out.Unavailable[source.ChannelID] = "catalog_missing"
 			continue
@@ -105,7 +109,7 @@ func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview,
 		if err != nil {
 			return out, err
 		}
-		if supplierCatalogExpiry(row) <= now.Unix() {
+		if supplierCatalogExpiry(row) <= now {
 			out.Unavailable[source.ChannelID] = "catalog_expired"
 			continue
 		}
@@ -123,7 +127,7 @@ func ReviewModelCatalog(input CatalogReviewInput, now time.Time) (CatalogReview,
 				b = CatalogBinding{ChannelID: source.ChannelID, UpstreamModel: name}
 			}
 			pos, known := products[b.PublicModel]
-			if !ok || !known || counts[name] != 1 || b.Version != input.Products[pos].Version || strings.TrimSpace(b.Evidence) == "" || b.ValidUntil <= now.Unix() {
+			if !ok || !known || counts[name] != 1 || b.Version != input.Products[pos].Version || strings.TrimSpace(b.Evidence) == "" || b.ValidUntil <= now {
 				out.Excluded = append(out.Excluded, b)
 				continue
 			}

@@ -2,19 +2,25 @@ package controller
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *dto.AdvancedCustomRouteAuth) *model.Channel {
@@ -359,6 +365,13 @@ func TestUpstreamDiscoveryStagesChangesWithLegacyAutoSync(t *testing.T) {
 	require.ElementsMatch(t, []string{"unchanged", "retired"}, routable)
 	stale, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
+	listing := catalogListingFixture(t, db, channel)
+	_, _, _, _, _, err = applyChannelUpstreamModelUpdates(channel, []string{"new"}, nil, nil)
+	require.ErrorContains(t, err, "catalog approval required")
+	preview, err := service.ReviewCatalogChange(listing, "", 1)
+	require.NoError(t, err)
+	_, err = service.ReviewCatalogChange(listing, preview.Digest, 1)
+	require.NoError(t, err)
 	require.NoError(t, db.Exec("CREATE TRIGGER fixture_reject_new BEFORE INSERT ON abilities WHEN NEW.model = 'new' BEGIN SELECT RAISE(ABORT, 'fixture insertion failure'); END").Error)
 	_, _, _, _, _, err = applyChannelUpstreamModelUpdates(channel, []string{"new"}, nil, nil)
 	require.ErrorContains(t, err, "fixture insertion failure")
@@ -383,7 +396,7 @@ func TestUpstreamDiscoveryStagesChangesWithLegacyAutoSync(t *testing.T) {
 	broken, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	brokenSettings := broken.GetOtherSettings()
-	require.Error(t, broken.SaveUpstreamModelReview(brokenSettings, nil))
+	require.Error(t, broken.SaveUpstreamModelReview(brokenSettings, nil, nil))
 	broken, err = model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	require.Equal(t, "malformed", broken.OtherSettings)
@@ -660,4 +673,111 @@ func TestDetectAllChannelUpstreamModelUpdatesRejectsExistingActiveTask(t *testin
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "已有模型更新任务正在运行或等待中")
+}
+
+func catalogListingFixture(t *testing.T, db *gorm.DB, ch *model.Channel) service.CatalogChange {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(&model.SupplierScope{}, &model.SupplierCatalog{}, &model.SupplierCharge{}, &model.ModelPricePolicy{}, &model.CatalogChangeApproval{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.Option{}))
+	until := common.GetTimestamp() + 3600
+	ref := fmt.Sprintf("%x", sha256.Sum256([]byte(ch.Key)))
+	cat := model.SupplierCatalog{ChannelID: ch.Id, KeyRef: ref, ObservedAt: until - 3600, ExpiresAt: until, Payload: `{"currency":"USD","group_ratio":{"default":1},"data":[{"model_name":"new","model_ratio":1,"enable_groups":["default"]}]}`}
+	require.NoError(t, db.Create(&cat).Error)
+	view, err := service.ReadSupplierCatalog(ch.Id, ref, "new")
+	require.NoError(t, err)
+	require.NoError(t, service.ReviewSupplierScope(service.SupplierScopeReview{ChannelID: ch.Id, KeyRef: ref, UpstreamModel: "new", CatalogDigest: view.Digest, Evidence: "scoped fixture", ExpiresAt: until, Groups: []service.SupplierGroupTerm{{Group: "default", Basis: "group_ratio"}}}, 1))
+	require.NoError(t, db.Create(&model.SupplierCharge{ID: "paid-line", ChannelID: ch.Id, KeyRef: ref, UpstreamModel: "new", SupplierQuota: "2", SettlementGroup: "default"}).Error)
+	require.NoError(t, db.Create(&model.ModelPricePolicy{PublicModel: "new", ServiceTier: "default", Enabled: true, MinimumMarginBPS: 2000}).Error)
+	require.NoError(t, db.Create(&model.Option{Key: "ModelPrice", Value: `{"new":1}`}).Error)
+	return service.CatalogChange{ChannelID: ch.Id, Action: "add", Product: service.CatalogProduct{ID: "new", Version: "v1", Status: "on_sale", OfficialEvidence: "model card", DemandEvidence: "customer order", ValidUntil: until}, Binding: service.CatalogBinding{ChannelID: ch.Id, PublicModel: "new", UpstreamModel: "new", Version: "v1", Evidence: "model response", ValidUntil: until}, Reason: "approved product", ExpiresAt: until, Margins: map[string]service.CatalogMarginEvidence{"default": {RevenueFloor: decimal.NewFromInt(3), CostCeiling: decimal.NewFromInt(2), Evidence: "paid wallet and plan cohort bounds", InvoiceID: "paid-line"}}}
+}
+
+func TestCatalogChangesRevalidateListingAndRetirement(t *testing.T) {
+	for _, engine := range []struct {
+		name, dsn string
+		kind      common.DatabaseType
+	}{{"sqlite", "", common.DatabaseTypeSQLite}, {"mysql", "AUDIT_MYSQL_DSN", common.DatabaseTypeMySQL}, {"postgres", "AUDIT_POSTGRES_DSN", common.DatabaseTypePostgreSQL}} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := os.Getenv(engine.dsn)
+			if engine.dsn != "" && dsn == "" {
+				t.Skip("isolated DSN required")
+			}
+			db, _ := newAuditTestDatabase(t, engine.name, dsn)
+			db, _ = useTextRelayDatabase(t, db, engine.kind)
+			require.NoError(t, db.AutoMigrate(&model.Ability{}))
+			ch := &model.Channel{Key: "fixture", Models: "old", Group: "default", Status: common.ChannelStatusEnabled}
+			settings := ch.GetOtherSettings()
+			settings.UpstreamModelUpdateLastDetectedModels = []string{"new"}
+			settings.UpstreamModelUpdateLastRemovedModels = []string{"old"}
+			settings.UpstreamModelUpdateCheckEnabled = true
+			ch.SetOtherSettings(settings)
+			require.NoError(t, db.Create(ch).Error)
+			require.NoError(t, ch.UpdateAbilities(nil))
+			listing := catalogListingFixture(t, db, ch)
+			margin := listing.Margins["default"]
+			insufficient := margin
+			insufficient.CostCeiling = insufficient.RevenueFloor
+			listing.Margins["default"] = insufficient
+			_, err := service.ReviewCatalogChange(listing, "", 1)
+			require.ErrorContains(t, err, "insufficient cash margin")
+			listing.Margins["default"] = margin
+			preview, err := service.ReviewCatalogChange(listing, "", 1)
+			require.NoError(t, err)
+			_, err = service.ReviewCatalogChange(listing, preview.Digest, 1)
+			require.NoError(t, err)
+			// The HTTP batch sees both pending items. Missing removal approval must
+			// preserve the listing approval for the single-channel HTTP retry.
+			batch := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(batch)
+			ctx.Request = httptest.NewRequest("POST", "/api/channel/upstream_updates/apply_all", nil)
+			ApplyAllChannelUpstreamModelUpdates(ctx)
+			var batchResult struct {
+				Data struct {
+					Failed  []int          `json:"failed_channel_ids"`
+					Added   int            `json:"added_models"`
+					Reasons map[int]string `json:"failure_reasons"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(batch.Body.Bytes(), &batchResult))
+			require.Equal(t, []int{ch.Id}, batchResult.Data.Failed)
+			require.Zero(t, batchResult.Data.Added)
+			require.Contains(t, batchResult.Data.Reasons[ch.Id], "catalog approval required")
+			single := httptest.NewRecorder()
+			ctx, _ = gin.CreateTestContext(single)
+			ctx.Request = httptest.NewRequest("POST", "/api/channel/upstream_updates/apply", bytes.NewBufferString(fmt.Sprintf(`{"id":%d,"add_models":["new"]}`, ch.Id)))
+			ApplyChannelUpstreamModelUpdates(ctx)
+			var singleResult struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(single.Body.Bytes(), &singleResult))
+			require.True(t, singleResult.Success, singleResult.Message)
+			ch, err = model.GetChannelById(ch.Id, true)
+			require.NoError(t, err)
+			// A new user and active subscription change the impact of removing the last route.
+			removal := service.CatalogChange{ChannelID: ch.Id, Action: "remove", Product: service.CatalogProduct{ID: "old"}, Reason: "migration reviewed", ExpiresAt: listing.ExpiresAt}
+			plan := model.SubscriptionPlan{Title: "paid group", Enabled: true, UpgradeGroup: "default"}
+			require.NoError(t, db.Create(&plan).Error)
+			impact, err := service.ReviewCatalogChange(removal, "", 1)
+			require.NoError(t, err)
+			require.Equal(t, []string{"default"}, impact.LastRouteGroups)
+			require.Len(t, impact.Plans, 1)
+			_, err = service.ReviewCatalogChange(removal, impact.Digest, 1)
+			require.NoError(t, err)
+			u := model.User{Username: "new-customer", Group: "default", Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&u).Error)
+			sub := model.UserSubscription{UserId: u.Id, PlanId: plan.Id, Status: "active", EndTime: listing.ExpiresAt, UpgradeGroup: "default"}
+			require.NoError(t, db.Create(&sub).Error)
+			_, _, _, _, _, err = applyChannelUpstreamModelUpdates(ch, nil, nil, []string{"old"})
+			require.ErrorContains(t, err, "catalog review changed")
+			impact, err = service.ReviewCatalogChange(removal, "", 1)
+			require.NoError(t, err)
+			require.Contains(t, impact.UserIDs, u.Id)
+			require.Equal(t, []int{sub.Id}, impact.SubscriptionIDs)
+			_, err = service.ReviewCatalogChange(removal, impact.Digest, 1)
+			require.NoError(t, err)
+			_, _, _, _, _, err = applyChannelUpstreamModelUpdates(ch, nil, nil, []string{"old"})
+			require.NoError(t, err)
+			require.Equal(t, "new", ch.Models)
+		})
+	}
 }

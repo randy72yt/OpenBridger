@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
@@ -1096,7 +1097,7 @@ func (channel *Channel) SetOtherSettings(setting dto.ChannelOtherSettings) {
 // SaveUpstreamModelReview stages a catalogue diff or applies explicitly approved
 // model changes together with their routable abilities. An older scan or review
 // must not overwrite a newer decision.
-func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSettings, approvedModels *string) error {
+func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSettings, approvedModels *string, validate func(*gorm.DB, *Channel) error) error {
 	fields := make(map[string]json.RawMessage)
 	if channel.OtherSettings != "" {
 		if err := common.UnmarshalJsonStr(channel.OtherSettings, &fields); err != nil || fields == nil {
@@ -1121,6 +1122,10 @@ func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSetting
 		return err
 	}
 	encoded := string(data)
+	var isolation *sql.TxOptions
+	if approvedModels != nil {
+		isolation = &sql.TxOptions{Isolation: sql.LevelSerializable}
+	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		var current Channel
 		if err := lockForUpdate(tx).First(&current, channel.Id).Error; err != nil {
@@ -1128,6 +1133,14 @@ func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSetting
 		}
 		if current.Models != channel.Models || current.OtherSettings != channel.OtherSettings {
 			return errors.New("channel models or settings changed; refresh the review")
+		}
+		if approvedModels != nil {
+			if validate == nil {
+				return errors.New("catalog change approval required")
+			}
+			if err := validate(tx, &current); err != nil {
+				return err
+			}
 		}
 		updates := map[string]any{"settings": encoded}
 		if approvedModels != nil {
@@ -1141,7 +1154,7 @@ func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSetting
 			return current.UpdateAbilities(tx)
 		}
 		return nil
-	})
+	}, isolation)
 	if err == nil {
 		channel.OtherSettings = encoded
 		if approvedModels != nil {

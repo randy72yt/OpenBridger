@@ -500,3 +500,25 @@ func PinPricingCalibration(c *gin.Context) {
 	})
 	common.ApiSuccess(c, nil)
 }
+
+// ReviewCatalogChange previews one channel change. A second request with the
+// reviewed digest authorizes the existing single and batch apply endpoints.
+func ReviewCatalogChange(c *gin.Context) {
+	var req struct {
+		service.CatalogChange
+		Confirm string `json:"confirm_digest"`
+	}
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20), &req); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	review, err := service.ReviewCatalogChange(req.CatalogChange, req.Confirm, c.GetInt("id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if req.Confirm != "" {
+		recordManageAudit(c, "pricing.catalog_change_approved", map[string]interface{}{"channel_id": req.ChannelID, "model": req.Product.ID, "action": req.Action, "digest": review.Digest})
+	}
+	common.ApiSuccess(c, review)
+}

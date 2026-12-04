@@ -28,6 +28,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
+	"gorm.io/gorm"
 )
 
 const (
@@ -513,7 +514,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
 	settings.UpstreamModelUpdateLastCheckTime = now
 	if fetchErr != nil {
-		if err := channel.SaveUpstreamModelReview(*settings, nil); err != nil {
+		if err := channel.SaveUpstreamModelReview(*settings, nil, nil); err != nil {
 			return err
 		}
 		return fetchErr
@@ -522,7 +523,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 	// The upstream catalogue is advisory, including for legacy auto-sync channels.
 	settings.UpstreamModelUpdateLastDetectedModels = pendingAddModels
 	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
-	return channel.SaveUpstreamModelReview(*settings, nil)
+	return channel.SaveUpstreamModelReview(*settings, nil, nil)
 }
 
 func refreshChannelRuntimeCache() {
@@ -936,7 +937,9 @@ func applyChannelUpstreamModelUpdates(
 	settings.UpstreamModelUpdateLastRemovedModels = remainingRemoveModels
 	settings.UpstreamModelUpdateLastCheckTime = common.GetTimestamp()
 
-	if err := channel.SaveUpstreamModelReview(settings, approvedModels); err != nil {
+	if err := channel.SaveUpstreamModelReview(settings, approvedModels, func(tx *gorm.DB, current *model.Channel) error {
+		return service.ConsumeCatalogApprovals(tx, current, addModels, removeModels)
+	}); err != nil {
 		return nil, nil, nil, nil, false, err
 	}
 
@@ -963,6 +966,7 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 	results := make([]applyAllChannelUpstreamModelUpdatesResult, 0)
 	failed := make([]int, 0)
+	failures := make(map[int]string)
 	refreshNeeded := false
 	addedModelCount := 0
 	removedModelCount := 0
@@ -1002,6 +1006,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 			)
 			if err != nil {
 				failed = append(failed, channel.Id)
+				failures[channel.Id] = err.Error()
 				continue
 			}
 			if modelsChanged {
@@ -1039,6 +1044,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 			"added_models":       addedModelCount,
 			"removed_models":     removedModelCount,
 			"failed_channel_ids": failed,
+			"failure_reasons":    failures,
 			"results":            results,
 		},
 	})

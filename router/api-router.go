@@ -293,6 +293,7 @@ func SetApiRouter(router *gin.Engine) {
 			pricingControlRoute.GET("/supplier-ledger", controller.SupplierLedgerStatus)
 			pricingControlRoute.POST("/supplier-statements", controller.ImportSupplierStatement)
 			pricingControlRoute.GET("/supplier-charges", controller.GetSupplierCharges)
+			pricingControlRoute.POST("/catalog-change-review", controller.ReviewCatalogChange)
 			pricingControlRoute.POST("/catalog-review", controller.PreviewModelCatalog)
 			pricingControlRoute.POST("/cost-route-proposal", controller.PreviewCostRouteProposal)
 			pricingControlRoute.POST("/fallback-drill", controller.PreviewFailoverDrill)
