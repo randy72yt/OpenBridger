@@ -82,6 +82,7 @@ export type AffWithdrawalFormValues = z.infer<typeof affWithdrawalFormSchema>
 
 export const DEFAULT_AGENT_PROGRAM: AgentProgramSummary = {
   enabled: false,
+  gateway_fee_ratio: 0.08,
   subdomain_base: 'partner.openbridger.com',
   rebate_ratio: 0.12,
   min_withdrawal_cny: 50,
@@ -141,6 +142,7 @@ export function resolveAgentProgramSummary(
   }
   return {
     enabled: raw.enabled === true,
+    gateway_fee_ratio: raw.gateway_fee_ratio ?? DEFAULT_AGENT_PROGRAM.gateway_fee_ratio,
     subdomain_base: raw.subdomain_base || DEFAULT_AGENT_PROGRAM.subdomain_base,
     rebate_ratio: raw.rebate_ratio ?? DEFAULT_AGENT_PROGRAM.rebate_ratio,
     min_withdrawal_cny:

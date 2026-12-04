@@ -186,6 +186,7 @@ export interface UptimeGroupResult {
 
 export interface BusinessDashboardSummary {
   unverified_cash_orders?: number
+  after_gateway_fee_usd?: number | null
   cash_revenue_usd: number
   topup_revenue_usd: number
   subscription_revenue_usd: number

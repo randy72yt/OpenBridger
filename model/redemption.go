@@ -201,7 +201,9 @@ func RedeemForSite(key string, userId int, currentSiteId int64) (quota int, err 
 			return err
 		}
 		if redemption.SiteId > 0 {
-			siteOwnerID, milestoneBonus = recordAgentSiteCardRedeemWithTx(tx, redemption, userId)
+			var recordErr error
+			siteOwnerID, milestoneBonus, recordErr = recordAgentSiteCardRedeemWithTx(tx, redemption, userId)
+			return recordErr
 		}
 		return nil
 	})

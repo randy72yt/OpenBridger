@@ -23,6 +23,7 @@ export interface AgentPlanOption {
 }
 
 export interface AgentProgramSummary {
+  gateway_fee_ratio?: number
   enabled: boolean
   subdomain_base: string
   rebate_ratio: number

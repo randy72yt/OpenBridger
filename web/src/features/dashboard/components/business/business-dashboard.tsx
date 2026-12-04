@@ -296,6 +296,7 @@ export function BusinessDashboard() {
           ? '—'
           : formatUSD(summary.cash_revenue_usd),
         subtitle: t('business.kpi.cashRevenueSub', {
+          net: summary.after_gateway_fee_usd == null ? '—' : formatUSD(summary.after_gateway_fee_usd),
           topup: formatUSD(summary.topup_revenue_usd),
           sub: formatUSD(summary.subscription_revenue_usd),
           orders: summary.paid_order_count,

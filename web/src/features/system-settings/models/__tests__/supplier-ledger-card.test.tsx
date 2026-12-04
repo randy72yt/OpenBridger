@@ -4,9 +4,10 @@ import { expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
+import { CashReconciliationCard } from '../cash-reconciliation-card'
 import { SupplierLedgerCard } from '../supplier-ledger-card'
 
-vi.mock('@/lib/api', () => ({ api: { get: vi.fn() } }))
+vi.mock('@/lib/api', () => ({ api: { get: vi.fn(), post: vi.fn() } }))
 
 it('keeps upstream units separate and drills into the selected credential and charge', async () => {
   const ref = 'a'.repeat(64)
@@ -108,4 +109,24 @@ it('keeps upstream units separate and drills into the selected credential and ch
       }),
     }
   )
+})
+
+
+it('reconciles a wallet export and shows confirmed income and cost in statement currency', async () => {
+  const client = new QueryClient()
+  const input = { user_id: 1, statement_ref: 'closed-wallet' }
+  vi.mocked(api.post).mockResolvedValueOnce({ data: { success: true, data: {
+    statement_ref: 'closed-wallet', currency: 'CNY', requests: [
+      { request_id: 'wallet-use', after_fee_amount: '9.2', supplier_cost: '3', contribution: '6.2', sources: [{ source: 'topup:paid', merchant_settled: true }] },
+    ] } } })
+  const { unmount } = render(<QueryClientProvider client={client}><CashReconciliationCard /></QueryClientProvider>)
+  fireEvent.change(screen.getByLabelText('Statement file (JSON)'), {
+    target: { files: [{ size: 50, text: async () => JSON.stringify(input) }] },
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Reconcile statement' }))
+  expect(await screen.findByText('wallet-use')).toBeVisible()
+  expect(screen.getByText('6.2')).toBeVisible()
+  expect(api.post).toHaveBeenCalledWith('/api/pricing-control/wallet-reconciliation', input)
+  unmount()
+  client.clear()
 })

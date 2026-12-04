@@ -92,7 +92,7 @@ func TestRechargeEpayCreditsRecordedQuota(t *testing.T) {
 	stored := GetTopUpByTradeNo(topUp.TradeNo)
 	require.NotNil(t, stored)
 	require.NotNil(t, stored.PaidReceipt)
-	assert.Equal(t, PaymentReceipt{Amount: "8.8", Currency: "CNY"}, *stored.PaidReceipt)
+	assert.Equal(t, PaymentReceipt{Amount: "8.8", Currency: "CNY", GatewayFeeBPS: 800}, *stored.PaidReceipt)
 	duplicate, err := RechargeEpay(topUp.TradeNo, "alipay", "127.0.0.1", NewPaymentReceipt("8.80", "CNY"))
 	require.NoError(t, err)
 	assert.True(t, duplicate)

@@ -688,7 +688,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		order.UserSubscriptionID = &subscription.Id
 		order.ScheduledTermQuota = scheduledTermQuota(plan, subscription)
 		if len(receipt) == 1 && receipt[0] != nil {
-			order.PaidReceipt = receipt[0]
+			order.PaidReceipt = receipt[0].AtPayment()
 		}
 		order.Status = common.TopUpStatusSuccess
 		order.CompleteTime = common.GetTimestamp()

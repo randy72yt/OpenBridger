@@ -30,7 +30,8 @@ const (
 	DefaultSilverTierThresholdCNY  = 3000
 	DefaultGoldTierThresholdCNY    = 15000
 	DefaultGoldTierDiscountRatio   = 0.75
-	DefaultGatewayFeeRatio         = 0.015
+	GatewayFeeBPS                  = 800
+	DefaultGatewayFeeRatio         = float64(GatewayFeeBPS) / 10_000
 	DefaultAffRebateRatio          = 0.12
 	DefaultMinWithdrawalCNY        = 50
 	MaxAffRebateRatio              = 0.50

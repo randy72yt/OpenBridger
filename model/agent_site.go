@@ -579,9 +579,9 @@ func RefundUnusedAgentSiteCard(ownerUserID int, cardID int) (int64, error) {
 // applyTurnoverMilestonesWithTx updates cumulative turnover, auto-upgrades
 // wholesale tier discounts (Bronze 0.85 -> Silver 0.80 -> Gold 0.75), and
 // grants the 90-day opening-fee rebate bonus once RebateTargetCNY is met.
-func applyTurnoverMilestonesWithTx(tx *gorm.DB, site *AgentSite, addedTurnoverCNY float64, now int64) (rebatedQuota int) {
+func applyTurnoverMilestonesWithTx(tx *gorm.DB, site *AgentSite, addedTurnoverCNY float64, now int64) (rebatedQuota int, err error) {
 	if addedTurnoverCNY <= 0 {
-		return 0
+		return 0, nil
 	}
 	cfg := system_setting.GetAgentProgramSettings()
 	newTurnover := decimal.NewFromFloat(site.TotalGrossTurnoverCNY).
@@ -607,7 +607,7 @@ func applyTurnoverMilestonesWithTx(tx *gorm.DB, site *AgentSite, addedTurnoverCN
 			if creditErr := creditTopUpQuota(tx, site.OwnerUserID, bonusQuota, nil); creditErr == nil {
 				site.FeeRebated = true
 				rebatedQuota = bonusQuota
-				_ = tx.Create(&AgentSiteLedger{
+				if err := tx.Create(&AgentSiteLedger{
 					SiteID:         site.ID,
 					OwnerUserID:    site.OwnerUserID,
 					EventType:      AgentLedgerMilestoneRebate,
@@ -616,34 +616,39 @@ func applyTurnoverMilestonesWithTx(tx *gorm.DB, site *AgentSite, addedTurnoverCN
 					NetProfitQuota: int64(bonusQuota),
 					Note:           fmt.Sprintf("达成 90 天流水满 ¥%d 对赌目标，全额返还 ¥%d 开站年费算力金", site.RebateTargetCNY, site.OpeningFeeCNY),
 					CreatedAt:      now,
-				}).Error
+				}).Error; err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
-	return rebatedQuota
+	return rebatedQuota, nil
 }
 
-func recordAgentSiteCardRedeemWithTx(tx *gorm.DB, card *Redemption, redeemerUserID int) (ownerID int, milestoneBonus int) {
+func recordAgentSiteCardRedeemWithTx(tx *gorm.DB, card *Redemption, redeemerUserID int) (ownerID int, milestoneBonus int, err error) {
 	if tx == nil || card == nil || card.SiteId <= 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 	var site AgentSite
 	if err := lockForUpdate(tx).Where("id = ?", card.SiteId).First(&site).Error; err != nil {
-		return 0, 0
+		return 0, 0, err
 	}
 	if redeemerUserID == site.OwnerUserID {
-		return 0, 0
+		return 0, 0, nil
 	}
 	now := common.GetTimestamp()
 	faceCNY := QuotaToEstimatedCNY(int64(card.Quota))
-	bonus := applyTurnoverMilestonesWithTx(tx, &site, faceCNY, now)
+	bonus, err := applyTurnoverMilestonesWithTx(tx, &site, faceCNY, now)
+	if err != nil {
+		return 0, 0, err
+	}
 	site.UpdatedAt = now
 	if err := tx.Save(&site).Error; err != nil {
-		return 0, 0
+		return 0, 0, err
 	}
 	var buyer User
 	_ = tx.Select("username").Where("id = ?", redeemerUserID).First(&buyer).Error
-	_ = tx.Create(&AgentSiteLedger{
+	if err := tx.Create(&AgentSiteLedger{
 		SiteID:             site.ID,
 		OwnerUserID:        site.OwnerUserID,
 		EventType:          AgentLedgerCardRedeem,
@@ -654,54 +659,82 @@ func recordAgentSiteCardRedeemWithTx(tx *gorm.DB, card *Redemption, redeemerUser
 		WholesaleCostQuota: card.WholesaleCostQuota,
 		Note:               fmt.Sprintf("客户核销分站卡密 [%s]", card.Name),
 		CreatedAt:          now,
-	}).Error
-	return site.OwnerUserID, bonus
+	}).Error; err != nil {
+		return 0, 0, err
+	}
+	return site.OwnerUserID, bonus, nil
 }
 
 // settleAgentSiteOnlineOrderWithTx settles sub-site online recharge margin into
 // the sub-site owner's ledger atomically within the TopUp payment transaction.
-func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota int) (ownerID int, netProfit int, milestoneBonus int) {
+func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota int) (ownerID int, netProfit int, milestoneBonus int, err error) {
 	if tx == nil || topUp == nil || creditedQuota <= 0 {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	siteID := topUp.SiteId
 	var buyer User
 	if err := tx.Select("id", "username", "site_id").Where("id = ?", topUp.UserId).First(&buyer).Error; err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
 	if siteID <= 0 {
 		siteID = buyer.SiteId
 	}
 	if siteID <= 0 {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 
 	refNo := "topup:" + topUp.TradeNo
 	var existing int64
-	if err := tx.Model(&AgentSiteLedger{}).Where("ref_no = ?", refNo).Count(&existing).Error; err != nil || existing > 0 {
-		return 0, 0, 0
+	if err := tx.Model(&AgentSiteLedger{}).Where("ref_no = ?", refNo).Count(&existing).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	if existing > 0 {
+		return 0, 0, 0, nil
 	}
 
 	var site AgentSite
 	if err := lockForUpdate(tx).Where("id = ?", siteID).First(&site).Error; err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
 	if site.Status != AgentSiteStatusActive || buyer.Id == site.OwnerUserID {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 
-	grossQuotaDec := decimal.NewFromInt(int64(creditedQuota)).Mul(decimal.NewFromFloat(site.RetailMarkupRatio)).Round(0)
+	// Promotional quota and the site's current markup are not cash receipts.
+	if topUp.PaidReceipt == nil || common.QuotaPerUnit <= 0 {
+		return 0, 0, 0, nil
+	}
+	receipt := topUp.PaidReceipt
+	if _, known := receipt.AfterGatewayFee(); !known {
+		return 0, 0, 0, nil
+	}
+	grossMoney, _ := decimal.NewFromString(receipt.Amount)
+	grossCNYDec := grossMoney
+	switch receipt.Currency {
+	case "CNY":
+	case "USD":
+		grossCNYDec = grossMoney.Mul(decimal.NewFromFloat(EffectiveCNYPerUnit()))
+	default:
+		return 0, 0, 0, nil
+	}
+	grossQuotaDec := grossCNYDec.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).DivRound(decimal.NewFromFloat(EffectiveCNYPerUnit()), 0)
 	grossQuota, err := common.WalletQuotaFromDecimalStrict(grossQuotaDec)
-	if err != nil || grossQuota <= 0 {
-		return 0, 0, 0
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if grossQuota <= 0 {
+		return 0, 0, 0, nil
 	}
 	wholesaleQuotaDec := decimal.NewFromInt(int64(creditedQuota)).Mul(decimal.NewFromFloat(site.WholesaleRatio)).Ceil()
 	wholesaleQuota, err := common.WalletQuotaFromDecimalStrict(wholesaleQuotaDec)
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
-	gatewayFeeDec := decimal.NewFromInt(int64(grossQuota)).Mul(decimal.NewFromFloat(system_setting.DefaultGatewayFeeRatio)).Ceil()
-	gatewayFeeQuota, _ := common.WalletQuotaFromDecimalStrict(gatewayFeeDec)
+	gatewayFeeDec := decimal.NewFromInt(int64(grossQuota)).Mul(decimal.NewFromInt(int64(receipt.GatewayFeeBPS)).Shift(-4)).Ceil()
+	gatewayFeeQuota, err := common.WalletQuotaFromDecimalStrict(gatewayFeeDec)
+	if err != nil {
+		return 0, 0, 0, err
+	}
 
 	netProfitQuota := grossQuota - wholesaleQuota - gatewayFeeQuota
 	if netProfitQuota < 0 {
@@ -710,20 +743,23 @@ func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota i
 
 	maxProfitCurrent := int64(common.MaxWalletQuota) - int64(netProfitQuota)
 	if site.ProfitQuotaBalance > maxProfitCurrent || site.TotalProfitQuota > maxProfitCurrent {
-		return 0, 0, 0
+		return 0, 0, 0, ErrWalletQuotaLimitExceeded
 	}
 
 	now := common.GetTimestamp()
-	grossCNY := QuotaToEstimatedCNY(int64(grossQuota))
+	grossCNY := grossCNYDec.Round(2).InexactFloat64()
 	site.ProfitQuotaBalance += int64(netProfitQuota)
 	site.TotalProfitQuota += int64(netProfitQuota)
-	bonus := applyTurnoverMilestonesWithTx(tx, &site, grossCNY, now)
+	bonus, err := applyTurnoverMilestonesWithTx(tx, &site, grossCNY, now)
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	site.UpdatedAt = now
 	if err := tx.Save(&site).Error; err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
 
-	_ = tx.Create(&AgentSiteLedger{
+	if err := tx.Create(&AgentSiteLedger{
 		SiteID:             site.ID,
 		OwnerUserID:        site.OwnerUserID,
 		EventType:          AgentLedgerOnlineSplit,
@@ -736,9 +772,11 @@ func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota i
 		NetProfitQuota:     int64(netProfitQuota),
 		Note:               "子站客户在线充值自动差价分账",
 		CreatedAt:          now,
-	}).Error
+	}).Error; err != nil {
+		return 0, 0, 0, err
+	}
 
-	return site.OwnerUserID, netProfitQuota, bonus
+	return site.OwnerUserID, netProfitQuota, bonus, nil
 }
 
 // SettleAgentSiteProfit transfers accumulated sub-site profit either into the

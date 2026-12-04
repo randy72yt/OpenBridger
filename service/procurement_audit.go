@@ -158,10 +158,11 @@ type RequestFundingEvidence struct {
 // A gross receipt allocation at full use of the originally scheduled allowance.
 // Refunds, fees, manual resets and unused quota are not settled by this estimate.
 type SubscriptionFullUseEstimate struct {
-	Amount             decimal.Decimal `json:"gross_amount"`
-	Currency           string          `json:"currency"`
-	ConsumedQuota      int64           `json:"subscription_consumed"`
-	ScheduledTermQuota int64           `json:"scheduled_term_quota"`
+	Amount             decimal.Decimal  `json:"gross_amount"`
+	AfterFeeAmount     *decimal.Decimal `json:"after_fee_amount,omitempty"`
+	Currency           string           `json:"currency"`
+	ConsumedQuota      int64            `json:"subscription_consumed"`
+	ScheduledTermQuota int64            `json:"scheduled_term_quota"`
 }
 
 func estimateSubscriptionFullUse(receipt *model.PaymentReceipt, consumed, scheduled *int64) *SubscriptionFullUseEstimate {
@@ -176,12 +177,17 @@ func estimateSubscriptionFullUse(receipt *model.PaymentReceipt, consumed, schedu
 		return nil
 	}
 	// Quota is int64 and receipts may have eight decimal places.
-	return &SubscriptionFullUseEstimate{
+	estimate := &SubscriptionFullUseEstimate{
 		Amount:             gross.Mul(decimal.NewFromInt(*consumed)).DivRound(decimal.NewFromInt(*scheduled), 28),
 		Currency:           receipt.Currency,
 		ConsumedQuota:      *consumed,
 		ScheduledTermQuota: *scheduled,
 	}
+	if net, known := receipt.AfterGatewayFee(); known {
+		portion := net.Mul(decimal.NewFromInt(*consumed)).DivRound(decimal.NewFromInt(*scheduled), 28)
+		estimate.AfterFeeAmount = &portion
+	}
+	return estimate
 }
 
 // Read the successful provider callback already saved with the order.
@@ -191,7 +197,11 @@ func subscriptionOrderReceipt(order *model.SubscriptionOrder) *model.PaymentRece
 		return nil
 	}
 	if order.PaidReceipt != nil {
-		return model.NewPaymentReceipt(order.PaidReceipt.Amount, order.PaidReceipt.Currency)
+		receipt := model.NewPaymentReceipt(order.PaidReceipt.Amount, order.PaidReceipt.Currency)
+		if receipt != nil {
+			receipt.GatewayFeeBPS = order.PaidReceipt.GatewayFeeBPS
+		}
+		return receipt
 	}
 	if order.ProviderPayload == "" {
 		return nil

@@ -27,6 +27,7 @@ type AgentPlanPublicView struct {
 }
 
 type AgentProgramPublicSummary struct {
+	GatewayFeeRatio        float64               `json:"gateway_fee_ratio"`
 	Enabled                bool                  `json:"enabled"`
 	SubdomainBase          string                `json:"subdomain_base"`
 	RebateRatio            float64               `json:"rebate_ratio"`
@@ -47,6 +48,7 @@ func BuildAgentProgramPublicSummary() AgentProgramPublicSummary {
 	}
 	return AgentProgramPublicSummary{
 		Enabled:                cfg.Enabled,
+		GatewayFeeRatio:        system_setting.DefaultGatewayFeeRatio,
 		SubdomainBase:          cfg.SubdomainBase,
 		RebateRatio:            cfg.RebateRatio,
 		MinWithdrawalCNY:       cfg.MinWithdrawalCNY,

@@ -707,7 +707,7 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	}
 	require.NoError(t, subOrder.Insert())
 
-	alreadyDone, err := model.RechargeEpay(subOrder.TradeNo, "alipay", "127.0.0.1")
+	alreadyDone, err := model.RechargeEpay(subOrder.TradeNo, "alipay", "127.0.0.1", model.NewPaymentReceipt("3150", "CNY"))
 	require.NoError(t, err)
 	assert.False(t, alreadyDone)
 
@@ -715,7 +715,10 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, reloadedSite.FeeRebated, "90-day ¥1,000 turnover target must auto-rebate ¥98 fee")
 	assert.InDelta(t, 0.80, reloadedSite.WholesaleRatio, 0.0001, "crossing ¥3,000 turnover must auto-upgrade to 8.0折 Silver")
-	assert.Greater(t, reloadedSite.ProfitQuotaBalance, int64(60000000))
+	var split model.AgentSiteLedger
+	require.NoError(t, db.Where("ref_no = ?", "topup:"+subOrder.TradeNo).First(&split).Error)
+	assert.EqualValues(t, 17500000, split.GatewayFeeQuota)
+	assert.EqualValues(t, 218750000-148750000-17500000, split.NetProfitQuota)
 
 	// Owner received ¥98 (~6,805,556 quota) milestone rebate in main wholesale wallet!
 	walletAfterMilestone := model.User{}

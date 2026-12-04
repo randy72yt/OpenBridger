@@ -142,6 +142,34 @@ func GetSupplierCharges(c *gin.Context) {
 	common.ApiSuccess(c, rows)
 }
 
+func ReconcileWalletStatement(c *gin.Context) {
+	var input service.WalletStatement
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result, err := service.ReconcileWalletStatement(input)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, result)
+}
+
+func ReconcileSubscriptionStatement(c *gin.Context) {
+	var input service.SubscriptionCashStatement
+	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &input); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result, err := service.ReconcileSubscriptionStatement(input)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, result)
+}
+
 func PreviewModelCatalog(c *gin.Context) {
 	var input service.CatalogReviewInput
 	if err := common.DecodeJson(http.MaxBytesReader(c.Writer, c.Request.Body, 4<<20), &input); err != nil {

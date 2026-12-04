@@ -30,6 +30,8 @@ type BusinessDashboardRates struct {
 }
 
 type BusinessDashboardSummary struct {
+	AfterGatewayFeeUSD *float64 `json:"after_gateway_fee_usd"`
+
 	CashRevenueUSD          float64  `json:"cash_revenue_usd"`
 	TopUpRevenueUSD         float64  `json:"topup_revenue_usd"`
 	SubscriptionRevenueUSD  float64  `json:"subscription_revenue_usd"`
@@ -287,7 +289,8 @@ func ComputeBusinessDashboard(
 		stat.RevenueUSD += usd
 	}
 
-	var topUpRevenueUSD, subscriptionRevenueUSD float64
+	var topUpRevenueUSD, subscriptionRevenueUSD, afterFeeUSD float64
+	feeCoverageComplete := true
 	var paidOrderCount, unverifiedCashOrders int64
 	addReceipt := func(orderType, provider, method string, userID int, ts int64, receipt *model.PaymentReceipt) float64 {
 		pt := ensureDay(ts)
@@ -316,6 +319,15 @@ func ComputeBusinessDashboard(
 		}
 		if userID > 0 {
 			payingUserSet[userID] = struct{}{}
+		}
+		if net, ok := receipt.AfterGatewayFee(); ok {
+			value := net.InexactFloat64()
+			if receipt.Currency == "CNY" {
+				value /= rates.USDExchangeRate
+			}
+			afterFeeUSD += value
+		} else {
+			feeCoverageComplete = false
 		}
 		addPaymentChannelOrder(orderType, provider, method, receipt.Currency, original, usd)
 		if pt != nil {
@@ -664,6 +676,10 @@ func ComputeBusinessDashboard(
 		ChannelBalanceUSD:       roundMoney(totalChannelBalanceUSD),
 	}
 
+	if feeCoverageComplete && unverifiedCashOrders == 0 {
+		rounded := roundMoney(afterFeeUSD)
+		summary.AfterGatewayFeeUSD = &rounded
+	}
 	return &BusinessDashboardData{
 		Summary:         summary,
 		DailyTrend:      dailyTrend,

@@ -39,6 +39,7 @@ import { useDebounce } from '@/hooks/use-debounce'
 
 import { SettingsCard } from '../components/settings-card'
 import { SettingsSection } from '../components/settings-section'
+import { CashReconciliationCard } from './cash-reconciliation-card'
 import { SupplierLedgerCard } from './supplier-ledger-card'
 import { ModelFallbackPreviewCard } from './model-fallback-preview'
 import {
@@ -475,6 +476,7 @@ export function PricingControlSection() {
       </div>
 
       <SupplierLedgerCard />
+      <CashReconciliationCard />
       <ModelFallbackPreviewCard policies={policies} />
 
       <div

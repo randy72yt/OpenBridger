@@ -63,13 +63,14 @@ export function ProfitCalculator(props: ProfitCalculatorProps) {
   const proPrice =
     props.program.plans.find((p) => p.code === 'pro_198')?.price_cny ?? 198
 
+  const feeRatio = props.program.gateway_fee_ratio ?? 0.08
   const campusMonthlyProfit = Math.max(
     0,
-    Math.round(grossSubsiteRevenue * 0.985 - baseVolumeCNY * campusDiscount)
+    Math.round(grossSubsiteRevenue * (1 - feeRatio) - baseVolumeCNY * campusDiscount)
   )
   const proMonthlyProfit = Math.max(
     0,
-    Math.round(grossSubsiteRevenue * 0.985 - baseVolumeCNY * proDiscount)
+    Math.round(grossSubsiteRevenue * (1 - feeRatio) - baseVolumeCNY * proDiscount)
   )
   const proYearlyProfit = proMonthlyProfit * 12
   const paybackDays =
@@ -227,6 +228,7 @@ export function ProfitCalculator(props: ProfitCalculatorProps) {
 
             <p className='text-muted-foreground text-xs leading-relaxed'>
               {t('agentJoin.calc.milestoneHint', {
+                fee: Math.round(feeRatio * 100),
                 gross: Math.round(grossSubsiteRevenue).toLocaleString(),
               })}
             </p>

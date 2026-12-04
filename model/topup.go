@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -16,8 +17,25 @@ import (
 
 // PaymentReceipt is the gross amount reported by the payment provider.
 type PaymentReceipt struct {
-	Amount   string `json:"amount"`
-	Currency string `json:"currency"`
+	Amount        string `json:"amount"`
+	Currency      string `json:"currency"`
+	GatewayFeeBPS int    `json:"gateway_fee_bps,omitempty"`
+}
+
+// AtPayment captures the fee policy once, when an external payment succeeds.
+func (r PaymentReceipt) AtPayment() *PaymentReceipt {
+	r.GatewayFeeBPS = system_setting.GatewayFeeBPS
+	return &r
+}
+
+// AfterGatewayFee uses the receipt's rate in its original currency. Legacy
+// receipts have no fee evidence. Provider refunds are reconciled separately.
+func (r PaymentReceipt) AfterGatewayFee() (decimal.Decimal, bool) {
+	if r.GatewayFeeBPS <= 0 || r.GatewayFeeBPS > 10_000 || NewPaymentReceipt(r.Amount, r.Currency) == nil {
+		return decimal.Zero, false
+	}
+	gross, _ := decimal.NewFromString(r.Amount)
+	return gross.Mul(decimal.NewFromInt(int64(10_000 - r.GatewayFeeBPS))).Shift(-4), true
 }
 
 var receiptDecimal = regexp.MustCompile(`^[0-9]{1,15}(\.[0-9]{1,8})?$`)
@@ -291,7 +309,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, r
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if len(receipt) == 1 && receipt[0] != nil {
-			topUp.PaidReceipt = receipt[0]
+			topUp.PaidReceipt = receipt[0].AtPayment()
 		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
@@ -300,8 +318,9 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, r
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		siteOwnerID, _, siteBonus = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
-		return nil
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		return splitErr
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
@@ -357,7 +376,7 @@ func Recharge(referenceId string, customerId string, callerIp string, receipt ..
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if len(receipt) == 1 && receipt[0] != nil {
-			topUp.PaidReceipt = receipt[0]
+			topUp.PaidReceipt = receipt[0].AtPayment()
 		}
 		err = tx.Save(topUp).Error
 		if err != nil {
@@ -374,8 +393,9 @@ func Recharge(referenceId string, customerId string, callerIp string, receipt ..
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quota)
-		siteOwnerID, _, siteBonus = settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
-		return nil
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
+		return splitErr
 	})
 
 	if err != nil {
@@ -605,7 +625,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		_, _, _ = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		if _, _, _, err := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd); err != nil {
+			return err
+		}
 
 		userId = topUp.UserId
 		payMoney = topUp.Money
@@ -656,7 +678,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if len(receipt) == 1 && receipt[0] != nil {
-			topUp.PaidReceipt = receipt[0]
+			topUp.PaidReceipt = receipt[0].AtPayment()
 		}
 		err = tx.Save(topUp).Error
 		if err != nil {
@@ -691,8 +713,8 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quota)
-		_, _, _ = settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
-		return nil
+		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
+		return splitErr
 	})
 
 	if err != nil {
@@ -749,7 +771,7 @@ func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) 
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if len(receipt) == 1 && receipt[0] != nil {
-			topUp.PaidReceipt = receipt[0]
+			topUp.PaidReceipt = receipt[0].AtPayment()
 		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
@@ -759,8 +781,8 @@ func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) 
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		_, _, _ = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
-		return nil
+		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		return splitErr
 	})
 
 	if err != nil {
@@ -819,7 +841,7 @@ func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if len(receipt) == 1 && receipt[0] != nil {
-			topUp.PaidReceipt = receipt[0]
+			topUp.PaidReceipt = receipt[0].AtPayment()
 		}
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
@@ -829,8 +851,8 @@ func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		_, _, _ = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
-		return nil
+		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		return splitErr
 	})
 
 	if err != nil {
