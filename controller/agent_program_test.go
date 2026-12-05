@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/common/testdb"
 	"github.com/QuantumNous/new-api/middleware"
@@ -727,7 +730,7 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	chkCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/waffo/pay", nil)
 	chkCtx.Request.Host = "quantumlab.partner.openbridger.com"
 	middleware.ResolveVirtualAgentSite()(chkCtx)
-	payMoney, scaledQuota, resolvedSiteID, blockedMsg := resolveVirtualSiteCheckout(chkCtx, 100, 500000, false)
+	payMoney, scaledQuota, resolvedSiteID, _, blockedMsg := resolveVirtualSiteCheckout(chkCtx, 100, 500000, false)
 	assert.Empty(t, blockedMsg)
 	assert.Equal(t, site.ID, resolvedSiteID)
 	assert.InDelta(t, 100.0, payMoney, 0.001)
@@ -760,4 +763,177 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	finalSite, err := model.GetAgentSiteByID(site.ID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), finalSite.ProfitQuotaBalance)
+}
+
+func TestVirtualSiteOrderSnapshotAndSuspendedSettlement(t *testing.T) {
+	db := setupAgentProgramTestDB(t)
+	owner := model.User{Username: "snapshot-owner", AffCode: "snap01", Quota: 1000000}
+	buyer := model.User{Username: "snapshot-buyer", AffCode: "snap02", Group: "default"}
+	require.NoError(t, db.Create(&owner).Error)
+	require.NoError(t, db.Create(&buyer).Error)
+	site := model.AgentSite{
+		OwnerUserID: owner.Id, SiteName: "Snapshot Site", SubdomainSlug: "snapshot",
+		CustomDomain: "snapshot.example.test", Status: model.AgentSiteStatusActive,
+		SupportOnlineTopup: true, RetailMarkupRatio: 1.25, WholesaleRatio: .85,
+		TotalGrossTurnoverCNY: 2990,
+	}
+	require.NoError(t, db.Create(&site).Error)
+	require.NoError(t, db.Model(&buyer).Update("site_id", site.ID).Error)
+	card := model.Redemption{Name: "snapshot card", Key: "snapshot-card", UserId: owner.Id, SiteId: site.ID, Status: common.RedemptionCodeStatusEnabled, Quota: 500}
+	require.NoError(t, card.Insert())
+	address, merchant, key := operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey
+	setting := operation_setting.GetGeneralSetting()
+	display := setting.QuotaDisplayType
+	payMethods := operation_setting.PayMethods
+	t.Cleanup(func() {
+		operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = address, merchant, key
+		setting.QuotaDisplayType = display
+		operation_setting.PayMethods = payMethods
+	})
+	operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = "http://127.0.0.1:1", "fixture", "only-for-test"
+	operation_setting.PayMethods = []map[string]string{{"type": "alipay"}}
+	setting.QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+
+	r := gin.New()
+	currentUserID := buyer.Id
+	r.Use(middleware.ResolveVirtualAgentSite(), func(c *gin.Context) {
+		c.Set("id", currentUserID)
+		c.Next()
+	})
+	r.POST("/pay", RequestEpay)
+	r.POST("/callback", EpayNotify)
+	r.POST("/redeem", middleware.RequireActiveAgentSite(), TopUp)
+	r.POST("/subscription", middleware.RequireActiveAgentSite(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	const host = "snapshot.partner.openbridger.com"
+	pay := func(host string) (string, map[string]string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/pay", strings.NewReader(`{"amount":10,"payment_method":"alipay"}`))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		var body struct {
+			Message string
+			Data    any
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &body))
+		if body.Message != "success" {
+			msg, _ := body.Data.(string)
+			return msg, nil
+		}
+		var success struct{ Data map[string]string }
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &success))
+		return body.Message, success.Data
+	}
+	complete := func(params map[string]string) {
+		t.Helper()
+		form := url.Values{}
+		for k, v := range epay.GenerateParams(map[string]string{
+			"pid": "fixture", "out_trade_no": params["out_trade_no"], "trade_no": "mock-" + params["out_trade_no"],
+			"type": "alipay", "trade_status": "TRADE_SUCCESS", "money": params["money"],
+		}, "only-for-test") {
+			form.Set(k, v)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/callback", strings.NewReader(form.Encode()))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, "success", rec.Body.String())
+	}
+
+	msg, pending := pay(host)
+	require.Equal(t, "success", msg)
+	msg, crossing := pay(host)
+	require.Equal(t, "success", msg)
+	var saved model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", pending["out_trade_no"]).First(&saved).Error)
+	require.NotNil(t, saved.SiteWholesaleRatio)
+	assert.InDelta(t, .85, *saved.SiteWholesaleRatio, .00001)
+	assert.EqualValues(t, 5000000, saved.CreditQuota)
+	assert.Equal(t, "90.00", pending["money"])
+
+	complete(crossing)
+	reloaded, err := model.GetAgentSiteByID(site.ID)
+	require.NoError(t, err)
+	require.InDelta(t, .80, reloaded.WholesaleRatio, .00001)
+	profitBefore := reloaded.ProfitQuotaBalance
+	msg, atSilver := pay(host)
+	require.Equal(t, "success", msg)
+	var silver model.TopUp
+	require.NoError(t, db.Where("trade_no = ?", atSilver["out_trade_no"]).First(&silver).Error)
+	require.NotNil(t, silver.SiteWholesaleRatio)
+	assert.InDelta(t, .80, *silver.SiteWholesaleRatio, .00001, "new checkout must read current tier even with warmed branding cache")
+	msg, boundMainParams := pay("openbridger.example.test")
+	require.Equal(t, "success", msg)
+	boundMainOrder := model.GetTopUpByTradeNo(boundMainParams["out_trade_no"])
+	require.NotNil(t, boundMainOrder)
+	require.NotNil(t, boundMainOrder.SiteWholesaleRatio)
+	assert.Equal(t, site.ID, boundMainOrder.SiteId)
+	assert.InDelta(t, .80, *boundMainOrder.SiteWholesaleRatio, .00001)
+	assert.Equal(t, "72.00", boundMainParams["money"])
+
+	require.NoError(t, db.Model(&site).Update("status", model.AgentSiteStatusSuspended).Error)
+	for _, checkoutHost := range []string{host, site.CustomDomain, "openbridger.example.test"} {
+		msg, data := pay(checkoutHost)
+		assert.Equal(t, model.ErrAgentSiteSuspended.Error(), msg)
+		assert.Nil(t, data)
+	}
+	for _, route := range []string{"/redeem", "/subscription"} {
+		req := httptest.NewRequest(http.MethodPost, route, strings.NewReader(`{"key":"snapshot-card"}`))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+	}
+	_, err = model.RedeemForSite(card.Key, buyer.Id, site.ID)
+	require.ErrorIs(t, err, model.ErrRedeemFailed)
+	unchangedCard, err := model.GetRedemptionById(card.Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.RedemptionCodeStatusEnabled, unchangedCard.Status)
+
+	complete(pending)
+	complete(pending)
+	paid := model.GetTopUpByTradeNo(pending["out_trade_no"])
+	require.NotNil(t, paid)
+	assert.Equal(t, common.TopUpStatusSuccess, paid.Status)
+	var entries []model.AgentSiteLedger
+	require.NoError(t, db.Where("ref_no = ?", "topup:"+paid.TradeNo).Find(&entries).Error)
+	require.Len(t, entries, 1)
+	split := entries[0]
+	assert.Equal(t, model.AgentLedgerOnlineSplit, split.EventType)
+	assert.EqualValues(t, 4250000, split.WholesaleCostQuota)
+	assert.EqualValues(t, 500000, split.GatewayFeeQuota)
+	assert.EqualValues(t, 1500000, split.NetProfitQuota)
+	assert.InDelta(t, 90, split.GrossAmountCNY, .001)
+	require.NoError(t, db.First(&buyer, buyer.Id).Error)
+	assert.EqualValues(t, 10000000, buyer.Quota)
+
+	for _, target := range []string{"wallet", "withdraw"} {
+		_, err := model.SettleAgentSiteProfit(owner.Id, target)
+		assert.ErrorIs(t, err, model.ErrAgentSiteSuspended)
+	}
+	frozen, err := model.GetAgentSiteByID(site.ID)
+	require.NoError(t, err)
+	assert.Equal(t, profitBefore+split.NetProfitQuota, frozen.ProfitQuotaBalance)
+	assert.InDelta(t, 3170, frozen.TotalGrossTurnoverCNY, .001)
+	require.NoError(t, db.First(&owner, owner.Id).Error)
+	assert.Equal(t, 1000000, owner.Quota)
+	assert.Zero(t, owner.AffQuota)
+
+	// A suspended custom host must not fall through to the main-site checkout,
+	// and a separate main-site customer still gets an ordinary, unsnapshotted order.
+	currentUserID = owner.Id
+	msg, mainParams := pay("openbridger.example.test")
+	require.Equal(t, "success", msg)
+	mainOrder := model.GetTopUpByTradeNo(mainParams["out_trade_no"])
+	require.NotNil(t, mainOrder)
+	assert.Zero(t, mainOrder.SiteId)
+	assert.Nil(t, mainOrder.SiteWholesaleRatio)
+
+	require.NoError(t, db.Model(&site).Update("status", model.AgentSiteStatusActive).Error)
+	moved, err := model.SettleAgentSiteProfit(owner.Id, "wallet")
+	require.NoError(t, err)
+	assert.Equal(t, frozen.ProfitQuotaBalance, moved)
 }

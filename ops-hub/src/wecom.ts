@@ -80,15 +80,26 @@ export async function sendWeComCard(env: Env, card: WeComCardMessage): Promise<v
       if (!resp.ok) {
         throw new Error(`WeCom send HTTP ${resp.status}`)
       }
-      const data = (await resp.json()) as { errcode?: number; errmsg?: string }
-      if (data.errcode === 0) {
+      const data = (await resp.json()) as {
+        errcode?: number
+        invaliduser?: string
+        invalidparty?: string
+        invalidtag?: string
+        unlicenseduser?: string
+      } | null
+      if (data?.errcode === 0) {
+        const rejected = (['invaliduser', 'invalidparty', 'invalidtag', 'unlicenseduser'] as const)
+          .filter((field) => Boolean(data[field]))
+        if (rejected.length > 0) {
+          throw new Error(`WeCom send rejected recipients: ${rejected.join(', ')}`)
+        }
         return
       }
       // Expired or invalid access_token: refresh once and retry
-      if (!force && (data.errcode === 40014 || data.errcode === 42001)) {
+      if (!force && (data?.errcode === 40014 || data?.errcode === 42001)) {
         continue
       }
-      throw new Error(`WeCom send errcode=${data.errcode ?? -1}`)
+      throw new Error(`WeCom send errcode=${data?.errcode ?? -1}`)
     }
     return
   }
@@ -108,6 +119,10 @@ export async function sendWeComCard(env: Env, card: WeComCardMessage): Promise<v
     })
     if (!resp.ok) {
       throw new Error(`WeCom webhook HTTP ${resp.status}`)
+    }
+    const data = (await resp.json()) as { errcode?: number } | null
+    if (data?.errcode !== 0) {
+      throw new Error(`WeCom webhook errcode=${data?.errcode ?? -1}`)
     }
     return
   }

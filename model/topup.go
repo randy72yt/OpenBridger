@@ -84,11 +84,13 @@ type TopUp struct {
 	// CreditQuota 是下单时按用户选定的面额定下来的钱包额度，避免在回调里由
 	// 取整后的 Amount 反推导致少充（CNY 展示模式下 ¥10 曾被截成 1 美元=¥7.2）。
 	// 0 表示历史订单，回落到 Amount/Money 换算。
-	CreditQuota  int64  `json:"credit_quota" gorm:"default:0"`
-	SiteId       int64  `json:"site_id,omitempty" gorm:"type:bigint;default:0;column:site_id;index"`
-	CreateTime   int64  `json:"create_time"`
-	CompleteTime int64  `json:"complete_time"`
-	Status       string `json:"status"`
+	CreditQuota int64 `json:"credit_quota" gorm:"default:0"`
+	SiteId      int64 `json:"site_id,omitempty" gorm:"type:bigint;default:0;column:site_id;index"`
+	// Nil for main-site and pre-snapshot orders.
+	SiteWholesaleRatio *float64 `json:"-" gorm:"type:decimal(10,4)"`
+	CreateTime         int64    `json:"create_time"`
+	CompleteTime       int64    `json:"complete_time"`
+	Status             string   `json:"status"`
 }
 
 const (

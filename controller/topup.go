@@ -324,13 +324,24 @@ func resolveVirtualSiteCheckout(
 	basePayMoney float64,
 	baseCreditQuota int,
 	scaleMoney bool,
-) (payMoney float64, creditQuota int, siteID int64, blockedMsg string) {
-	vsite := middleware.GetVirtualAgentSite(c)
+) (payMoney float64, creditQuota int, siteID int64, wholesaleRatio *float64, blockedMsg string) {
+	vsite, matchedHost, err := middleware.ResolveAgentSiteForFinancialAction(c)
+	if errors.Is(err, model.ErrAgentSiteSuspended) {
+		return 0, 0, 0, nil, err.Error()
+	}
+	if err != nil {
+		return 0, 0, 0, nil, "暂时无法读取站点支付配置，请稍后重试"
+	}
 	if vsite == nil {
-		return basePayMoney, baseCreditQuota, 0, ""
+		return basePayMoney, baseCreditQuota, 0, nil, ""
 	}
 	if !vsite.SupportOnlineTopup {
-		return 0, 0, 0, "当前分站暂未开启在线直充，请联系站长使用充值卡密兑换"
+		return 0, 0, 0, nil, "当前分站暂未开启在线直充，请联系站长使用充值卡密兑换"
+	}
+	// A buyer registered to a sub-site can also check out on the main host.
+	// Keep that host's retail quote, but freeze the attributed wholesale rate.
+	if !matchedHost {
+		return basePayMoney, baseCreditQuota, vsite.ID, &vsite.WholesaleRatio, ""
 	}
 	payMoney = basePayMoney
 	creditQuota = baseCreditQuota
@@ -347,12 +358,12 @@ func resolveVirtualSiteCheckout(
 				Floor()
 			q, err := common.WalletQuotaFromDecimalStrict(scaled)
 			if err != nil || q <= 0 {
-				return 0, 0, siteID, "充值金额过低"
+				return 0, 0, siteID, nil, "充值金额过低"
 			}
 			creditQuota = q
 		}
 	}
-	return payMoney, creditQuota, siteID, ""
+	return payMoney, creditQuota, siteID, &vsite.WholesaleRatio, ""
 }
 
 func RequestEpay(c *gin.Context) {
@@ -382,7 +393,7 @@ func RequestEpay(c *gin.Context) {
 		return
 	}
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(
+	payMoney, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(
 		c,
 		getPayMoney(req.Amount, group),
 		baseCreditQuota,
@@ -435,16 +446,17 @@ func RequestEpay(c *gin.Context) {
 		amount = normalizeTopupAmountUSD(amount).IntPart()
 	}
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          amount,
-		Money:           payMoney,
-		TradeNo:         tradeNo,
-		PaymentMethod:   req.PaymentMethod,
-		PaymentProvider: model.PaymentProviderEpay,
-		CreditQuota:     int64(creditQuota),
-		SiteId:          siteID,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		UserId:             id,
+		Amount:             amount,
+		Money:              payMoney,
+		TradeNo:            tradeNo,
+		PaymentMethod:      req.PaymentMethod,
+		PaymentProvider:    model.PaymentProviderEpay,
+		CreditQuota:        int64(creditQuota),
+		SiteId:             siteID,
+		SiteWholesaleRatio: wholesaleRatio,
+		CreateTime:         time.Now().Unix(),
+		Status:             common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
@@ -612,7 +624,7 @@ func RequestAmount(c *gin.Context) {
 		return
 	}
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getPayMoney(req.Amount, group), 0, isNonCNY)
+	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getPayMoney(req.Amount, group), 0, isNonCNY)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return

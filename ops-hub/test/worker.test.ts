@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import worker from '../src/index'
 import { runHealthAndAlertPass } from '../src/monitor'
+import { sendWeComCard } from '../src/wecom'
 import type { Env, KVStoreLike } from '../src/types'
 
 function createMemoryKV(): KVStoreLike {
@@ -126,6 +127,7 @@ describe('ops-hub authentication, CSRF, lockout, and alert engine', () => {
     const env = createTestEnv()
     const pushedCards: string[] = []
 
+    let acceptPush = false
     let nodeOnline = false
     let modelAvail = 60.0
 
@@ -193,12 +195,17 @@ describe('ops-hub authentication, CSRF, lockout, and alert engine', () => {
         const reqObj = input as Request
         pushedCards.push(url)
         void reqObj
-        return new Response(JSON.stringify({ errcode: 0, errmsg: 'ok' }), { status: 200 })
+        return new Response(JSON.stringify({ errcode: acceptPush ? 0 : 93000 }), { status: 200 })
       }
       throw new Error(`Unexpected fetch: ${url}`)
     })
 
     try {
+      await expect(runHealthAndAlertPass(env)).rejects.toThrow(/errcode=93000/)
+      expect(pushedCards).toHaveLength(1)
+      pushedCards.length = 0
+      acceptPush = true
+
       // Pass 1: fires 2 alerts (degraded OB model + offline NetGo node)
       await runHealthAndAlertPass(env)
       expect(pushedCards.length).toBe(2)
@@ -212,6 +219,60 @@ describe('ops-hub authentication, CSRF, lockout, and alert engine', () => {
       modelAvail = 99.5
       await runHealthAndAlertPass(env)
       expect(pushedCards.length).toBe(4)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+})
+
+describe('WeCom delivery acknowledgments', () => {
+  const card = { title: 'Test', description: 'Test alert' }
+
+  it.each([
+    ['nonzero errcode', '{"errcode":93000}', /errcode=93000/],
+    ['missing errcode', '{}', /errcode=-1/],
+    ['string errcode', '{"errcode":"0"}', /errcode/],
+    ['malformed JSON', '<html>', SyntaxError],
+    ['JSON null', 'null', /errcode=-1/],
+  ] as const)('rejects a webhook with %s despite HTTP 200', async (_label, body, error) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(body))
+    try {
+      await expect(sendWeComCard(createTestEnv(), card)).rejects.toThrow(error)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it.each(['invaliduser', 'invalidparty', 'invalidtag', 'unlicenseduser'] as const)(
+    'rejects partial delivery on message/send when %s is populated',
+    async (field) => {
+      const env = { ...createTestEnv(), WECOM_CORP_ID: 'test-corp', WECOM_CORP_SECRET: 'test-secret', WECOM_AGENT_ID: '1' }
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(Response.json({ errcode: 0, access_token: 'test-token' }))
+        .mockResolvedValueOnce(Response.json({ errcode: 0, [field]: 'test-recipient' }))
+        .mockResolvedValueOnce(Response.json({ errcode: 0, invaliduser: '', invalidparty: '', invalidtag: '', unlicenseduser: '' }))
+      try {
+        await expect(sendWeComCard(env, card)).rejects.toThrow(new RegExp(field))
+        expect(fetchSpy).toHaveBeenCalledTimes(2)
+        await expect(sendWeComCard(env, card)).resolves.toBeUndefined()
+        expect(fetchSpy).toHaveBeenCalledTimes(3)
+      } finally {
+        fetchSpy.mockRestore()
+      }
+    }
+  )
+
+  it('preserves a single expired-token refresh for a self-built application', async () => {
+    const env = { ...createTestEnv(), WECOM_CORP_ID: 'test-corp', WECOM_CORP_SECRET: 'test-secret', WECOM_AGENT_ID: '1' }
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ errcode: 0, access_token: 'old-token' }))
+      .mockResolvedValueOnce(Response.json({ errcode: 42001 }))
+      .mockResolvedValueOnce(Response.json({ errcode: 0, access_token: 'new-token' }))
+      .mockResolvedValueOnce(Response.json({ errcode: 0 }))
+    try {
+      await expect(sendWeComCard(env, card)).resolves.toBeUndefined()
+      expect(fetchSpy).toHaveBeenCalledTimes(4)
+      expect(String(fetchSpy.mock.calls[3][0])).toContain('new-token')
     } finally {
       fetchSpy.mockRestore()
     }

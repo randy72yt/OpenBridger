@@ -45,7 +45,7 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 	}
 
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPancakePayMoney(req.Amount, group), 0, isNonCNY)
+	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPancakePayMoney(req.Amount, group), 0, isNonCNY)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return
@@ -389,7 +389,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(
+	payMoney, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(
 		c,
 		getWaffoPancakePayMoney(req.Amount, group),
 		baseCreditQuota,
@@ -406,16 +406,17 @@ func RequestWaffoPancakePay(c *gin.Context) {
 
 	tradeNo := fmt.Sprintf("WAFFO_PANCAKE-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          normalizeWaffoPancakeTopUpAmount(req.Amount),
-		Money:           payMoney,
-		TradeNo:         tradeNo,
-		PaymentMethod:   model.PaymentMethodWaffoPancake,
-		PaymentProvider: model.PaymentProviderWaffoPancake,
-		CreditQuota:     int64(creditQuota),
-		SiteId:          siteID,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		UserId:             id,
+		Amount:             normalizeWaffoPancakeTopUpAmount(req.Amount),
+		Money:              payMoney,
+		TradeNo:            tradeNo,
+		PaymentMethod:      model.PaymentMethodWaffoPancake,
+		PaymentProvider:    model.PaymentProviderWaffoPancake,
+		CreditQuota:        int64(creditQuota),
+		SiteId:             siteID,
+		SiteWholesaleRatio: wholesaleRatio,
+		CreateTime:         time.Now().Unix(),
+		Status:             common.TopUpStatusPending,
 	}
 	if err := topUp.Insert(); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo Pancake 创建充值订单失败 user_id=%d trade_no=%s amount=%d error=%q", id, tradeNo, req.Amount, err.Error()))

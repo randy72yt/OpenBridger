@@ -104,7 +104,7 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 		return
 	}
 	baseCreemQuota, _ := common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(selectedProduct.Quota))
-	_, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(c, selectedProduct.Price, baseCreemQuota, false)
+	_, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(c, selectedProduct.Price, baseCreemQuota, false)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return
@@ -122,16 +122,17 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 
 	// 先创建订单记录，使用产品配置的金额和充值额度
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          selectedProduct.Quota, // 充值额度
-		Money:           selectedProduct.Price, // 支付金额
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodCreem,
-		PaymentProvider: model.PaymentProviderCreem,
-		CreditQuota:     int64(creditQuota),
-		SiteId:          siteID,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		UserId:             id,
+		Amount:             selectedProduct.Quota, // 充值额度
+		Money:              selectedProduct.Price, // 支付金额
+		TradeNo:            referenceId,
+		PaymentMethod:      model.PaymentMethodCreem,
+		PaymentProvider:    model.PaymentProviderCreem,
+		CreditQuota:        int64(creditQuota),
+		SiteId:             siteID,
+		SiteWholesaleRatio: wholesaleRatio,
+		CreateTime:         time.Now().Unix(),
+		Status:             common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {

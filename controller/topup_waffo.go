@@ -139,7 +139,7 @@ func RequestWaffoAmount(c *gin.Context) {
 	}
 
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPayMoney(float64(req.Amount), group), 0, isNonCNY)
+	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPayMoney(float64(req.Amount), group), 0, isNonCNY)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return
@@ -219,7 +219,7 @@ func RequestWaffoPay(c *gin.Context) {
 		return
 	}
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(
+	payMoney, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(
 		c,
 		getWaffoPayMoney(float64(req.Amount), group),
 		baseCreditQuota,
@@ -254,16 +254,17 @@ func RequestWaffoPay(c *gin.Context) {
 
 	// 创建本地订单
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          amount,
-		Money:           payMoney,
-		TradeNo:         merchantOrderId,
-		PaymentMethod:   model.PaymentMethodWaffo,
-		PaymentProvider: model.PaymentProviderWaffo,
-		CreditQuota:     int64(creditQuota),
-		SiteId:          siteID,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		UserId:             id,
+		Amount:             amount,
+		Money:              payMoney,
+		TradeNo:            merchantOrderId,
+		PaymentMethod:      model.PaymentMethodWaffo,
+		PaymentProvider:    model.PaymentProviderWaffo,
+		CreditQuota:        int64(creditQuota),
+		SiteId:             siteID,
+		SiteWholesaleRatio: wholesaleRatio,
+		CreateTime:         time.Now().Unix(),
+		Status:             common.TopUpStatusPending,
 	}
 	if err := topUp.Insert(); err != nil {
 		logger.LogError(c.Request.Context(), fmt.Sprintf("Waffo 创建充值订单失败 user_id=%d trade_no=%s amount=%d error=%q", id, merchantOrderId, req.Amount, err.Error()))

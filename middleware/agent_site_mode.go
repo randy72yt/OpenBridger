@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -40,6 +41,60 @@ func GetVirtualAgentSiteID(c *gin.Context) int64 {
 		return site.ID
 	}
 	return 0
+}
+
+// ResolveAgentSiteForFinancialAction checks the request host and the buyer's
+// registered site. A main-site host must not bypass a bound site's suspension
+// (legacy order settlement can attribute a hostless order via the buyer).
+func ResolveAgentSiteForFinancialAction(c *gin.Context) (site *model.AgentSite, matchedHost bool, err error) {
+	site, err = model.FindAgentSiteByHost(c.Request.Host)
+	if err != nil {
+		return nil, false, err
+	}
+	now := common.GetTimestamp()
+	if site != nil {
+		if !site.IsActiveAt(now) {
+			return nil, false, model.ErrAgentSiteSuspended
+		}
+		return site, true, nil
+	}
+	if userID := c.GetInt("id"); userID > 0 {
+		user, err := model.GetUserById(userID, false)
+		if err != nil {
+			return nil, false, err
+		}
+		if user.SiteId > 0 {
+			boundSite, err := model.GetAgentSiteByID(user.SiteId)
+			if err != nil {
+				return nil, false, err
+			}
+			if !boundSite.IsActiveAt(now) {
+				return nil, false, model.ErrAgentSiteSuspended
+			}
+			return boundSite, false, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// RequireActiveAgentSite protects new financial actions without applying the
+// suspension gate to payment callbacks or main-site requests.
+func RequireActiveAgentSite() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		site, matchedHost, err := ResolveAgentSiteForFinancialAction(c)
+		if errors.Is(err, model.ErrAgentSiteSuspended) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": model.ErrAgentSiteSuspended.Error()})
+			return
+		}
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "暂时无法读取站点支付配置，请稍后重试"})
+			return
+		}
+		if matchedHost {
+			c.Set(virtualAgentSiteContextKey, site)
+		}
+		c.Next()
+	}
 }
 
 func BlockInAgentSiteModeForNonRoot() gin.HandlerFunc {

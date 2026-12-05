@@ -32,13 +32,13 @@ const (
 )
 
 var (
-	ErrAgentSiteNotFound          = errors.New("您尚未开通云端分站")
-	ErrAgentSiteSuspended         = errors.New("该分站当前处于暂停或到期状态")
-	ErrCustomDomainNotAllowed     = errors.New("当前套餐不支持绑定自定义域名，升级 ¥198/年 专业白标版即可解锁")
-	ErrCustomDomainAlreadyTaken   = errors.New("该自定义域名已被其他站点绑定")
-	ErrCardNotRefundable          = errors.New("仅未核销且有效的分站卡密可撤回退回算力")
-	ErrInsufficientWholesalePool  = errors.New("主站钱包余额不足以支付本次批发制卡成本，请先充值算力")
-	ErrInsufficientSiteProfit     = errors.New("可结转的分站利润余额不足")
+	ErrAgentSiteNotFound         = errors.New("您尚未开通云端分站")
+	ErrAgentSiteSuspended        = errors.New("该分站当前处于暂停或到期状态")
+	ErrCustomDomainNotAllowed    = errors.New("当前套餐不支持绑定自定义域名，升级 ¥198/年 专业白标版即可解锁")
+	ErrCustomDomainAlreadyTaken  = errors.New("该自定义域名已被其他站点绑定")
+	ErrCardNotRefundable         = errors.New("仅未核销且有效的分站卡密可撤回退回算力")
+	ErrInsufficientWholesalePool = errors.New("主站钱包余额不足以支付本次批发制卡成本，请先充值算力")
+	ErrInsufficientSiteProfit    = errors.New("可结转的分站利润余额不足")
 )
 
 type AgentSite struct {
@@ -111,15 +111,48 @@ func InvalidateAgentSiteHostCache() {
 	agentSiteHostCache = map[string]cachedHostSiteEntry{}
 }
 
-func ResolveActiveAgentSiteByHost(rawHost string) *AgentSite {
-	if DB == nil {
-		return nil
-	}
+// normalizeAgentSiteHost matches the host conventions used by virtual site routing.
+func normalizeAgentSiteHost(rawHost string) string {
 	host := strings.ToLower(strings.TrimSpace(rawHost))
 	if idx := strings.IndexByte(host, ':'); idx > 0 {
 		host = host[:idx]
 	}
-	if host == "" || host == "localhost" || host == "127.0.0.1" {
+	return host
+}
+
+// FindAgentSiteByHost reads the current site, including suspended sites. Use
+// this for financial entry points rather than the active-only branding cache.
+func FindAgentSiteByHost(rawHost string) (*AgentSite, error) {
+	host := normalizeAgentSiteHost(rawHost)
+	if DB == nil || host == "" || host == "localhost" || host == "127.0.0.1" {
+		return nil, nil
+	}
+	baseSuffix := "." + strings.ToLower(strings.TrimSpace(system_setting.GetAgentProgramSettings().SubdomainBase))
+	query := DB.Where("custom_domain = ?", host)
+	if strings.HasSuffix(host, baseSuffix) {
+		slug := strings.TrimSuffix(host, baseSuffix)
+		if slug == "" || strings.Contains(slug, ".") {
+			return nil, nil
+		}
+		query = DB.Where("subdomain_slug = ?", slug)
+	}
+	var site AgentSite
+	if err := query.First(&site).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &site, nil
+}
+
+func (site *AgentSite) IsActiveAt(now int64) bool {
+	return site.Status == AgentSiteStatusActive && (site.ExpireAt == 0 || site.ExpireAt >= now)
+}
+
+func ResolveActiveAgentSiteByHost(rawHost string) *AgentSite {
+	host := normalizeAgentSiteHost(rawHost)
+	if DB == nil || host == "" || host == "localhost" || host == "127.0.0.1" {
 		return nil
 	}
 
@@ -131,37 +164,20 @@ func ResolveActiveAgentSiteByHost(rawHost string) *AgentSite {
 	}
 	agentSiteHostCacheMu.RUnlock()
 
-	cfg := system_setting.GetAgentProgramSettings()
-	baseSuffix := "." + strings.ToLower(strings.TrimSpace(cfg.SubdomainBase))
-
-	var found AgentSite
-	var err error
-	if strings.HasSuffix(host, baseSuffix) {
-		slug := strings.TrimSuffix(host, baseSuffix)
-		if slug == "" || strings.Contains(slug, ".") {
-			return nil
-		}
-		err = DB.Where("subdomain_slug = ? AND status = ?", slug, AgentSiteStatusActive).First(&found).Error
-	} else {
-		err = DB.Where("custom_domain = ? AND status = ?", host, AgentSiteStatusActive).First(&found).Error
+	site, err := FindAgentSiteByHost(host)
+	if err != nil || (site != nil && !site.IsActiveAt(now.Unix())) {
+		site = nil
 	}
-
-	var result *AgentSite
-	if err == nil && (found.ExpireAt == 0 || found.ExpireAt >= now.Unix()) {
-		siteCopy := found
-		result = &siteCopy
-	}
-
 	agentSiteHostCacheMu.Lock()
 	if len(agentSiteHostCache) > 2048 {
 		agentSiteHostCache = map[string]cachedHostSiteEntry{}
 	}
 	agentSiteHostCache[host] = cachedHostSiteEntry{
-		site:     result,
+		site:     site,
 		expireAt: now.Add(45 * time.Second),
 	}
 	agentSiteHostCacheMu.Unlock()
-	return result
+	return site
 }
 
 func GetAgentSiteByID(siteID int64) (*AgentSite, error) {
@@ -366,11 +382,11 @@ func UpdateSelfAgentSite(ownerUserID int, input UpdateSelfAgentSiteInput) (*Agen
 }
 
 type MintAgentSiteCardsInput struct {
-	Name      string  `json:"name"`
-	FaceCNY   float64 `json:"face_cny"`
-	Count     int     `json:"count"`
-	TrialOnce bool    `json:"trial_once"`
-	ExpireDays int    `json:"expire_days"`
+	Name       string  `json:"name"`
+	FaceCNY    float64 `json:"face_cny"`
+	Count      int     `json:"count"`
+	TrialOnce  bool    `json:"trial_once"`
+	ExpireDays int     `json:"expire_days"`
 }
 
 type MintAgentSiteCardsResult struct {
@@ -634,6 +650,9 @@ func recordAgentSiteCardRedeemWithTx(tx *gorm.DB, card *Redemption, redeemerUser
 	if err := lockForUpdate(tx).Where("id = ?", card.SiteId).First(&site).Error; err != nil {
 		return 0, 0, err
 	}
+	if !site.IsActiveAt(common.GetTimestamp()) {
+		return 0, 0, ErrAgentSiteSuspended
+	}
 	if redeemerUserID == site.OwnerUserID {
 		return 0, 0, nil
 	}
@@ -697,7 +716,8 @@ func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota i
 	if err := lockForUpdate(tx).Where("id = ?", siteID).First(&site).Error; err != nil {
 		return 0, 0, 0, err
 	}
-	if site.Status != AgentSiteStatusActive || buyer.Id == site.OwnerUserID {
+	// Suspension stops new business and profit transfers, not settlement of paid orders.
+	if buyer.Id == site.OwnerUserID {
 		return 0, 0, 0, nil
 	}
 
@@ -726,7 +746,13 @@ func settleAgentSiteOnlineOrderWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota i
 	if grossQuota <= 0 {
 		return 0, 0, 0, nil
 	}
-	wholesaleQuotaDec := decimal.NewFromInt(int64(creditedQuota)).Mul(decimal.NewFromFloat(site.WholesaleRatio)).Ceil()
+	// Orders created before the snapshot was introduced retain the legacy
+	// settlement-time rate; an order-time rate cannot be reconstructed.
+	wholesaleRatio := site.WholesaleRatio
+	if topUp.SiteWholesaleRatio != nil {
+		wholesaleRatio = *topUp.SiteWholesaleRatio
+	}
+	wholesaleQuotaDec := decimal.NewFromInt(int64(creditedQuota)).Mul(decimal.NewFromFloat(wholesaleRatio)).Ceil()
 	wholesaleQuota, err := common.WalletQuotaFromDecimalStrict(wholesaleQuotaDec)
 	if err != nil {
 		return 0, 0, 0, err
@@ -794,6 +820,9 @@ func SettleAgentSiteProfit(ownerUserID int, target string) (int64, error) {
 		var site AgentSite
 		if err := lockForUpdate(tx).Where("owner_user_id = ?", ownerUserID).First(&site).Error; err != nil {
 			return ErrAgentSiteNotFound
+		}
+		if !site.IsActiveAt(now) {
+			return ErrAgentSiteSuspended
 		}
 		if site.ProfitQuotaBalance <= 0 {
 			return ErrInsufficientSiteProfit

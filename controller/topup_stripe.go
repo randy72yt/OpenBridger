@@ -121,7 +121,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 	baseStripeQuota, _ := common.WalletQuotaFromDecimalStrict(baseStripeQuotaDec.Round(0))
-	_, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(c, chargedMoney, baseStripeQuota, false)
+	_, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(c, chargedMoney, baseStripeQuota, false)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return
@@ -138,16 +138,17 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 	}
 
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          req.Amount,
-		Money:           chargedMoney,
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodStripe,
-		PaymentProvider: model.PaymentProviderStripe,
-		CreditQuota:     int64(creditQuota),
-		SiteId:          siteID,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		UserId:             id,
+		Amount:             req.Amount,
+		Money:              chargedMoney,
+		TradeNo:            referenceId,
+		PaymentMethod:      model.PaymentMethodStripe,
+		PaymentProvider:    model.PaymentProviderStripe,
+		CreditQuota:        int64(creditQuota),
+		SiteId:             siteID,
+		SiteWholesaleRatio: wholesaleRatio,
+		CreateTime:         time.Now().Unix(),
+		Status:             common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
