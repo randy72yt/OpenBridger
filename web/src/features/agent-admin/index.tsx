@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -7,6 +7,9 @@ import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   adminListAffWithdrawals,
@@ -15,6 +18,7 @@ import {
 } from '@/features/agent-join/api'
 import { resolveAgentProgramSummary } from '@/features/agent-join/lib/schema'
 import type { AgentApplication } from '@/features/agent-join/types'
+import { updateSystemOption } from '@/features/system-settings/api'
 import { useStatus } from '@/hooks/use-status'
 
 import { ApplicationReviewDialog } from './components/application-review-dialog'
@@ -28,6 +32,29 @@ export function AgentAdminPage() {
   )
   const [selectedApp, setSelectedApp] = useState<AgentApplication | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [subdomainBaseInput, setSubdomainBaseInput] = useState(
+    program.subdomain_base
+  )
+
+  useEffect(() => {
+    setSubdomainBaseInput(program.subdomain_base)
+  }, [program.subdomain_base])
+
+  const optionMutation = useMutation({
+    mutationFn: (payload: { key: string; value: string }) =>
+      updateSystemOption(payload),
+    onSuccess: (res) => {
+      if (res.success) {
+        toast.success(t('agentAdmin.masterSwitch.saved'))
+        void queryClient.invalidateQueries({ queryKey: ['status'] })
+        return
+      }
+      toast.error(res.message || t('agentAdmin.reviewFailed'))
+    },
+    onError: () => {
+      toast.error(t('agentAdmin.reviewFailed'))
+    },
+  })
 
   const appsQuery = useQuery({
     queryKey: ['admin-agent-applications'],
@@ -72,6 +99,64 @@ export function AgentAdminPage() {
           <p className='text-muted-foreground text-sm'>
             {t('agentAdmin.pageDesc')}
           </p>
+
+          <Card className='rounded-2xl py-0'>
+            <CardContent className='flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between'>
+              <div className='flex items-center justify-between gap-4 sm:justify-start'>
+                <Switch
+                  checked={program.enabled}
+                  disabled={optionMutation.isPending}
+                  onCheckedChange={(checked) =>
+                    optionMutation.mutate({
+                      key: 'agent.enabled',
+                      value: String(checked),
+                    })
+                  }
+                />
+                <div className='space-y-0.5'>
+                  <div className='text-sm font-semibold'>
+                    {t('agentAdmin.masterSwitch.title')}
+                  </div>
+                  <p className='text-muted-foreground text-xs'>
+                    {t('agentAdmin.masterSwitch.desc')}
+                  </p>
+                </div>
+              </div>
+
+              <div className='flex flex-wrap items-end gap-2'>
+                <div className='space-y-1'>
+                  <Label className='text-xs'>
+                    {t('agentAdmin.masterSwitch.domainLabel')}
+                  </Label>
+                  <Input
+                    className='h-8 w-56 font-mono text-xs'
+                    value={subdomainBaseInput}
+                    onChange={(e) => setSubdomainBaseInput(e.target.value)}
+                    placeholder='partner.openbridger.com'
+                  />
+                </div>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  className='h-8 text-xs'
+                  disabled={
+                    optionMutation.isPending ||
+                    subdomainBaseInput.trim() === '' ||
+                    subdomainBaseInput.trim() === program.subdomain_base
+                  }
+                  onClick={() =>
+                    optionMutation.mutate({
+                      key: 'agent.subdomain_base',
+                      value: subdomainBaseInput.trim(),
+                    })
+                  }
+                >
+                  {t('Save')}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
           <Tabs defaultValue='applications' className='space-y-4'>
         <TabsList>
           <TabsTrigger value='applications'>

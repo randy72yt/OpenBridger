@@ -103,6 +103,12 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 	if rejectInvalidCreditedQuota(c, id, decimal.NewFromInt(selectedProduct.Quota)) {
 		return
 	}
+	baseCreemQuota, _ := common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(selectedProduct.Quota))
+	_, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(c, selectedProduct.Price, baseCreemQuota, false)
+	if blockedMsg != "" {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
+		return
+	}
 
 	user, err := model.GetUserById(id, false)
 	if err != nil || user == nil {
@@ -122,6 +128,8 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 		TradeNo:         referenceId,
 		PaymentMethod:   model.PaymentMethodCreem,
 		PaymentProvider: model.PaymentProviderCreem,
+		CreditQuota:     int64(creditQuota),
+		SiteId:          siteID,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}

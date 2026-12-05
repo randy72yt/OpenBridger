@@ -138,7 +138,12 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
+	payMoney, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPayMoney(float64(req.Amount), group), 0, isNonCNY)
+	if blockedMsg != "" {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
+		return
+	}
 	if payMoney <= 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
 		return
@@ -208,7 +213,22 @@ func RequestWaffoPay(c *gin.Context) {
 	// resolvedPayMethodType/Name 为空时，Waffo 自动选择支付方式
 
 	group, _ := model.GetUserGroup(id, true)
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	baseCreditQuota, err := getTopUpQuota(req.Amount)
+	if err != nil || baseCreditQuota <= 0 {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额无效"})
+		return
+	}
+	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
+	payMoney, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(
+		c,
+		getWaffoPayMoney(float64(req.Amount), group),
+		baseCreditQuota,
+		isNonCNY,
+	)
+	if blockedMsg != "" {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
+		return
+	}
 	if payMoney < 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
 		return
@@ -232,9 +252,6 @@ func RequestWaffoPay(c *gin.Context) {
 		}
 	}
 
-	// 面额在这里换算成额度保存，回调时不再由取整后的 Amount 反推。
-	creditQuota, _ := getTopUpQuota(req.Amount)
-
 	// 创建本地订单
 	topUp := &model.TopUp{
 		UserId:          id,
@@ -244,6 +261,7 @@ func RequestWaffoPay(c *gin.Context) {
 		PaymentMethod:   model.PaymentMethodWaffo,
 		PaymentProvider: model.PaymentProviderWaffo,
 		CreditQuota:     int64(creditQuota),
+		SiteId:          siteID,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}

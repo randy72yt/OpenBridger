@@ -557,6 +557,7 @@ func RefundUnusedAgentSiteCard(ownerUserID int, cardID int) (int64, error) {
 			OwnerUserID:        ownerUserID,
 			EventType:          AgentLedgerCardRefund,
 			RefNo:              fmt.Sprintf("card_refund:%d", card.Id),
+			GrossAmountCNY:     QuotaToEstimatedCNY(card.WholesaleCostQuota),
 			FaceQuota:          int64(card.Quota),
 			WholesaleCostQuota: -card.WholesaleCostQuota,
 			Note:               fmt.Sprintf("未用卡密撤回全额退还成本 [%s #%d]", card.Name, card.Id),

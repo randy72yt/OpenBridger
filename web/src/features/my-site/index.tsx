@@ -151,10 +151,12 @@ export function MySiteWorkspacePage() {
           Math.round((site.total_gross_turnover_cny / site.rebate_target_cny) * 100)
         )
       : 100
+  const feeRatio = data.program?.gateway_fee_ratio ?? 0.08
   const estMarginPct = Math.max(
     0,
     Math.round(
-      ((markupRatio * 0.985 - site.wholesale_ratio) / markupRatio) * 100
+      ((markupRatio * (1 - feeRatio) - site.wholesale_ratio) / markupRatio) *
+        100
     )
   )
 
@@ -408,23 +410,39 @@ export function MySiteWorkspacePage() {
                       {t('mySite.ledger.empty')}
                     </p>
                   ) : (
-                    (data.ledgers ?? []).map((row) => (
-                      <div
-                        key={row.id}
-                        className='border-border flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs'
-                      >
-                        <div>
-                          <div className='font-semibold'>{row.note}</div>
-                          <div className='text-muted-foreground mt-0.5'>
-                            {row.event_type} ·{' '}
-                            {new Date(row.created_at * 1000).toLocaleString()}
+                    (data.ledgers ?? []).map((row) => {
+                      let amountPrefix = ''
+                      if (
+                        row.event_type === 'card_mint' ||
+                        row.event_type === 'profit_to_balance' ||
+                        row.event_type === 'profit_to_withdraw'
+                      ) {
+                        amountPrefix = '-'
+                      } else if (
+                        row.event_type === 'card_refund' ||
+                        row.event_type === 'online_split' ||
+                        row.event_type === 'milestone_rebate'
+                      ) {
+                        amountPrefix = '+'
+                      }
+                      return (
+                        <div
+                          key={row.id}
+                          className='border-border flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-3 text-xs'
+                        >
+                          <div>
+                            <div className='font-semibold'>{row.note}</div>
+                            <div className='text-muted-foreground mt-0.5'>
+                              {row.event_type} ·{' '}
+                              {new Date(row.created_at * 1000).toLocaleString()}
+                            </div>
+                          </div>
+                          <div className='font-mono font-bold tabular-nums'>
+                            {amountPrefix}¥{row.gross_amount_cny.toFixed(2)}
                           </div>
                         </div>
-                        <div className='font-mono font-bold tabular-nums'>
-                          ¥{row.gross_amount_cny.toFixed(2)}
-                        </div>
-                      </div>
-                    ))
+                      )
+                    })
                   )}
                 </CardContent>
               </Card>

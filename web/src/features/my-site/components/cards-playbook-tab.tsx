@@ -101,7 +101,7 @@ export function CardsPlaybookTab(props: CardsPlaybookTabProps) {
     },
     {
       title: t('mySite.playbook.xianyuTitle'),
-      content: `【自动发货·秒到账】${props.site.site_name} AI 算力充值卡密，按量计费永不过期，完美兼容 Cherry Studio / Cursor / Zotero 沉浸式翻译。拍下自动发卡密，登录 ${siteHttpsUrl} 在「钱包-兑换码」输入即充！`,
+      content: `【自动发货·秒到账】${props.site.site_name} · 大模型算力充值卡密，按量计费永不过期，完美兼容 Cherry Studio / Cursor / Zotero 沉浸式翻译。拍下自动发卡密，登录 ${siteHttpsUrl} 在「钱包-兑换码」输入即充！`,
     },
   ]
 

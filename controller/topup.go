@@ -313,6 +313,48 @@ func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
 	return false
 }
 
+// resolveVirtualSiteCheckout applies virtual sub-site online top-up policy and
+// retail markup consistently across all payment gateways (Epay, Waffo, Pancake,
+// Stripe, Creem). When scaleMoney is true (non-CNY unit inputs), payMoney is
+// multiplied by RetailMarkupRatio; when false (CNY face inputs or fixed-price
+// checkouts), payMoney stays exact and credited base quota is divided by
+// RetailMarkupRatio.
+func resolveVirtualSiteCheckout(
+	c *gin.Context,
+	basePayMoney float64,
+	baseCreditQuota int,
+	scaleMoney bool,
+) (payMoney float64, creditQuota int, siteID int64, blockedMsg string) {
+	vsite := middleware.GetVirtualAgentSite(c)
+	if vsite == nil {
+		return basePayMoney, baseCreditQuota, 0, ""
+	}
+	if !vsite.SupportOnlineTopup {
+		return 0, 0, 0, "当前分站暂未开启在线直充，请联系站长使用充值卡密兑换"
+	}
+	payMoney = basePayMoney
+	creditQuota = baseCreditQuota
+	siteID = vsite.ID
+	if vsite.RetailMarkupRatio > 1.0 {
+		if scaleMoney {
+			payMoney = decimal.NewFromFloat(basePayMoney).
+				Mul(decimal.NewFromFloat(vsite.RetailMarkupRatio)).
+				Round(2).
+				InexactFloat64()
+		} else if baseCreditQuota > 0 {
+			scaled := decimal.NewFromInt(int64(baseCreditQuota)).
+				Div(decimal.NewFromFloat(vsite.RetailMarkupRatio)).
+				Floor()
+			q, err := common.WalletQuotaFromDecimalStrict(scaled)
+			if err != nil || q <= 0 {
+				return 0, 0, siteID, "充值金额过低"
+			}
+			creditQuota = q
+		}
+	}
+	return payMoney, creditQuota, siteID, ""
+}
+
 func RequestEpay(c *gin.Context) {
 	var req EpayRequest
 	err := c.ShouldBindJSON(&req)
@@ -334,10 +376,21 @@ func RequestEpay(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "获取用户分组失败"})
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
-	vsite := middleware.GetVirtualAgentSite(c)
-	if vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY {
-		payMoney = decimal.NewFromFloat(payMoney).Mul(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Round(2).InexactFloat64()
+	baseCreditQuota, err := getTopUpQuota(req.Amount)
+	if err != nil || baseCreditQuota <= 0 {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额无效"})
+		return
+	}
+	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
+	payMoney, creditQuota, siteID, blockedMsg := resolveVirtualSiteCheckout(
+		c,
+		getPayMoney(req.Amount, group),
+		baseCreditQuota,
+		isNonCNY,
+	)
+	if blockedMsg != "" {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
+		return
 	}
 	if payMoney < 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})
@@ -380,21 +433,6 @@ func RequestEpay(c *gin.Context) {
 		amount = dAmount.Div(dQuotaPerUnit).IntPart()
 	} else if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeCNY {
 		amount = normalizeTopupAmountUSD(amount).IntPart()
-	}
-	// 面额在这里就换算成额度保存，回调时不再用取整后的 amount 反推，
-	// 否则 CNY 展示模式下 ¥10 会被截成 1 美元（=¥7.2）入账。
-	creditQuota, err := getTopUpQuota(req.Amount)
-	if vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeCNY {
-		scaled := decimal.NewFromInt(int64(creditQuota)).Div(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Floor()
-		creditQuota, err = common.WalletQuotaFromDecimalStrict(scaled)
-	}
-	if err != nil || creditQuota <= 0 {
-		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额无效"})
-		return
-	}
-	var siteID int64
-	if vsite != nil {
-		siteID = vsite.ID
 	}
 	topUp := &model.TopUp{
 		UserId:          id,
@@ -573,9 +611,11 @@ func RequestAmount(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "获取用户分组失败"})
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
-	if vsite := middleware.GetVirtualAgentSite(c); vsite != nil && vsite.RetailMarkupRatio > 1.0 && operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY {
-		payMoney = decimal.NewFromFloat(payMoney).Mul(decimal.NewFromFloat(vsite.RetailMarkupRatio)).Round(2).InexactFloat64()
+	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
+	payMoney, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getPayMoney(req.Amount, group), 0, isNonCNY)
+	if blockedMsg != "" {
+		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
+		return
 	}
 	if payMoney <= 0.01 {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": "充值金额过低"})

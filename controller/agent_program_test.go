@@ -691,8 +691,14 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	_, err = model.RefundUnusedAgentSiteCard(owner.Id, unusedCardID)
 	assert.ErrorIs(t, err, model.ErrCardNotRefundable)
 
+	var refundLedger model.AgentSiteLedger
+	require.NoError(t, db.Where("event_type = ?", model.AgentLedgerCardRefund).First(&refundLedger).Error)
+	assert.InDelta(t, 6.12, refundLedger.GrossAmountCNY, 0.01, "card_refund ledger must record refunded CNY amount")
+
 	// 4. Online sub-site TopUp splits retail margin into ProfitQuotaBalance, hits ¥1,000 90-day rebate target
-	//    AND ¥3,000 Silver tier threshold -> auto-rebates ¥98 fee + upgrades WholesaleRatio from 0.85 to 0.80!
+	//    AND ¥3,000 Silver tier threshold -> auto-rebates ¥98 fee + upgrades WholesaleRatio from 0.85 to 0.80,
+	//    while strictly preventing double-stacking of Track A 12% inviter rebate on the same sub-site order!
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", customer.Id).Update("inviter_id", rootAdmin.Id).Error)
 	subOrder := &model.TopUp{
 		UserId:          customer.Id,
 		SiteId:          site.ID,
@@ -710,6 +716,22 @@ func TestVirtualAgentSiteHostBrandingCardsRefundAndSplitLedger(t *testing.T) {
 	alreadyDone, err := model.RechargeEpay(subOrder.TradeNo, "alipay", "127.0.0.1", model.NewPaymentReceipt("3150", "CNY"))
 	require.NoError(t, err)
 	assert.False(t, alreadyDone)
+
+	var stackedAffRebates int64
+	require.NoError(t, db.Model(&model.AffRebateLog{}).Where("trade_no = ?", subOrder.TradeNo).Count(&stackedAffRebates).Error)
+	assert.Zero(t, stackedAffRebates, "sub-site order must NOT double-pay 12% referral rebate")
+
+	// Also verify unified virtual-site checkout helper enforces retail markup scaling and online-topup switch.
+	chkRec := httptest.NewRecorder()
+	chkCtx, _ := gin.CreateTestContext(chkRec)
+	chkCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/waffo/pay", nil)
+	chkCtx.Request.Host = "quantumlab.partner.openbridger.com"
+	middleware.ResolveVirtualAgentSite()(chkCtx)
+	payMoney, scaledQuota, resolvedSiteID, blockedMsg := resolveVirtualSiteCheckout(chkCtx, 100, 500000, false)
+	assert.Empty(t, blockedMsg)
+	assert.Equal(t, site.ID, resolvedSiteID)
+	assert.InDelta(t, 100.0, payMoney, 0.001)
+	assert.Equal(t, 400000, scaledQuota, "CNY/fixed-price checkout on 1.25x sub-site must scale base quota to 1/1.25")
 
 	reloadedSite, err := model.GetAgentSiteByID(site.ID)
 	require.NoError(t, err)

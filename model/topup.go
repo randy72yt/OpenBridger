@@ -586,6 +586,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var userId int
 	var quotaToAdd int
 	var rebateInviterID, rebateQuota int
+	var siteOwnerID, siteBonus int
 	var payMoney float64
 	var paymentMethod string
 
@@ -625,8 +626,10 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		if _, _, _, err := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd); err != nil {
-			return err
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		if splitErr != nil {
+			return splitErr
 		}
 
 		userId = topUp.UserId
@@ -641,6 +644,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 
 	// 事务外记录日志，避免阻塞
 	syncCreditUserQuotaCache(userId, quotaToAdd, "manual topup")
+	if siteOwnerID > 0 && siteBonus > 0 {
+		syncCreditUserQuotaCache(siteOwnerID, siteBonus, "agent site milestone")
+	}
 	if rebateInviterID > 0 && rebateQuota > 0 {
 		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
 	}
@@ -654,6 +660,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 
 	var quota int
 	var rebateInviterID, rebateQuota int
+	var siteOwnerID, siteBonus int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -713,7 +720,8 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quota)
-		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quota)
 		return splitErr
 	})
 
@@ -722,6 +730,9 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quota, "creem topup")
+	if siteOwnerID > 0 && siteBonus > 0 {
+		syncCreditUserQuotaCache(siteOwnerID, siteBonus, "agent site milestone")
+	}
 	if rebateInviterID > 0 && rebateQuota > 0 {
 		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
 	}
@@ -738,6 +749,7 @@ func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) 
 
 	var quotaToAdd int
 	var rebateInviterID, rebateQuota int
+	var siteOwnerID, siteBonus int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -781,7 +793,8 @@ func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) 
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
 		return splitErr
 	})
 
@@ -790,6 +803,9 @@ func RechargeWaffo(tradeNo string, callerIp string, receipt ...*PaymentReceipt) 
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, "waffo topup")
+	if siteOwnerID > 0 && siteBonus > 0 {
+		syncCreditUserQuotaCache(siteOwnerID, siteBonus, "agent site milestone")
+	}
 	if rebateInviterID > 0 && rebateQuota > 0 {
 		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
 	}
@@ -808,6 +824,7 @@ func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error
 
 	var quotaToAdd int
 	var rebateInviterID, rebateQuota int
+	var siteOwnerID, siteBonus int
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -851,7 +868,8 @@ func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error
 			return err
 		}
 		rebateInviterID, rebateQuota = creditInviterTopUpRebateWithTx(tx, topUp, quotaToAdd)
-		_, _, _, splitErr := settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
+		var splitErr error
+		siteOwnerID, _, siteBonus, splitErr = settleAgentSiteOnlineOrderWithTx(tx, topUp, quotaToAdd)
 		return splitErr
 	})
 
@@ -860,6 +878,9 @@ func RechargeWaffoPancake(tradeNo string, receipt ...*PaymentReceipt) (err error
 		return errors.New("充值失败，请稍后重试")
 	}
 	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, "waffo pancake topup")
+	if siteOwnerID > 0 && siteBonus > 0 {
+		syncCreditUserQuotaCache(siteOwnerID, siteBonus, "agent site milestone")
+	}
 	if rebateInviterID > 0 && rebateQuota > 0 {
 		RecordLog(rebateInviterID, LogTypeSystem, fmt.Sprintf("好友实付充值返佣到账 %s", logger.LogQuota(rebateQuota)))
 	}

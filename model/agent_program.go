@@ -484,7 +484,12 @@ func creditInviterTopUpRebateWithTx(tx *gorm.DB, topUp *TopUp, creditedQuota int
 	}
 
 	var invitee User
-	if err := tx.Select("id", "username", "inviter_id").Where("id = ?", topUp.UserId).First(&invitee).Error; err != nil {
+	if err := tx.Select("id", "username", "inviter_id", "site_id").Where("id = ?", topUp.UserId).First(&invitee).Error; err != nil {
+		return 0, 0
+	}
+	// Track A (12% referral rebate) and Track B (virtual sub-site wholesale split-ledger)
+	// are mutually exclusive so a single recharge can never stack both payouts.
+	if topUp.SiteId > 0 || invitee.SiteId > 0 {
 		return 0, 0
 	}
 	if invitee.InviterId <= 0 || invitee.InviterId == invitee.Id {
