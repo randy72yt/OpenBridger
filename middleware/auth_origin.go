@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
 
@@ -59,16 +60,23 @@ func requestBrowserOrigin(request *http.Request) (string, bool) {
 }
 
 func isAllowedSessionOrigin(request *http.Request, origin string) bool {
-	requestScheme := "http"
-	if request.TLS != nil {
-		requestScheme = "https"
+	if !strings.HasPrefix(origin, "https://") {
+		return false
 	}
-	requestOrigin, err := common.NormalizeOrigin(requestScheme + "://" + request.Host)
-	if err == nil && subtle.ConstantTimeCompare([]byte(origin), []byte(requestOrigin)) == 1 {
-		return true
+	if request.TLS != nil {
+		requestOrigin, err := common.NormalizeOrigin("https://" + request.Host)
+		if err == nil && subtle.ConstantTimeCompare([]byte(origin), []byte(requestOrigin)) == 1 {
+			return true
+		}
 	}
 	for _, trustedOrigin := range common.SessionCookieTrustedURLs {
 		if subtle.ConstantTimeCompare([]byte(origin), []byte(trustedOrigin)) == 1 {
+			return true
+		}
+	}
+	if model.ResolveActiveAgentSiteByHost(request.Host) != nil {
+		httpsSiteOrigin, err := common.NormalizeOrigin("https://" + request.Host)
+		if err == nil && subtle.ConstantTimeCompare([]byte(origin), []byte(httpsSiteOrigin)) == 1 {
 			return true
 		}
 	}
