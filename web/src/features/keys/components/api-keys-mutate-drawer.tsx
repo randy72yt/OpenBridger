@@ -166,6 +166,7 @@ export function ApiKeysMutateDrawer({
     [groupsData]
   )
   const backendHasAuto = groups.some((g) => g.value === 'auto')
+  const hasTurboGroup = groups.some((g) => g.value === 'turbo')
   const availableAutoGroupNames = useMemo(
     () => groups.filter((group) => group.value !== 'auto').map((g) => g.value),
     [groups]
@@ -437,6 +438,29 @@ export function ApiKeysMutateDrawer({
                         placeholder={t('Select a group')}
                       />
                     </FormControl>
+                    {hasTurboGroup &&
+                      (selectedGroup === 'turbo' ? (
+                        <div className='border-primary/25 bg-primary/[0.06] text-foreground/90 rounded-lg border px-2.5 py-1.5 text-xs leading-relaxed'>
+                          {t(
+                            'Turbo (1.5x) enterprise express lane active: dedicated peak-hour priority queue for production apps, Cursor, and Claude Code.'
+                          )}
+                        </div>
+                      ) : (
+                        <button
+                          type='button'
+                          onClick={() => {
+                            field.onChange('turbo')
+                            form.setValue('cross_group_retry', false, {
+                              shouldDirty: true,
+                            })
+                          }}
+                          className='text-primary hover:text-primary/80 inline-flex w-fit items-center gap-1 text-left text-xs font-medium underline-offset-4 hover:underline'
+                        >
+                          {t(
+                            'Need zero-congestion speed during peak hours? Switch this key to Turbo (1.5x) priority lane →'
+                          )}
+                        </button>
+                      ))}
                     <FormMessage />
                   </FormItem>
                 )}

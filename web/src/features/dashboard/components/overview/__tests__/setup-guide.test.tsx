@@ -36,6 +36,7 @@ import { OverviewDashboard } from '../overview-dashboard'
 const storageKey = 'dashboard_overview_setup_guide_expanded'
 let client: QueryClient
 let keyLookupError: Error | null
+let statusFixtureOverride: Record<string, unknown>
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -52,6 +53,7 @@ beforeEach(() => {
     defaultOptions: { queries: { retry: false } },
   })
   keyLookupError = null
+  statusFixtureOverride = {}
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     switch (url) {
       case '/api/token/?p=1&size=10':
@@ -72,6 +74,7 @@ beforeEach(() => {
               announcements_enabled: false,
               faq_enabled: false,
               uptime_kuma_enabled: false,
+              ...statusFixtureOverride,
             },
           },
         }
@@ -240,5 +243,35 @@ describe('overview setup guide', () => {
     expect(
       screen.queryByRole('button', { name: 'Setup guide' })
     ).not.toBeInTheDocument()
+  })
+
+  it('shows main-site starter pack hook at zero balance and neutral copy on virtual sub-sites', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'zero-user',
+      role: 1,
+      quota: 0,
+      used_quota: 0,
+      request_count: 0,
+    })
+    const mainView = await renderOverview()
+    expect(
+      await screen.findByRole('region', { name: 'Account balance activation' })
+    ).toHaveTextContent(
+      'Your available API balance is 0 — claim ¥20 full-model credits for ¥9.9'
+    )
+    mainView.unmount()
+    client.clear()
+    window.localStorage.removeItem('status')
+
+    statusFixtureOverride = { virtual_subsite: true }
+    await renderOverview()
+    const subsiteBanner = await screen.findByRole('region', {
+      name: 'Account balance activation',
+    })
+    expect(subsiteBanner).toHaveTextContent(
+      'Your available API balance is 0 — activate credits to start routing requests'
+    )
+    expect(subsiteBanner).not.toHaveTextContent('¥9.9')
   })
 })

@@ -16,9 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
+import { ArrowRight, Sparkles } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { Button } from '@/components/ui/button'
+import { useStatus } from '@/hooks/use-status'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { ApiKeysDialogs } from './components/api-keys-dialogs'
 import { ApiKeysPrimaryButtons } from './components/api-keys-primary-buttons'
@@ -27,6 +32,15 @@ import { ApiKeysTable } from './components/api-keys-table'
 
 export function ApiKeys() {
   const { t } = useTranslation()
+  const user = useAuthStore((s) => s.auth.user)
+  const { status } = useStatus()
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
+  const hasZeroQuota =
+    Boolean(user) && Boolean(status) && Number(user?.quota ?? 0) <= 0
+
   return (
     <ApiKeysProvider>
       <SectionPageLayout fixedContent>
@@ -35,6 +49,37 @@ export function ApiKeys() {
           <ApiKeysPrimaryButtons />
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
+          {hasZeroQuota && (
+            <div className='border-primary/25 bg-primary/[0.06] mb-3 flex flex-col justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 sm:flex-row sm:items-center'>
+              <div className='flex items-center gap-2 text-xs'>
+                <Sparkles
+                  className='text-primary size-4 shrink-0'
+                  aria-hidden='true'
+                />
+                <span className='text-foreground/90 font-medium'>
+                  {isPartnerSubsite
+                    ? t(
+                        'API keys require active credits to process requests · Top up or redeem a code in Wallet (pay-as-you-go balance never expires)'
+                      )
+                    : t(
+                        'API keys require active credits to process requests · First order ¥9.9 gets ¥20 credits, or unlock Coding passes at up to 57% off'
+                      )}
+                </span>
+              </div>
+              <Button
+                size='sm'
+                className='h-7 shrink-0 gap-1 rounded-lg px-3 text-xs'
+                render={<Link to='/wallet' />}
+              >
+                <span>
+                  {isPartnerSubsite
+                    ? t('Go to Wallet')
+                    : t('Activate Credits')}
+                </span>
+                <ArrowRight className='size-3.5' aria-hidden='true' />
+              </Button>
+            </div>
+          )}
           <ApiKeysTable />
         </SectionPageLayout.Content>
       </SectionPageLayout>

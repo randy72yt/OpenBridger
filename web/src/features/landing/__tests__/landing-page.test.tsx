@@ -108,7 +108,7 @@ function mockViewportAndMotion(options: {
   })
 }
 
-function renderLandingPage() {
+function renderLandingPage(statusOverride?: Record<string, unknown>) {
   const root = createRootRoute()
   const home = createRoute({
     getParentRoute: () => root,
@@ -155,6 +155,21 @@ function renderLandingPage() {
     path: '/dashboard',
     component: () => <h1>Dashboard Page</h1>,
   })
+  const wallet = createRoute({
+    getParentRoute: () => root,
+    path: '/wallet',
+    component: () => <h1>Wallet Page</h1>,
+  })
+  const keys = createRoute({
+    getParentRoute: () => root,
+    path: '/keys',
+    component: () => <h1>API Keys Page</h1>,
+  })
+  const agentJoin = createRoute({
+    getParentRoute: () => root,
+    path: '/agent-join',
+    component: () => <h1>Partner Join Page</h1>,
+  })
 
   const router = createRouter({
     routeTree: root.addChildren([
@@ -167,6 +182,9 @@ function renderLandingPage() {
       userAgreement,
       privacyPolicy,
       dashboard,
+      wallet,
+      keys,
+      agentJoin,
     ]),
     history: createMemoryHistory({ initialEntries: ['/'] }),
   })
@@ -178,6 +196,7 @@ function renderLandingPage() {
     agent_program: { enabled: true },
     docs_link: '/docs',
     server_address: 'https://api.openbridger.com',
+    ...statusOverride,
   })
 
   return {
@@ -318,6 +337,40 @@ describe('LandingPage (P0)', { timeout: 15000 }, () => {
     // 6. Excludes video-creation / lottery / invoice copy
     expect(
       screen.queryByText(/快跑影创|快跑画布|一镜到底/)
+    ).not.toBeInTheDocument()
+
+    // 7. Main-site conversion hooks & Partner CTA section are visible
+    expect(
+      screen.getByRole('heading', { name: '¥9.9 Newcomer Icebreaker Pack' })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('heading', { name: 'Daily-Reset Coding Monthly Pass' })
+    ).toBeVisible()
+    expect(screen.getByText('AI Gateway Partner Program')).toBeVisible()
+
+    client.clear()
+  })
+
+  it('hides main-site promos and partner recruitment on virtual partner sub-sites', async () => {
+    mockViewportAndMotion({ isDesktop: false, reducedMotion: true })
+    const { client } = renderLandingPage({ virtual_subsite: true })
+
+    expect(
+      await screen.findByRole('heading', {
+        name: 'Permanent Pay-As-You-Go Pool',
+      })
+    ).toBeVisible()
+    expect(
+      screen.getByRole('heading', { name: 'Turbo Enterprise Express Lane' })
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('heading', { name: '¥9.9 Newcomer Icebreaker Pack' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('AI Gateway Partner Program')
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('link', { name: /Partner Program/ })
     ).not.toBeInTheDocument()
 
     client.clear()

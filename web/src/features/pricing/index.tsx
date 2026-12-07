@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
+import { ArrowUpRight, Sparkles } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -23,6 +25,9 @@ import { EmptyState as CatalogEmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { PublicLayout } from '@/components/layout'
 import { PageTransition } from '@/components/page-transition'
+import { Button } from '@/components/ui/button'
+import { useStatus } from '@/hooks/use-status'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   LoadingSkeleton,
@@ -40,6 +45,14 @@ import { usePricingData } from './hooks/use-pricing-data'
 
 export function Pricing() {
   const { t } = useTranslation()
+  const { status } = useStatus()
+  const user = useAuthStore((s) => s.auth.user)
+  const isAuthenticated = Boolean(user)
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
+  const showMainSitePromos = Boolean(status) && !isPartnerSubsite
   const [selectedModelName, setSelectedModelName] = useState<string | null>(
     null
   )
@@ -196,6 +209,33 @@ export function Pricing() {
             placeholder={t('Search model name, provider, endpoint, or tag...')}
           />
         </header>
+
+        {showMainSitePromos && (
+          <div className='ob-card-featured mb-6 flex flex-col justify-between gap-3 rounded-2xl px-4 py-3.5 sm:flex-row sm:items-center sm:px-5'>
+            <div className='flex flex-wrap items-center gap-2.5 text-xs sm:text-sm'>
+              <span className='ob-chip-primary inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold'>
+                <Sparkles className='size-3.5' aria-hidden='true' />
+                {t('Savings Guide')}
+              </span>
+              <span className='text-foreground/90 leading-relaxed'>
+                {t(
+                  'Rates below reflect 1.0x pay-as-you-go pricing · Pair with a Coding Monthly Pass for up to 57% off site-wide, claim ¥20 for ¥9.9 on your first order, or get +12% bonus on ¥200+ corporate transfers.'
+                )}
+              </span>
+            </div>
+            <Button
+              size='sm'
+              className='ob-btn-primary group h-9 shrink-0 rounded-full px-4 text-xs font-semibold'
+              render={<Link to={isAuthenticated ? '/wallet' : '/sign-up'} />}
+            >
+              <span>{t('Unlock Discounts')}</span>
+              <ArrowUpRight
+                className='ml-1 size-3.5 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                aria-hidden='true'
+              />
+            </Button>
+          </div>
+        )}
 
         <div className='grid gap-4 xl:grid-cols-[280px_minmax(0,1fr)]'>
           <PricingSidebar

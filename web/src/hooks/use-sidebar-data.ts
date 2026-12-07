@@ -121,6 +121,10 @@ export function useSidebarData(): SidebarData {
             title: t('Wallet'),
             url: '/wallet',
             icon: Wallet,
+            badge:
+              Boolean(status) && !isAgentSiteMode && !isVirtualSubsite
+                ? t('57% OFF')
+                : undefined,
           },
           ...(status?.agent_program?.enabled === true && !isAgentSiteMode && !isVirtualSubsite
             ? [
@@ -128,6 +132,7 @@ export function useSidebarData(): SidebarData {
                   title: t('My Partner Site'),
                   url: '/my-site',
                   icon: Store,
+                  badge: t('EARN'),
                 },
               ]
             : []),

@@ -80,8 +80,16 @@ export function useTopNavLinks(): TopNavLink[] {
     links.push({ title: t('Model Square'), href: '/pricing', requiresAuth })
   }
 
-  // Partner Program (/agent-join)
-  if (status?.agent_program?.enabled === true && modules?.agentJoin !== false) {
+  // Partner Program (/agent-join) — main site only
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
+  if (
+    !isPartnerSubsite &&
+    status?.agent_program?.enabled === true &&
+    modules?.agentJoin !== false
+  ) {
     links.push({
       title: t('Partner Program'),
       href: '/agent-join',

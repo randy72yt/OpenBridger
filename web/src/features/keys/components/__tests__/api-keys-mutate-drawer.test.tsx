@@ -47,7 +47,19 @@ const originalGet = apiClient.get
 const originalPost = apiClient.post
 let renderedDrawer: RenderedDrawer | null = null
 
-function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
+function installApiFixtures(
+  createdPayloads: Array<Record<string, unknown>>,
+  includeTurbo = false
+) {
+  const groupsFixture: Record<string, { desc: string; ratio: number | string }> =
+    {
+      auto: { desc: 'Automatic routing', ratio: 'auto' },
+      default: { desc: 'Standard access', ratio: 1 },
+      vip: { desc: 'Priority access', ratio: 2 },
+    }
+  if (includeTurbo) {
+    groupsFixture.turbo = { desc: 'Turbo Express Lane', ratio: 1.5 }
+  }
   apiClient.get = async (url) => {
     switch (url) {
       case '/api/status':
@@ -58,11 +70,7 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
         return {
           data: {
             success: true,
-            data: {
-              auto: { desc: 'Automatic routing', ratio: 'auto' },
-              default: { desc: 'Standard access', ratio: 1 },
-              vip: { desc: 'Priority access', ratio: 2 },
-            },
+            data: groupsFixture,
           },
         }
       case '/api/token/auto-groups':
@@ -84,11 +92,19 @@ function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
   }
 }
 
-async function renderCreateDrawer(): Promise<void> {
+async function renderCreateDrawer(includeTurbo = false): Promise<void> {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   const freshAt = Date.now() + 60_000
+  const groupsData: Record<string, { desc: string; ratio: number | string }> = {
+    auto: { desc: 'Automatic routing', ratio: 'auto' },
+    default: { desc: 'Standard access', ratio: 1 },
+    vip: { desc: 'Priority access', ratio: 2 },
+  }
+  if (includeTurbo) {
+    groupsData.turbo = { desc: 'Turbo Express Lane', ratio: 1.5 }
+  }
   queryClient.setQueryData(
     ['status'],
     { default_use_auto_group: true },
@@ -103,11 +119,7 @@ async function renderCreateDrawer(): Promise<void> {
     ['user-groups'],
     {
       success: true,
-      data: {
-        auto: { desc: 'Automatic routing', ratio: 'auto' },
-        default: { desc: 'Standard access', ratio: 1 },
-        vip: { desc: 'Priority access', ratio: 2 },
-      },
+      data: groupsData,
     },
     { updatedAt: freshAt }
   )
@@ -276,5 +288,26 @@ describe('API keys mutate drawer Auto group integration', () => {
     fireEvent.click(findButton('Save changes', true))
     await waitFor(() => expect(createdPayloads).toHaveLength(1))
     expect(createdPayloads[0]?.auto_groups).toEqual(['vip'])
+  })
+
+  test('switches key group to turbo in one click when turbo group is available', async () => {
+    const createdPayloads: Array<Record<string, unknown>> = []
+    installApiFixtures(createdPayloads, true)
+    await renderCreateDrawer(true)
+
+    const switchBtn = findButton('Switch this key to Turbo (1.5x)', true)
+    fireEvent.click(switchBtn)
+
+    expect(
+      document.body.textContent?.includes(
+        'Turbo (1.5x) enterprise express lane active'
+      )
+    ).toBe(true)
+
+    changeInput(getControlByLabel('Name'), 'prod-turbo')
+    fireEvent.click(findButton('Save changes', true))
+    await waitFor(() => expect(createdPayloads).toHaveLength(1))
+    expect(createdPayloads[0]?.group).toBe('turbo')
+    expect(createdPayloads[0]?.cross_group_retry).toBe(false)
   })
 })

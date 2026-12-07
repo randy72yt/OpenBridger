@@ -42,6 +42,10 @@ export function PublicFooter(props: PublicFooterProps) {
     footerHtml,
   } = useSystemConfig()
   const { status } = useStatus()
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
   const docsUrl =
     typeof status?.docs_link === 'string' && status.docs_link
       ? status.docs_link
@@ -92,13 +96,14 @@ export function PublicFooter(props: PublicFooterProps) {
                   {t('Model Square')}
                 </Link>
               </li>
-              {status?.agent_program?.enabled === true && (
-                <li>
-                  <Link to='/agent-join' className='ob-footer-link'>
-                    {t('Partner Program')}
-                  </Link>
-                </li>
-              )}
+              {!isPartnerSubsite &&
+                status?.agent_program?.enabled === true && (
+                  <li>
+                    <Link to='/agent-join' className='ob-footer-link'>
+                      {t('Partner Program')}
+                    </Link>
+                  </li>
+                )}
               <li>
                 <Link to='/dashboard' className='ob-footer-link'>
                   {t('Console')}

@@ -20,6 +20,7 @@ import { Link } from '@tanstack/react-router'
 import {
   ArrowUpRight,
   BookOpen,
+  Flame,
   ShieldCheck,
   Sparkles,
   Zap,
@@ -46,6 +47,12 @@ export function LandingHero(props: LandingHeroProps) {
   const showcase = useLandingShowcase()
   const docsUrl = (status?.docs_link as string | undefined) || '/docs'
   const isExternalDocs = docsUrl.startsWith('http')
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
+  const showMainSitePromos = Boolean(status) && !isPartnerSubsite
+  const promoTarget = props.isAuthenticated ? '/wallet' : '/sign-up'
 
   return (
     <section className='ob-section-bg relative isolate overflow-hidden pt-28 pb-14 sm:pt-32 sm:pb-20 lg:pt-36 lg:pb-24'>
@@ -147,6 +154,40 @@ export function LandingHero(props: LandingHeroProps) {
                 </Button>
               )}
             </div>
+
+            {/* First-Order Conversion Hook / Subsite Neutral Trust Strip */}
+            {!showMainSitePromos ? (
+              <div className='text-muted-foreground mt-4 inline-flex flex-wrap items-center gap-2 rounded-2xl border border-black/[0.08] bg-[var(--ob-surf-warm)] px-3.5 py-2 text-xs font-medium dark:border-white/[0.1]'>
+                <ShieldCheck
+                  className='text-primary size-3.5 shrink-0'
+                  aria-hidden='true'
+                />
+                <span>
+                  {t(
+                    'Pay-as-you-go credits never expire · Direct access to 200+ frontier models with zero monthly lock-in'
+                  )}
+                </span>
+              </div>
+            ) : (
+              <Link
+                to={promoTarget}
+                className='group border-primary/25 hover:border-primary/50 mt-4 inline-flex max-w-full flex-wrap items-center gap-2 rounded-2xl border bg-[var(--ob-surf-warm)] px-3.5 py-2 text-xs font-medium transition-all hover:bg-[var(--ob-primary-soft)]'
+              >
+                <span className='inline-flex items-center gap-1 rounded-full bg-gradient-to-r from-[#FF6B00] to-[#FF2E00] px-2 py-0.5 text-[10px] font-bold tracking-wide text-white uppercase'>
+                  <Flame className='size-3' aria-hidden='true' />
+                  {t('Newcomer Offer')}
+                </span>
+                <span className='text-foreground/90 font-medium'>
+                  {t(
+                    'First order ¥9.9 gets ¥20 full-model credits + unlocks daily bonus · Pay-as-you-go balance never expires'
+                  )}
+                </span>
+                <ArrowUpRight
+                  className='text-primary size-3.5 shrink-0 transition-transform duration-200 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                  aria-hidden='true'
+                />
+              </Link>
+            )}
 
             {/* Metrics Bar with vertical dividers */}
             <div className='mt-10 grid w-full grid-cols-1 divide-y divide-black/[0.08] border-t pt-4 sm:grid-cols-3 sm:divide-x sm:divide-y-0 sm:border-t-0 sm:pt-0 dark:divide-white/[0.08]'>

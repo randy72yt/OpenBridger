@@ -31,6 +31,7 @@ import { FaqSection } from './components/sections/faq-section'
 import { LandingHero } from './components/sections/landing-hero'
 import { ModelStatusSection } from './components/sections/model-status-section'
 import { MultiModelSection } from './components/sections/multi-model-section'
+import { PartnerCtaSection } from './components/sections/partner-cta-section'
 import { PricingPreviewSection } from './components/sections/pricing-preview-section'
 
 const LazyRichContent = lazy(() =>
@@ -122,6 +123,7 @@ export function LandingPage() {
         <PricingPreviewSection />
         <ModelStatusSection />
         <CodeIntegrationSection />
+        <PartnerCtaSection />
         <FaqSection isAuthenticated={isAuthenticated} />
       </main>
     </PublicLayout>

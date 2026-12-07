@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
+import { Gift, ShieldCheck } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { useStatus } from '@/hooks/use-status'
@@ -28,10 +29,15 @@ import { SignUpForm } from './components/sign-up-form'
 export function SignUp() {
   const { t } = useTranslation()
   const { status } = useStatus()
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
+  const showMainSitePromos = Boolean(status) && !isPartnerSubsite
 
   return (
     <AuthLayout>
-      <div className='w-full space-y-8'>
+      <div className='w-full space-y-6'>
         <div className='space-y-2'>
           <h2 className='text-center text-2xl font-semibold tracking-tight sm:text-left'>
             {t('Create an account')}
@@ -47,6 +53,37 @@ export function SignUp() {
             .
           </p>
         </div>
+
+        {!showMainSitePromos ? (
+          <div className='bg-muted/50 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed'>
+            <ShieldCheck
+              className='text-primary mt-0.5 size-4 shrink-0'
+              aria-hidden='true'
+            />
+            <span className='text-muted-foreground'>
+              {t(
+                'Instant API access upon sign-up · 200+ frontier models · Pay-as-you-go credits never expire'
+              )}
+            </span>
+          </div>
+        ) : (
+          <div className='border-primary/25 bg-primary/[0.06] flex items-start gap-2.5 rounded-xl border px-3.5 py-3 text-xs leading-relaxed'>
+            <Gift
+              className='text-primary mt-0.5 size-4 shrink-0'
+              aria-hidden='true'
+            />
+            <div className='space-y-0.5'>
+              <div className='text-foreground font-semibold'>
+                {t('Newcomer perks unlocked upon sign-up')}
+              </div>
+              <div className='text-muted-foreground'>
+                {t(
+                  'First order ¥9.9 gets ¥20 full-model credits · Coding passes up to 57% off · Pay-as-you-go balance never expires'
+                )}
+              </div>
+            </div>
+          </div>
+        )}
 
         <SignUpForm />
 

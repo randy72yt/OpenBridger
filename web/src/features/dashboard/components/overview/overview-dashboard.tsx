@@ -32,8 +32,10 @@ import {
   ListChecks,
   RadioTower,
   ShieldCheck,
+  Sparkles,
   TerminalSquare,
   Timer,
+  Wallet,
   type LucideIcon,
 } from 'lucide-react'
 import { motion, useReducedMotion } from 'motion/react'
@@ -51,6 +53,7 @@ import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { useStatus } from '@/hooks/use-status'
 import { getUserModels } from '@/lib/api'
 import { MOTION_TRANSITION } from '@/lib/motion'
 import { ROLE } from '@/lib/roles'
@@ -70,6 +73,7 @@ import { UptimePanel } from './uptime-panel'
 
 const SETUP_GUIDE_VISIBILITY_STORAGE_KEY =
   'dashboard_overview_setup_guide_expanded'
+const LOW_QUOTA_NUDGE_THRESHOLD = 500_000
 
 const SETUP_GUIDE_CODE_PATTERN = [
   'const request = await client.responses.create({',
@@ -461,6 +465,11 @@ export function OverviewDashboard() {
   const setupGuideId = useId()
   const setupGuideToggleRef = useRef<HTMLButtonElement>(null)
   const user = useAuthStore((state) => state.auth.user)
+  const { status } = useStatus()
+  const statusRecord = status as Record<string, unknown> | null
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
+  )
   const { items: apiInfoItems } = useApiInfo()
   const {
     apiInfo: showApiInfoPanel,
@@ -782,6 +791,92 @@ export function OverviewDashboard() {
               </CardStaggerItem>
             </CardStaggerContainer>
           )}
+
+          {Boolean(user) && Boolean(status) && remainQuota <= 0 && (
+            <div
+              role='region'
+              aria-label={t('Account balance activation')}
+              className='border-primary/30 bg-primary/[0.06] flex flex-col justify-between gap-3 rounded-2xl border px-4 py-3.5 sm:flex-row sm:items-center sm:px-5'
+            >
+              <div className='flex items-start gap-3'>
+                <span className='bg-primary/15 text-primary mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl'>
+                  <Sparkles className='size-4' aria-hidden='true' />
+                </span>
+                <div className='space-y-0.5'>
+                  <div className='text-foreground text-sm font-semibold'>
+                    {isPartnerSubsite
+                      ? t(
+                          'Your available API balance is 0 — activate credits to start routing requests'
+                        )
+                      : t(
+                          'Your available API balance is 0 — claim ¥20 full-model credits for ¥9.9'
+                        )}
+                  </div>
+                  <p className='text-muted-foreground text-xs leading-relaxed'>
+                    {isPartnerSubsite
+                      ? t(
+                          'Top up or redeem a credit code in Wallet to start calling 200+ models. Pay-as-you-go balance never expires.'
+                        )
+                      : t(
+                          'Unlock Claude, GPT, and Gemini immediately plus the daily check-in credit bonus, or subscribe to a Coding monthly pass at up to 57% off.'
+                        )}
+                  </p>
+                </div>
+              </div>
+              <Link
+                to='/wallet'
+                className='bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors'
+              >
+                <Wallet className='size-3.5' aria-hidden='true' />
+                <span>
+                  {isPartnerSubsite
+                    ? t('Go to Wallet')
+                    : t('Claim ¥9.9 Starter Pack')}
+                </span>
+                <ArrowRight className='size-3.5' aria-hidden='true' />
+              </Link>
+            </div>
+          )}
+
+          {Boolean(user) &&
+            Boolean(status) &&
+            remainQuota > 0 &&
+            remainQuota < LOW_QUOTA_NUDGE_THRESHOLD && (
+              <div
+                role='region'
+                aria-label={t('Low balance reminder')}
+                className='border-amber-500/30 bg-amber-500/[0.07] flex flex-col justify-between gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center sm:px-5'
+              >
+                <div className='flex items-start gap-3'>
+                  <span className='mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600 dark:text-amber-400'>
+                    <Wallet className='size-4' aria-hidden='true' />
+                  </span>
+                  <div className='space-y-0.5'>
+                    <div className='text-foreground text-sm font-semibold'>
+                      {t(
+                        'Low balance alert — top up early so long-context coding sessions never stall'
+                      )}
+                    </div>
+                    <p className='text-muted-foreground text-xs leading-relaxed'>
+                      {isPartnerSubsite
+                        ? t(
+                            'Add permanent pay-as-you-go credits or redeem a code anytime to keep production traffic uninterrupted.'
+                          )
+                        : t(
+                            'Pay ¥99 for ¥105 permanent credits, or pair with a daily-reset Coding pass (up to 57% off) for automatic midnight refill.'
+                          )}
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  to='/wallet'
+                  className='bg-primary text-primary-foreground hover:bg-primary/90 inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold transition-colors'
+                >
+                  <span>{t('Top Up Credits')}</span>
+                  <ArrowRight className='size-3.5' aria-hidden='true' />
+                </Link>
+              </div>
+            )}
 
           <SummaryCards />
 
