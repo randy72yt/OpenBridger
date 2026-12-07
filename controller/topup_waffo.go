@@ -86,7 +86,7 @@ func formatWaffoAmount(amount float64, currency string) string {
 // getWaffoPayMoney converts the user-facing amount to USD for Waffo payment.
 // Waffo only accepts USD, so this function handles the conversion from different
 // display types (USD/CNY/TOKENS) to the actual USD amount to charge.
-func getWaffoPayMoney(amount float64, group string) float64 {
+func getWaffoPayMoney(amount float64, group string, allowDiscount bool) float64 {
 	originalAmount := amount
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		amount = amount / common.QuotaPerUnit
@@ -99,12 +99,7 @@ func getWaffoPayMoney(amount float64, group string) float64 {
 	if topupGroupRatio == 0 {
 		topupGroupRatio = 1
 	}
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
-		}
-	}
+	discount := platformTopupDiscount(int64(originalAmount), allowDiscount)
 	return amount * setting.WaffoUnitPrice * topupGroupRatio * discount
 }
 
@@ -139,7 +134,7 @@ func RequestWaffoAmount(c *gin.Context) {
 	}
 
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPayMoney(float64(req.Amount), group), 0, isNonCNY)
+	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getWaffoPayMoney(float64(req.Amount), group, allowPlatformTopupDiscount(c)), 0, isNonCNY)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return
@@ -221,7 +216,7 @@ func RequestWaffoPay(c *gin.Context) {
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
 	payMoney, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(
 		c,
-		getWaffoPayMoney(float64(req.Amount), group),
+		getWaffoPayMoney(float64(req.Amount), group, allowPlatformTopupDiscount(c)),
 		baseCreditQuota,
 		isNonCNY,
 	)

@@ -108,13 +108,15 @@ func GetJsonString(data any) string {
 	return string(b)
 }
 
+const BillingPreferenceSubscriptionFirst = "subscription_first"
+
 // NormalizeBillingPreference clamps the billing preference to valid values.
 func NormalizeBillingPreference(pref string) string {
 	switch strings.TrimSpace(pref) {
-	case "subscription_first", "wallet_first", "subscription_only", "wallet_only":
+	case BillingPreferenceSubscriptionFirst, "wallet_first", "subscription_only", "wallet_only":
 		return strings.TrimSpace(pref)
 	default:
-		return "subscription_first"
+		return BillingPreferenceSubscriptionFirst
 	}
 }
 

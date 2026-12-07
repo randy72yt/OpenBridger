@@ -815,7 +815,7 @@ export function OverviewDashboard() {
                   <p className='text-muted-foreground text-xs leading-relaxed'>
                     {isPartnerSubsite
                       ? t(
-                          'Top up or redeem a credit code in Wallet to start calling 200+ models. Pay-as-you-go balance never expires.'
+                          'Top up or redeem a credit code in Wallet to start calling 50+ models. Pay-as-you-go balance never expires.'
                         )
                       : t(
                           'Unlock Claude, GPT, and Gemini immediately plus the daily check-in credit bonus, or subscribe to a Coding monthly pass at up to 57% off.'

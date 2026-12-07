@@ -110,7 +110,7 @@ func GetTopUpInfo(c *gin.Context) {
 
 	amountOptions := operation_setting.GetPaymentSetting().AmountOptions
 	amountDiscount := operation_setting.GetPaymentSetting().AmountDiscount
-	if middleware.GetVirtualAgentSite(c) != nil || system_setting.IsAgentSiteMode() || isWholesaleAgentOwner(c.GetInt("id")) {
+	if !allowPlatformTopupDiscount(c) {
 		amountOptions = []int{20, 50, 100, 200, 500, 1000}
 		amountDiscount = map[int]float64{}
 	}
@@ -201,11 +201,23 @@ func getPayMoney(amount int64, group string) float64 {
 	return getPayMoneyWithDiscount(amount, group, true)
 }
 
-func getPayMoneyForContext(c *gin.Context, amount int64, group string) float64 {
-	allowDiscount := middleware.GetVirtualAgentSite(c) == nil &&
+func allowPlatformTopupDiscount(c *gin.Context) bool {
+	return middleware.GetVirtualAgentSite(c) == nil &&
 		!system_setting.IsAgentSiteMode() &&
 		!isWholesaleAgentOwner(c.GetInt("id"))
-	return getPayMoneyWithDiscount(amount, group, allowDiscount)
+}
+
+func platformTopupDiscount(amount int64, allowed bool) float64 {
+	if allowed {
+		if discount := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; discount > 0 {
+			return discount
+		}
+	}
+	return 1
+}
+
+func getPayMoneyForContext(c *gin.Context, amount int64, group string) float64 {
+	return getPayMoneyWithDiscount(amount, group, allowPlatformTopupDiscount(c))
 }
 
 func getPayMoneyWithDiscount(amount int64, group string, allowPlatformDiscount bool) float64 {
@@ -226,15 +238,7 @@ func getPayMoneyWithDiscount(amount int64, group string, allowPlatformDiscount b
 	dTopupGroupRatio := decimal.NewFromFloat(topupGroupRatio)
 	dPrice := decimal.NewFromFloat(operation_setting.Price)
 	// apply optional preset discount by the original request amount (if configured), default 1.0
-	discount := 1.0
-	if allowPlatformDiscount {
-		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-			if ds > 0 {
-				discount = ds
-			}
-		}
-	}
-	dDiscount := decimal.NewFromFloat(discount)
+	dDiscount := decimal.NewFromFloat(platformTopupDiscount(amount, allowPlatformDiscount))
 
 	payMoney := dAmount.Mul(dPrice).Mul(dTopupGroupRatio).Mul(dDiscount)
 

@@ -36,6 +36,8 @@ const (
 )
 
 var (
+	ErrSubscriptionPurchaseLimit      = errors.New("已达到该套餐购买上限")
+	ErrSubscriptionOrderPending       = errors.New("您有一笔该限购套餐的待支付订单正在处理中，请完成支付或 1 分钟后再试")
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
 	ErrSubscriptionOrderStatusInvalid = errors.New("subscription order status invalid")
 )
@@ -257,6 +259,40 @@ func (o *SubscriptionOrder) Insert() error {
 		o.CreateTime = common.GetTimestamp()
 	}
 	return DB.Create(o).Error
+}
+
+// InsertForPlan reserves a short checkout window for purchase-limited plans.
+func (o *SubscriptionOrder) InsertForPlan(plan *SubscriptionPlan) error {
+	if plan.MaxPurchasePerUser <= 0 {
+		return o.Insert()
+	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		// Insert first so SQLite acquires its write lock before checking counters.
+		// A rejected reservation rolls back together with the provisional row.
+		o.CreateTime = common.GetTimestamp()
+		if err := tx.Create(o).Error; err != nil {
+			return err
+		}
+		var user User
+		if err := lockForUpdate(tx).Select("id").First(&user, o.UserId).Error; err != nil {
+			return err
+		}
+		var purchased int64
+		if err := tx.Model(&UserSubscription{}).Where("user_id = ? AND plan_id = ?", o.UserId, plan.Id).Count(&purchased).Error; err != nil {
+			return err
+		}
+		if purchased >= int64(plan.MaxPurchasePerUser) {
+			return ErrSubscriptionPurchaseLimit
+		}
+		var pending int64
+		if err := tx.Model(&SubscriptionOrder{}).Where("user_id = ? AND plan_id = ? AND status = ? AND create_time >= ? AND id <> ?", o.UserId, plan.Id, common.TopUpStatusPending, common.GetTimestamp()-60, o.Id).Count(&pending).Error; err != nil {
+			return err
+		}
+		if pending > 0 {
+			return ErrSubscriptionOrderPending
+		}
+		return nil
+	})
 }
 
 func (o *SubscriptionOrder) Update() error {
@@ -568,7 +604,7 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 			return nil, err
 		}
 		if count >= int64(plan.MaxPurchasePerUser) {
-			return nil, errors.New("已达到该套餐购买上限")
+			return nil, ErrSubscriptionPurchaseLimit
 		}
 	}
 	nowUnix := GetDBTimestamp()
@@ -632,6 +668,8 @@ func refreshSubscriptionUserGroupCache(userId int, operation string) {
 	}
 }
 
+const SubscriptionOrderStatusOverLimit = "over_limit"
+
 // Complete a subscription order (idempotent). Creates a UserSubscription snapshot from the plan.
 // expectedPaymentProvider guards against cross-gateway callback attacks (empty skips the check).
 // actualPaymentMethod updates the order's PaymentMethod to reflect the real payment type used (empty skips update).
@@ -646,6 +684,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 	var logUserId int
 	var logPlanTitle string
 	var logMoney float64
+	var overLimitAlert string
 	var logPaymentMethod string
 	var upgradeGroup string
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -656,7 +695,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if expectedPaymentProvider != "" && order.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
 		}
-		if order.Status == common.TopUpStatusSuccess {
+		if order.Status == common.TopUpStatusSuccess || order.Status == SubscriptionOrderStatusOverLimit {
 			return nil
 		}
 		if order.Status != common.TopUpStatusPending {
@@ -676,21 +715,27 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 			return err
 		}
 		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, "order")
-		if err != nil {
+		switch {
+		case errors.Is(err, ErrSubscriptionPurchaseLimit):
+			order.Status = SubscriptionOrderStatusOverLimit
+			overLimitAlert = fmt.Sprintf("paid subscription exceeds purchase limit; manual refund required: trade_no=%s user_id=%d plan_id=%d money=%.2f", order.TradeNo, order.UserId, order.PlanId, order.Money)
+		case err != nil:
 			return err
+		default:
+			if subscription.PrevUserGroup != "" {
+				upgradeGroup = strings.TrimSpace(subscription.UpgradeGroup)
+			}
+			if err := upsertSubscriptionTopUpTx(tx, &order); err != nil {
+				return err
+			}
+			order.UserSubscriptionID = &subscription.Id
+			order.ScheduledTermQuota = scheduledTermQuota(plan, subscription)
+			order.Status = common.TopUpStatusSuccess
+			logUserId = order.UserId
 		}
-		if subscription.PrevUserGroup != "" {
-			upgradeGroup = strings.TrimSpace(subscription.UpgradeGroup)
-		}
-		if err := upsertSubscriptionTopUpTx(tx, &order); err != nil {
-			return err
-		}
-		order.UserSubscriptionID = &subscription.Id
-		order.ScheduledTermQuota = scheduledTermQuota(plan, subscription)
 		if len(receipt) == 1 && receipt[0] != nil {
 			order.PaidReceipt = receipt[0].AtPayment()
 		}
-		order.Status = common.TopUpStatusSuccess
 		order.CompleteTime = common.GetTimestamp()
 		if providerPayload != "" {
 			order.ProviderPayload = providerPayload
@@ -701,7 +746,6 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := tx.Save(&order).Error; err != nil {
 			return err
 		}
-		logUserId = order.UserId
 		logPlanTitle = plan.Title
 		logMoney = order.Money
 		logPaymentMethod = order.PaymentMethod
@@ -709,6 +753,9 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 	})
 	if err != nil {
 		return err
+	}
+	if overLimitAlert != "" {
+		common.SysError(overLimitAlert)
 	}
 	if upgradeGroup != "" && logUserId > 0 {
 		refreshSubscriptionUserGroupCache(logUserId, "subscription payment completion")
@@ -1506,7 +1553,12 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).Where("id = ?", record.UserSubscriptionId).First(&sub).Error; err != nil {
+			return err
+		}
+		sub.AmountUsed = max(0, sub.AmountUsed-record.PreConsumed)
+		if err := tx.Save(&sub).Error; err != nil {
 			return err
 		}
 		record.Status = "refunded"

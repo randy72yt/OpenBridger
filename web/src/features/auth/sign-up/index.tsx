@@ -62,7 +62,7 @@ export function SignUp() {
             />
             <span className='text-muted-foreground'>
               {t(
-                'Instant API access upon sign-up · 200+ frontier models · Pay-as-you-go credits never expire'
+                'Instant API access upon sign-up · 50+ frontier models · Pay-as-you-go credits never expire'
               )}
             </span>
           </div>

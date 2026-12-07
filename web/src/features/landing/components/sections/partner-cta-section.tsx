@@ -61,7 +61,7 @@ export function PartnerCtaSection() {
                 </h2>
                 <p className='text-muted-foreground mt-3 max-w-3xl text-sm leading-relaxed sm:text-base'>
                   {t(
-                    'Zero servers and zero maintenance. Bind your own domain, customize your brand and retail pricing, and source all 200+ frontier models at wholesale discounts starting from 25% off.'
+                    'Zero servers and zero maintenance. Bind your own domain, customize your brand and retail pricing, and source all 50+ frontier models at wholesale discounts starting from 25% off.'
                   )}
                 </p>
 

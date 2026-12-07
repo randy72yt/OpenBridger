@@ -1024,6 +1024,9 @@ func TestPaidUnlockCheckinAndSubsiteSubscriptionIsolation(t *testing.T) {
 		c.Next()
 	})
 	r.GET("/api/subscription/plans", GetSubscriptionPlans)
+	r.GET("/api/subscription/self", GetSubscriptionSelf)
+	r.PUT("/api/subscription/self/preference", UpdateSubscriptionPreference)
+	r.GET("/api/status", GetStatus)
 	r.GET("/api/user/topup/info", GetTopUpInfo)
 	r.GET("/api/user/checkin", GetCheckinStatus)
 	r.POST("/api/user/checkin", DoCheckin)
@@ -1056,6 +1059,53 @@ func TestPaidUnlockCheckinAndSubsiteSubscriptionIsolation(t *testing.T) {
 	ownerTopupRec := httptest.NewRecorder()
 	r.ServeHTTP(ownerTopupRec, ownerTopupReq)
 	assert.NotContains(t, ownerTopupRec.Body.String(), "0.942857")
+	require.NoError(t, db.Create(&model.UserSubscription{UserId: owner.Id, PlanId: plan.Id, Status: "expired"}).Error)
+	request := func(method, path, host, body string) map[string]any {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+	const mainHost = "openbridger.com"
+	const self = "/api/subscription/self"
+	t.Setenv("AGENT_SITE_MODE", "false")
+	require.Equal(t, true, request(http.MethodPut, self+"/preference", mainHost, `{"billing_preference":"wallet_first"}`)["success"])
+	for _, tc := range []struct{ name, host, agentMode string }{
+		{"virtual", "partnercloud.partner.openbridger.com", "false"},
+		{"independent", mainHost, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENT_SITE_MODE", tc.agentMode)
+			result := request(http.MethodGet, self, tc.host, "")
+			require.Equal(t, true, result["success"])
+			assert.Equal(t, map[string]any{"billing_preference": "subscription_first", "subscriptions": []any{}, "all_subscriptions": []any{}}, result["data"])
+			denied := request(http.MethodPut, self+"/preference", tc.host, `{"billing_preference":"wallet_only"}`)
+			assert.Equal(t, false, denied["success"])
+			assert.Equal(t, "当前站点未开启订阅套餐", denied["message"])
+			flags := request(http.MethodGet, "/api/status", tc.host, "")["data"].(map[string]any)
+			assert.Equal(t, false, flags["checkin_enabled"])
+		})
+	}
+	mainSelf := request(http.MethodGet, self, mainHost, "")["data"].(map[string]any)
+	assert.Len(t, mainSelf["all_subscriptions"], 1)
+	assert.Equal(t, "wallet_first", mainSelf["billing_preference"])
+	assert.Equal(t, true, request(http.MethodGet, "/api/status", mainHost, "")["data"].(map[string]any)["checkin_enabled"])
+
+	for _, price := range []func(float64, string, bool) float64{getStripePayMoney, getWaffoPayMoney,
+		func(amount float64, group string, allowed bool) float64 {
+			return getWaffoPancakePayMoney(int64(amount), group, allowed)
+		},
+	} {
+		full := price(105, "default", false)
+		require.Positive(t, full)
+		assert.InDelta(t, full*0.942857, price(105, "default", true), 0.000001)
+	}
+
 	currentUserID = freeUser.Id
 
 	// 2. Unpaid user sees unlocked=false and is blocked with CHECKIN_REQUIRES_PAID.

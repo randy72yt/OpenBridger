@@ -130,7 +130,7 @@ func GetStatus(c *gin.Context) {
 		"contact_wechat_id":           contactSetting.WeChatID,
 		"contact_wechat_qrcode":       contactSetting.WeChatQRCode,
 		"landing_featured_models":     system_setting.GetLandingSettings().FeaturedModels,
-		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
+		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled && !system_setting.IsAgentSiteMode(),
 		"pricing_control_enabled":     service.PricingControlEnabled(),
 		"agent_site_mode":             system_setting.IsAgentSiteMode(),
 		"virtual_subsite":             false,

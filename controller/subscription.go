@@ -31,8 +31,12 @@ type SubscriptionBalancePayRequest struct {
 
 // ---- User APIs ----
 
+func isPartnerOrAgentSite(c *gin.Context) bool {
+	return system_setting.IsAgentSiteMode() || middleware.GetVirtualAgentSite(c) != nil
+}
+
 func GetSubscriptionPlans(c *gin.Context) {
-	if !operation_setting.IsPaymentComplianceConfirmed() || system_setting.IsAgentSiteMode() || middleware.GetVirtualAgentSite(c) != nil {
+	if !operation_setting.IsPaymentComplianceConfirmed() || isPartnerOrAgentSite(c) {
 		common.ApiSuccess(c, []SubscriptionPlanDTO{})
 		return
 	}
@@ -53,6 +57,14 @@ func GetSubscriptionPlans(c *gin.Context) {
 }
 
 func GetSubscriptionSelf(c *gin.Context) {
+	if isPartnerOrAgentSite(c) {
+		common.ApiSuccess(c, gin.H{
+			"billing_preference": common.BillingPreferenceSubscriptionFirst,
+			"subscriptions":      []model.SubscriptionSummary{},
+			"all_subscriptions":  []model.SubscriptionSummary{},
+		})
+		return
+	}
 	userId := c.GetInt("id")
 	settingMap, _ := model.GetUserSetting(userId, false)
 	pref := common.NormalizeBillingPreference(settingMap.BillingPreference)
@@ -77,6 +89,10 @@ func GetSubscriptionSelf(c *gin.Context) {
 }
 
 func UpdateSubscriptionPreference(c *gin.Context) {
+	if isPartnerOrAgentSite(c) {
+		common.ApiErrorMsg(c, "当前站点未开启订阅套餐")
+		return
+	}
 	userId := c.GetInt("id")
 	var req BillingPreferenceRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
