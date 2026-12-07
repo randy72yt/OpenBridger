@@ -222,6 +222,12 @@ export interface CheckinStats {
 export interface CheckinStatusResponse {
   /** Whether check-in feature is enabled */
   enabled: boolean
+  /** Whether check-in requires any completed payment to unlock */
+  require_paid?: boolean
+  /** Whether current user has unlocked check-in */
+  unlocked?: boolean
+  min_quota?: number
+  max_quota?: number
   /** Check-in statistics */
   stats: CheckinStats
 }

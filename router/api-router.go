@@ -137,8 +137,8 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/2fa/backup_codes", middleware.DisableCache(), controller.RegenerateBackupCodes)
 
 				// Check-in routes
-				selfRoute.GET("/checkin", controller.GetCheckinStatus)
-				selfRoute.POST("/checkin", middleware.TurnstileCheck(), controller.DoCheckin)
+				selfRoute.GET("/checkin", middleware.BlockInAgentSiteMode(), controller.GetCheckinStatus)
+				selfRoute.POST("/checkin", middleware.BlockInAgentSiteMode(), middleware.TurnstileCheck(), controller.DoCheckin)
 
 				// Custom OAuth bindings
 				selfRoute.GET("/oauth/bindings", controller.GetUserOAuthBindings)
@@ -175,11 +175,11 @@ func SetApiRouter(router *gin.Engine) {
 			subscriptionRoute.GET("/plans", controller.GetSubscriptionPlans)
 			subscriptionRoute.GET("/self", controller.GetSubscriptionSelf)
 			subscriptionRoute.PUT("/self/preference", controller.UpdateSubscriptionPreference)
-			subscriptionRoute.POST("/balance/pay", middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestBalancePay)
-			subscriptionRoute.POST("/epay/pay", middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestEpay)
-			subscriptionRoute.POST("/stripe/pay", middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestStripePay)
-			subscriptionRoute.POST("/creem/pay", middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestCreemPay)
-			subscriptionRoute.POST("/waffo-pancake/pay", middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestWaffoPancakePay)
+			subscriptionRoute.POST("/balance/pay", middleware.BlockInAgentSiteMode(), middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestBalancePay)
+			subscriptionRoute.POST("/epay/pay", middleware.BlockInAgentSiteMode(), middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestEpay)
+			subscriptionRoute.POST("/stripe/pay", middleware.BlockInAgentSiteMode(), middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestStripePay)
+			subscriptionRoute.POST("/creem/pay", middleware.BlockInAgentSiteMode(), middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestCreemPay)
+			subscriptionRoute.POST("/waffo-pancake/pay", middleware.BlockInAgentSiteMode(), middleware.RequireOnlinePayment(), middleware.RequireActiveAgentSite(), middleware.CriticalRateLimit(), controller.SubscriptionRequestWaffoPancakePay)
 		}
 		subscriptionAdminRoute := apiRouter.Group("/subscription/admin")
 		subscriptionAdminRoute.Use(middleware.AdminAuth())

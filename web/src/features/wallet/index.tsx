@@ -16,10 +16,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from "@tanstack/react-query";
+import { Link } from "@tanstack/react-router";
+import { Gift, Lock, Sparkles } from "lucide-react";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { SectionPageLayout } from "@/components/layout";
+import { Button } from "@/components/ui/button";
+import { getCheckinStatus } from "@/features/profile/api";
 import { useStatus } from "@/hooks/use-status";
 import { useSystemConfig } from "@/hooks/use-system-config";
 import { getSelf } from "@/lib/api";
@@ -28,6 +33,7 @@ import { AffiliateRewardsCard } from "./components/affiliate-rewards-card";
 import { BillingHistoryDialog } from "./components/dialogs/billing-history-dialog";
 import { AffWithdrawalDialog } from "./components/dialogs/aff-withdrawal-dialog";
 import { CreemConfirmDialog } from "./components/dialogs/creem-confirm-dialog";
+import { EnterpriseBonusDialog } from "./components/dialogs/enterprise-bonus-dialog";
 import { PaymentConfirmDialog } from "./components/dialogs/payment-confirm-dialog";
 import { TransferDialog } from "./components/dialogs/transfer-dialog";
 import { RechargeFormCard } from "./components/recharge-form-card";
@@ -78,12 +84,44 @@ export function Wallet(props: WalletProps) {
   const [billingDialogOpen, setBillingDialogOpen] = useState(false);
   const [redemptionCode, setRedemptionCode] = useState("");
   const [creemDialogOpen, setCreemDialogOpen] = useState(false);
+  const [enterpriseBonusOpen, setEnterpriseBonusOpen] = useState(false);
   const [selectedCreemProduct, setSelectedCreemProduct] =
     useState<CreemProduct | null>(null);
 
   const { status } = useStatus();
   const { currency } = useSystemConfig();
   const { topupInfo, presetAmounts, loading: topupLoading } = useTopupInfo();
+
+  const statusRecord = status as Record<string, unknown> | null;
+  const isPartnerSubsite = Boolean(
+    statusRecord?.virtual_subsite || statusRecord?.agent_site_mode,
+  );
+  const checkinEnabled =
+    Boolean(statusRecord?.checkin_enabled) && !isPartnerSubsite;
+
+  const currentMonthStr = useMemo(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  }, []);
+
+  const { data: checkinInfo } = useQuery({
+    queryKey: ["checkin-status", currentMonthStr],
+    queryFn: async () => {
+      const res = await getCheckinStatus(currentMonthStr);
+      return res.success ? res.data : null;
+    },
+    enabled: checkinEnabled,
+    staleTime: 30000,
+  });
+
+  const featuredPresetValue = useMemo(() => {
+    const anchor = presetAmounts.find(
+      (item) => item.value >= 95 && item.value <= 130,
+    );
+    if (anchor) return anchor.value;
+    if (presetAmounts.length >= 2) return presetAmounts[1].value;
+    return presetAmounts[0]?.value ?? null;
+  }, [presetAmounts]);
 
   // Calculate effective exchange rate - when display type is USD, use rate of 1
   const effectiveUsdExchangeRate = useMemo(() => {
@@ -139,19 +177,25 @@ export function Wallet(props: WalletProps) {
     }
   }, [props.initialShowHistory]);
 
-  // Initialize topup amount when topup info is loaded
+  // Initialize topup amount to featured anchor preset (instead of lowest minTopup)
   const topupAmountInitializedRef = useRef(false);
   useEffect(() => {
     if (topupInfo && !topupAmountInitializedRef.current) {
       topupAmountInitializedRef.current = true;
       const minTopup = getMinTopupAmount(topupInfo);
-      setTopupAmount(minTopup);
+      const initialAmount =
+        featuredPresetValue && featuredPresetValue >= minTopup
+          ? featuredPresetValue
+          : minTopup;
+      setTopupAmount(initialAmount);
+      if (featuredPresetValue && initialAmount === featuredPresetValue) {
+        setSelectedPreset(featuredPresetValue);
+      }
 
-      // Calculate initial payment amount with default payment type
       const defaultPaymentType = getDefaultPaymentType(topupInfo);
-      calculatePaymentAmount(minTopup, defaultPaymentType);
+      calculatePaymentAmount(initialAmount, defaultPaymentType);
     }
-  }, [topupInfo, calculatePaymentAmount]);
+  }, [topupInfo, featuredPresetValue, calculatePaymentAmount]);
 
   // Get current payment type (selected or default)
   const getCurrentPaymentType = useCallback(() => {
@@ -285,6 +329,19 @@ export function Wallet(props: WalletProps) {
     return topupInfo?.discount?.[topupAmount] || DEFAULT_DISCOUNT_RATE;
   }, [topupInfo, topupAmount]);
 
+  let blindBoxBannerText = t(
+    "Daily Credit Blind Box unlocked! Claim your daily random credit reward now.",
+  );
+  if (checkinInfo?.require_paid && checkinInfo?.unlocked === false) {
+    blindBoxBannerText = t(
+      "Daily Credit Blind Box: Complete any first order (from ¥9.9 Starter Pack) to permanently unlock daily random credit rewards!",
+    );
+  } else if (checkinInfo?.stats?.checked_in_today) {
+    blindBoxBannerText = t(
+      "Daily Credit Blind Box claimed today — come back tomorrow for more free credits!",
+    );
+  }
+
   return (
     <>
       <SectionPageLayout>
@@ -293,7 +350,56 @@ export function Wallet(props: WalletProps) {
           <div className="mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5">
             <WalletStatsCard user={user} loading={userLoading} />
 
+            {checkinEnabled && checkinInfo && (
+              <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/[0.04] px-4 py-3 sm:flex-row sm:items-center">
+                <div className="flex items-center gap-2.5 text-xs sm:text-sm">
+                  <Gift
+                    className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>{blindBoxBannerText}</span>
+                </div>
+                {checkinInfo.require_paid && checkinInfo.unlocked === false ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full shrink-0 gap-1.5 sm:w-auto"
+                    onClick={() => {
+                      document
+                        .querySelector("#wallet-subscriptions")
+                        ?.scrollIntoView({ behavior: "smooth" });
+                    }}
+                  >
+                    <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                    {t("Unlock Now")}
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant={
+                      checkinInfo.stats?.checked_in_today ? "outline" : "default"
+                    }
+                    render={<Link to="/profile" />}
+                    className="w-full shrink-0 gap-1.5 sm:w-auto"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    {checkinInfo.stats?.checked_in_today
+                      ? t("View Calendar")
+                      : t("Open Blind Box")}
+                  </Button>
+                )}
+              </div>
+            )}
+
             <div className="grid gap-4">
+              <div id="wallet-subscriptions" className="scroll-mt-4">
+                <SubscriptionPlansCard
+                  topupInfo={topupInfo}
+                  userQuota={user?.quota}
+                  onPurchaseSuccess={fetchUser}
+                />
+              </div>
+
               <div id="wallet-add-funds" className="scroll-mt-4">
                 <RechargeFormCard
                   topupInfo={topupInfo}
@@ -325,14 +431,14 @@ export function Wallet(props: WalletProps) {
                   enableWaffoPancakeTopup={
                     topupInfo?.enable_waffo_pancake_topup
                   }
+                  featuredPresetValue={featuredPresetValue}
+                  onOpenEnterpriseBonus={
+                    isPartnerSubsite
+                      ? undefined
+                      : () => setEnterpriseBonusOpen(true)
+                  }
                 />
               </div>
-
-              <SubscriptionPlansCard
-                topupInfo={topupInfo}
-                userQuota={user?.quota}
-                onPurchaseSuccess={fetchUser}
-              />
             </div>
 
             <AffiliateRewardsCard
@@ -390,6 +496,14 @@ export function Wallet(props: WalletProps) {
         onConfirm={handleCreemConfirm}
         product={selectedCreemProduct}
         processing={creemProcessing}
+      />
+
+      <EnterpriseBonusDialog
+        open={enterpriseBonusOpen}
+        onOpenChange={setEnterpriseBonusOpen}
+        status={status}
+        username={user?.username}
+        amount={topupAmount}
       />
     </>
   );

@@ -45,6 +45,7 @@ import { useUpdateOption } from '../hooks/use-update-option'
 
 const schema = z.object({
   enabled: z.boolean(),
+  requirePaid: z.boolean(),
   minQuota: z.coerce.number().int().min(0),
   maxQuota: z.coerce.number().int().min(0),
 })
@@ -56,6 +57,7 @@ export function CheckinSettingsSection({
 }: {
   defaultValues: {
     enabled: boolean
+    requirePaid?: boolean
     minQuota: number
     maxQuota: number
   }
@@ -67,6 +69,7 @@ export function CheckinSettingsSection({
     resolver: zodResolver(schema) as unknown as Resolver<Values>,
     defaultValues: {
       enabled: defaultValues.enabled,
+      requirePaid: defaultValues.requirePaid ?? false,
       minQuota: defaultValues.minQuota,
       maxQuota: defaultValues.maxQuota,
     },
@@ -82,6 +85,13 @@ export function CheckinSettingsSection({
       updates.push({
         key: 'checkin_setting.enabled',
         value: String(values.enabled),
+      })
+    }
+
+    if (values.requirePaid !== (defaultValues.requirePaid ?? false)) {
+      updates.push({
+        key: 'checkin_setting.require_paid',
+        value: String(values.requirePaid),
       })
     }
 
@@ -146,7 +156,34 @@ export function CheckinSettingsSection({
           />
 
           {enabled && (
-            <div className='grid gap-6 sm:grid-cols-2'>
+            <>
+              <FormField
+                control={form.control}
+                name='requirePaid'
+                render={({ field }) => (
+                  <SettingsSwitchItem>
+                    <SettingsSwitchContent>
+                      <FormLabel>
+                        {t('Require paid account to unlock check-in')}
+                      </FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Only users who have completed at least one top-up, subscription, or redemption can claim daily check-in rewards'
+                        )}
+                      </FormDescription>
+                    </SettingsSwitchContent>
+                    <FormControl>
+                      <Switch
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                        disabled={updateOption.isPending || isSubmitting}
+                      />
+                    </FormControl>
+                  </SettingsSwitchItem>
+                )}
+              />
+
+              <div className='grid gap-6 sm:grid-cols-2'>
               <FormField
                 control={form.control}
                 name='minQuota'
@@ -190,7 +227,8 @@ export function CheckinSettingsSection({
                   </FormItem>
                 )}
               />
-            </div>
+              </div>
+            </>
           )}
         </SettingsForm>
       </Form>

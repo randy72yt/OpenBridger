@@ -232,11 +232,34 @@ export function SubscriptionPlansCard({
     return map;
   }, [plans]);
 
+  const { starterPlans, regularPlans } = useMemo(() => {
+    const starters: PlanRecord[] = [];
+    const regulars: PlanRecord[] = [];
+    for (const p of plans) {
+      const plan = p?.plan;
+      if (!plan) continue;
+      const limit = Number(plan.max_purchase_per_user || 0);
+      const count = planPurchaseCountMap.get(plan.id) || 0;
+      const isShortStarter =
+        limit === 1 &&
+        ((plan.duration_unit || "month") === "day" ||
+          Number(plan.price_amount || 0) <= 15);
+      if (isShortStarter) {
+        if (count < limit) {
+          starters.push(p);
+        }
+      } else {
+        regulars.push(p);
+      }
+    }
+    return { starterPlans: starters, regularPlans: regulars };
+  }, [plans, planPurchaseCountMap]);
+
   // Group plans by billing period (e.g. monthly vs semi-annual) so each
   // cycle is shown on its own tab, mirroring the plan list layout.
   const periodGroups = useMemo(() => {
     const map = new Map<string, PlanRecord[]>();
-    for (const p of plans) {
+    for (const p of regularPlans) {
       const plan = p?.plan;
       if (!plan) continue;
       const unit = plan.duration_unit || "month";
@@ -267,7 +290,7 @@ export function SubscriptionPlansCard({
         return { key, label, groupPlans };
       });
     return groups;
-  }, [plans, t]);
+  }, [regularPlans, t]);
 
   const activePeriodKey = periodGroups.some((g) => g.key === periodKey)
     ? periodKey
@@ -667,6 +690,46 @@ export function SubscriptionPlansCard({
         {/* Available plans grid, grouped by billing period */}
         {plans.length > 0 ? (
           <div className="space-y-4">
+            {starterPlans.map((starter) => {
+              const sp = starter.plan;
+              const displayPrice = formatPlanPrice(sp);
+              return (
+                <div
+                  key={sp.id}
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3.5 sm:flex-row sm:items-center sm:p-4"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge variant="warning" copyable={false}>
+                        <Sparkles className="h-3 w-3" />
+                        {t("First-Order Exclusive · Limit 1")}
+                      </StatusBadge>
+                      <span className="text-sm font-semibold sm:text-base">
+                        {sp.title}
+                      </span>
+                    </div>
+                    <p className="text-muted-foreground text-xs leading-relaxed">
+                      {sp.subtitle || formatPlanAllowance(sp, t)}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center justify-between gap-3 sm:justify-end">
+                    <span className="text-xl font-bold text-amber-600 dark:text-amber-400">
+                      {displayPrice}
+                    </span>
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        setSelectedPlan(starter);
+                        setPurchaseOpen(true);
+                      }}
+                    >
+                      {t("Claim Starter Pack")}
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+
             {periodGroups.length > 1 && (
               <Tabs value={activePeriodKey} onValueChange={setPeriodKey}>
                 <TabsList>
@@ -683,12 +746,18 @@ export function SubscriptionPlansCard({
                 ))}
               </Tabs>
             )}
-            {periodGroups.length <= 1 && renderPlansGrid(plans)}
+            {periodGroups.length === 1 &&
+              renderPlansGrid(periodGroups[0].groupPlans)}
 
             <div className="rounded-xl border p-3 sm:p-4">
               <p className="text-sm font-medium">{t("How credits work")}</p>
               <p className="text-muted-foreground mt-1.5 text-xs">
                 {t("Usage debits follow the model price and applicable billing group. Model access depends on your group and API key.")}
+              </p>
+              <p className="mt-1 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                {t(
+                  "Tip: Keep ¥50+ permanent balance in your metered wallet below so requests seamlessly overflow without interruption when daily plan allowance is reached.",
+                )}
               </p>
               {currency && currency.quotaPerUnit > 0 && (
                 <p className="text-muted-foreground text-xs">

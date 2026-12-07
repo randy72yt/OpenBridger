@@ -17,12 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   CalendarDays,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Lock,
   Sparkles,
 } from 'lucide-react'
 import { useEffect, useState, useMemo, useCallback } from 'react'
@@ -119,6 +121,8 @@ export function CheckinCalendarCard({
   }, [])
 
   const checkedToday = checkinData?.stats?.checked_in_today === true
+  const isLocked =
+    checkinData?.require_paid === true && checkinData?.unlocked === false
   const todayAward = checkinRecordsMap[todayString]
 
   useEffect(() => {
@@ -242,6 +246,15 @@ export function CheckinCalendarCard({
     )
   }
 
+  let checkinSubtitle = t('Check in daily to receive random quota rewards')
+  if (isLocked) {
+    checkinSubtitle = t(
+      'Complete any first top-up or ¥9.9 Starter Pack to permanently unlock daily blind-box rewards'
+    )
+  } else if (checkedToday && todayAward !== undefined) {
+    checkinSubtitle = `${t('Today')} +${formatQuotaWithCurrency(todayAward)}`
+  }
+
   let checkinButtonLabel = t('Check in now')
   if (checkinLoading) {
     checkinButtonLabel = t('Loading...')
@@ -316,20 +329,29 @@ export function CheckinCalendarCard({
                   </span>
                 </div>
                 <p className='text-muted-foreground mt-1 line-clamp-2 text-xs sm:text-sm'>
-                  {checkedToday && todayAward !== undefined
-                    ? `${t('Today')} +${formatQuotaWithCurrency(todayAward)}`
-                    : t('Check in daily to receive random quota rewards')}
+                  {checkinSubtitle}
                 </p>
               </div>
             </button>
-            <Button
-              onClick={() => doCheckin()}
-              disabled={checkinLoading || checkedToday}
-              size='sm'
-              className='w-full shrink-0 sm:w-auto'
-            >
-              {checkinButtonLabel}
-            </Button>
+            {isLocked ? (
+              <Button
+                size='sm'
+                render={<Link to='/wallet' />}
+                className='w-full shrink-0 gap-1.5 sm:w-auto'
+              >
+                <Lock className='h-3.5 w-3.5' aria-hidden='true' />
+                {t('Unlock with first top-up')}
+              </Button>
+            ) : (
+              <Button
+                onClick={() => doCheckin()}
+                disabled={checkinLoading || checkedToday}
+                size='sm'
+                className='w-full shrink-0 sm:w-auto'
+              >
+                {checkinButtonLabel}
+              </Button>
+            )}
           </div>
         </div>
 

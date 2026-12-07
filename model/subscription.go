@@ -1622,3 +1622,78 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 		return tx.Save(&sub).Error
 	})
 }
+
+// SettleUserSubscriptionDelta settles post-response consumption against a
+// subscription. Unlike pre-send reservation, if positive delta exceeds the
+// subscription's remaining quota, it drains the subscription to AmountTotal
+// and deducts the excess overflow from the user's wallet inside the same
+// transaction so tail-end responses can never escape billing.
+func SettleUserSubscriptionDelta(userSubscriptionId int, userId int, delta int64) (subApplied int64, walletOverflow int, err error) {
+	if userSubscriptionId <= 0 {
+		return 0, 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, 0, nil
+	}
+	if delta < 0 {
+		if err := PostConsumeUserSubscriptionDelta(userSubscriptionId, delta); err != nil {
+			return 0, 0, err
+		}
+		return delta, 0, nil
+	}
+
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).
+			Where("id = ?", userSubscriptionId).
+			First(&sub).Error; err != nil {
+			return err
+		}
+		subApplied = delta
+		var overflow int64
+		if sub.AmountTotal > 0 {
+			remain := sub.AmountTotal - sub.AmountUsed
+			if remain < 0 {
+				remain = 0
+			}
+			if delta > remain {
+				subApplied = remain
+				overflow = delta - remain
+			}
+		}
+		if subApplied > 0 {
+			sub.AmountUsed += subApplied
+			if err := tx.Save(&sub).Error; err != nil {
+				return err
+			}
+		}
+		if overflow > 0 {
+			if userId <= 0 {
+				return errors.New("invalid userId for subscription overflow settlement")
+			}
+			maxQuota := int64(common.MaxWalletQuota)
+			if overflow > maxQuota {
+				overflow = maxQuota
+			}
+			walletOverflow = int(overflow)
+			if err := tx.Model(&User{}).
+				Where("id = ?", userId).
+				Update("quota", gorm.Expr("quota - ?", walletOverflow)).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	if walletOverflow > 0 {
+		overflowDelta := int64(walletOverflow)
+		go func() {
+			if cacheErr := cacheDecrUserQuota(userId, overflowDelta); cacheErr != nil {
+				common.SysLog("failed to decrease user quota cache after subscription overflow: " + cacheErr.Error())
+			}
+		}()
+	}
+	return subApplied, walletOverflow, nil
+}

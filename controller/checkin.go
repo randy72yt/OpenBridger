@@ -1,21 +1,24 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
 
 // GetCheckinStatus 获取用户签到状态和历史记录
 func GetCheckinStatus(c *gin.Context) {
 	setting := operation_setting.GetCheckinSetting()
-	if !setting.Enabled {
+	if !setting.Enabled || system_setting.IsAgentSiteMode() || middleware.GetVirtualAgentSite(c) != nil {
 		common.ApiErrorMsg(c, "签到功能未启用")
 		return
 	}
@@ -32,13 +35,28 @@ func GetCheckinStatus(c *gin.Context) {
 		return
 	}
 
+	unlocked := true
+	if setting.RequirePaid {
+		hasUnlocked, unlockErr := model.HasUserUnlockedPaidCheckin(userId)
+		if unlockErr != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": unlockErr.Error(),
+			})
+			return
+		}
+		unlocked = hasUnlocked
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"enabled":   setting.Enabled,
-			"min_quota": setting.MinQuota,
-			"max_quota": setting.MaxQuota,
-			"stats":     stats,
+			"enabled":      setting.Enabled,
+			"require_paid": setting.RequirePaid,
+			"unlocked":     unlocked,
+			"min_quota":    setting.MinQuota,
+			"max_quota":    setting.MaxQuota,
+			"stats":        stats,
 		},
 	})
 }
@@ -46,7 +64,7 @@ func GetCheckinStatus(c *gin.Context) {
 // DoCheckin 执行用户签到
 func DoCheckin(c *gin.Context) {
 	setting := operation_setting.GetCheckinSetting()
-	if !setting.Enabled {
+	if !setting.Enabled || system_setting.IsAgentSiteMode() || middleware.GetVirtualAgentSite(c) != nil {
 		common.ApiErrorMsg(c, "签到功能未启用")
 		return
 	}
@@ -55,10 +73,14 @@ func DoCheckin(c *gin.Context) {
 
 	checkin, err := model.UserCheckin(userId)
 	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
+		resp := gin.H{
 			"success": false,
 			"message": err.Error(),
-		})
+		}
+		if errors.Is(err, model.ErrCheckinRequiresPaid) {
+			resp["code"] = "CHECKIN_REQUIRES_PAID"
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 	model.RecordLog(userId, model.LogTypeSystem, fmt.Sprintf("用户签到，获得额度 %s", logger.LogQuota(checkin.QuotaAwarded)))

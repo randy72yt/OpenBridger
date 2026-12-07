@@ -17,13 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
+  Flame,
   Gift,
   ExternalLink,
   Loader2,
   Receipt,
+  ShieldCheck,
+  Sparkles,
   WalletCards,
 } from "lucide-react";
-import { useState, useEffect } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -43,14 +46,6 @@ import {
 import { formatNumber } from "@/lib/format";
 import { formatLocalCurrencyAmount } from "@/lib/currency";
 import { useSystemConfig } from "@/hooks/use-system-config";
-
-// Round RMB quick-select amounts for CNY display mode; the backend converts
-// them to USD credit via the recharge unit price (1:1 with what is charged).
-const CNY_PRESET_AMOUNTS = [10, 20, 50, 100, 200, 500, 1000, 5000].map(
-  (value) => ({
-    value,
-  }),
-);
 import { cn } from "@/lib/utils";
 
 import {
@@ -68,6 +63,14 @@ import type {
   WaffoPayMethod,
 } from "../types";
 import { CreemProductsSection } from "./creem-products-section";
+
+// Round RMB quick-select amounts for CNY display mode; the backend converts
+// them to USD credit via the recharge unit price (1:1 with what is charged).
+const CNY_PRESET_AMOUNTS = [10, 20, 50, 100, 200, 500, 1000, 5000].map(
+  (value) => ({
+    value,
+  }),
+);
 
 interface RechargeFormCardProps {
   topupInfo: TopupInfo | null;
@@ -97,6 +100,8 @@ interface RechargeFormCardProps {
   waffoMinTopup?: number;
   onWaffoMethodSelect?: (method: WaffoPayMethod, index: number) => void;
   enableWaffoPancakeTopup?: boolean;
+  featuredPresetValue?: number | null;
+  onOpenEnterpriseBonus?: () => void;
 }
 
 export function RechargeFormCard({
@@ -127,17 +132,16 @@ export function RechargeFormCard({
   waffoMinTopup,
   onWaffoMethodSelect,
   enableWaffoPancakeTopup,
+  featuredPresetValue,
+  onOpenEnterpriseBonus,
 }: RechargeFormCardProps) {
   const { t } = useTranslation();
   const { currency } = useSystemConfig();
-  // In CNY display mode the customer types RMB and we convert to the
-  // USD-denominated credit amount the backend expects (amount × Price).
-  // In CNY display mode the recharge amount the customer enters (and the
-  // backend expects) IS whole RMB — a ¥100 preset charges exactly ¥100.
   const isCNYInput = currency?.quotaDisplayType === "CNY";
-  const amountPresets: PresetAmount[] = isCNYInput
-    ? CNY_PRESET_AMOUNTS
-    : presetAmounts;
+  let amountPresets: PresetAmount[] = presetAmounts;
+  if (amountPresets.length === 0 && isCNYInput) {
+    amountPresets = CNY_PRESET_AMOUNTS;
+  }
   const fromDisplayAmount = (display: number) => Math.round(display);
   const [localAmount, setLocalAmount] = useState(topupAmount.toString());
 
@@ -261,21 +265,30 @@ export function RechargeFormCard({
         <div className="space-y-4 sm:space-y-6">
           {hasConfigurableTopup && (
             <>
-              {presetAmounts.length > 0 && (
+              {amountPresets.length > 0 && (
                 <div className="space-y-2.5 sm:space-y-3">
-                  <Label className="text-muted-foreground text-xs font-medium tracking-wider uppercase">
-                    {t("Amount")}
-                  </Label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-muted-foreground text-xs font-medium tracking-wider uppercase">
+                      {t("Amount")}
+                    </Label>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      {t("Permanent balance · Never expires")}
+                    </span>
+                  </div>
                   <div className="grid grid-cols-2 gap-1.5 sm:gap-3 md:grid-cols-4">
                     {amountPresets.map(
                       (preset) => {
-                        // CNY presets are round RMB amounts charged 1:1; USD
-                        // presets go through the price/exchange-rate math.
-                        const discount = isCNYInput
-                          ? 1.0
-                          : preset.discount ||
-                            topupInfo?.discount?.[preset.value] ||
-                            1.0;
+                        const discount =
+                          preset.discount ||
+                          topupInfo?.discount?.[preset.value] ||
+                          1.0;
+                        const cnyActual = Number(
+                          (preset.value * discount).toFixed(2),
+                        );
+                        const cnySaved = Number(
+                          (preset.value - cnyActual).toFixed(2),
+                        );
                         const {
                           displayValue,
                           actualPrice,
@@ -284,9 +297,9 @@ export function RechargeFormCard({
                         } = isCNYInput
                           ? {
                               displayValue: preset.value,
-                              actualPrice: preset.value,
-                              savedAmount: 0,
-                              hasDiscount: false,
+                              actualPrice: cnyActual,
+                              savedAmount: cnySaved > 0 ? cnySaved : 0,
+                              hasDiscount: discount > 0 && discount < 1 && cnySaved > 0,
                             }
                           : calculatePresetPricing(
                               preset.value,
@@ -294,34 +307,67 @@ export function RechargeFormCard({
                               discount,
                               usdExchangeRate,
                             );
+                        const isFeatured =
+                          featuredPresetValue != null &&
+                          preset.value === featuredPresetValue;
+                        const showVipBonusBadge =
+                          !!onOpenEnterpriseBonus &&
+                          isCNYInput &&
+                          preset.value >= 200;
+                        let presetBorderClass = "border-muted";
+                        if (selectedPreset === preset.value) {
+                          presetBorderClass =
+                            "border-foreground bg-foreground/5 dark:border-foreground dark:bg-foreground/10";
+                        } else if (isFeatured) {
+                          presetBorderClass = "border-primary/50 bg-primary/[0.02]";
+                        }
+
+                        let presetBadge: ReactNode = null;
+                        if (isFeatured) {
+                          presetBadge = (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                              <Flame className="h-2.5 w-2.5" aria-hidden="true" />
+                              {t("Popular")}
+                            </span>
+                          );
+                        } else if (showVipBonusBadge) {
+                          presetBadge = (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              {t("+12% Bonus")}
+                            </span>
+                          );
+                        } else if (hasDiscount) {
+                          presetBadge = (
+                            <div className="text-xs font-medium text-green-600">
+                              {getDiscountLabel(discount)}
+                            </div>
+                          );
+                        }
+
                         return (
                           <Button
                             key={preset.value}
                             variant="outline"
                             className={cn(
-                              "flex min-h-16 flex-col items-start rounded-lg px-3 py-2.5 text-left whitespace-normal sm:min-h-[72px] sm:p-4",
-                              selectedPreset === preset.value
-                                ? "border-foreground bg-foreground/5 dark:border-foreground dark:bg-foreground/10"
-                                : "border-muted",
+                              "relative flex min-h-16 flex-col items-start rounded-lg px-3 py-2.5 text-left whitespace-normal sm:min-h-[76px] sm:p-4",
+                              presetBorderClass,
                             )}
                             onClick={() => onSelectPreset(preset)}
                           >
-                            <div className="flex w-full items-center justify-between">
+                            <div className="flex w-full items-center justify-between gap-1">
                               <div className="text-base font-semibold sm:text-lg">
-                                {formatNumber(displayValue)}
+                                {isCNYInput
+                                  ? `¥${formatNumber(displayValue)}`
+                                  : formatNumber(displayValue)}
                               </div>
-                              {hasDiscount && (
-                                <div className="text-xs font-medium text-green-600">
-                                  {getDiscountLabel(discount)}
-                                </div>
-                              )}
+                              {presetBadge}
                             </div>
                             <div className="text-muted-foreground mt-1.5 w-full text-xs sm:mt-2">
-                              Pay {formatPay(actualPrice)}
+                              {t("Pay")} {formatPay(actualPrice)}
                               {hasDiscount && savedAmount > 0 && (
                                 <span className="text-green-600">
                                   {" "}
-                                  • Save {formatPay(savedAmount)}
+                                  • {t("Save")} {formatPay(savedAmount)}
                                 </span>
                               )}
                             </div>
@@ -371,6 +417,45 @@ export function RechargeFormCard({
                   </div>
                 </div>
               </div>
+
+              {onOpenEnterpriseBonus && isCNYInput && (
+                <div
+                  className={cn(
+                    "flex flex-col justify-between gap-2.5 rounded-xl border p-3 sm:flex-row sm:items-center sm:p-3.5",
+                    topupAmount >= 200
+                      ? "border-emerald-500/50 bg-emerald-500/10"
+                      : "border-emerald-500/25 bg-emerald-500/[0.04]",
+                  )}
+                >
+                  <div className="flex items-start gap-2.5 text-xs">
+                    <Sparkles
+                      className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-0.5">
+                      <p className="font-medium text-emerald-800 dark:text-emerald-300">
+                        {t(
+                          "Single top-up ≥ ¥200: Contact business support for +12% extra permanent credit",
+                        )}
+                      </p>
+                      <p className="text-muted-foreground">
+                        {t(
+                          "Zero gateway fee via corporate Alipay transfer — e.g. ¥500 gets ¥560, ¥1,000 gets ¥1,120.",
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={topupAmount >= 200 ? "default" : "outline"}
+                    onClick={onOpenEnterpriseBonus}
+                    className="w-full shrink-0 sm:w-auto"
+                  >
+                    {t("Claim +12% Bonus")}
+                  </Button>
+                </div>
+              )}
 
               <div className="space-y-2.5 sm:space-y-3">
                 <Label className="text-muted-foreground text-xs font-medium tracking-wider uppercase">

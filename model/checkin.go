@@ -39,6 +39,42 @@ func GetUserCheckinRecords(userId int, startDate, endDate string) ([]Checkin, er
 	return records, err
 }
 
+// ErrCheckinRequiresPaid 表示当前仅向已完成首充/订阅/兑卡的用户开放签到。
+var ErrCheckinRequiresPaid = errors.New("完成任意首充（低至 ¥9.9 新人体验包）即可永久解锁每日算力盲盒")
+
+// HasUserUnlockedPaidCheckin 检查用户是否完成过任意有效充值、订阅或卡密兑换。
+func HasUserUnlockedPaidCheckin(userId int) (bool, error) {
+	if userId <= 0 {
+		return false, nil
+	}
+	var count int64
+	if err := DB.Model(&TopUp{}).
+		Where("user_id = ? AND status = ?", userId, common.TopUpStatusSuccess).
+		Limit(1).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	if count > 0 {
+		return true, nil
+	}
+	if err := DB.Model(&UserSubscription{}).
+		Where("user_id = ?", userId).
+		Limit(1).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	if count > 0 {
+		return true, nil
+	}
+	if err := DB.Model(&Redemption{}).
+		Where("used_user_id = ? AND status = ?", userId, common.RedemptionCodeStatusUsed).
+		Limit(1).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
 // HasCheckedInToday 检查用户今天是否已签到
 func HasCheckedInToday(userId int) (bool, error) {
 	today := time.Now().Format("2006-01-02")
@@ -56,6 +92,15 @@ func UserCheckin(userId int) (*Checkin, error) {
 	setting := operation_setting.GetCheckinSetting()
 	if !setting.Enabled {
 		return nil, errors.New("签到功能未启用")
+	}
+	if setting.RequirePaid {
+		unlocked, err := HasUserUnlockedPaidCheckin(userId)
+		if err != nil {
+			return nil, err
+		}
+		if !unlocked {
+			return nil, ErrCheckinRequiresPaid
+		}
 	}
 
 	// 检查今天是否已签到

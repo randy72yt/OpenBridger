@@ -272,3 +272,59 @@ func TestScheduledTermQuota(t *testing.T) {
 		assert.Equal(t, tc.want, *got, tc)
 	}
 }
+
+func TestSettleUserSubscriptionDeltaTailOverflow(t *testing.T) {
+	truncateTables(t)
+
+	now := GetDBTimestamp()
+	user := &User{
+		Username:    "sub_overflow_user",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		Quota:       300,
+		AuthVersion: 1,
+	}
+	require.NoError(t, DB.Create(user).Error)
+
+	sub := &UserSubscription{
+		UserId:      user.Id,
+		PlanId:      9201,
+		Status:      "active",
+		StartTime:   now - 60,
+		EndTime:     now + 86400,
+		AmountTotal: 1000,
+		AmountUsed:  850,
+	}
+	seedSubscriptionResetSub(t, sub)
+
+	// 1. Delta within remaining subscription allowance (100 <= 150 remaining): wallet untouched.
+	subApplied, walletOverflow, err := SettleUserSubscriptionDelta(sub.Id, user.Id, 100)
+	require.NoError(t, err)
+	assert.Equal(t, int64(100), subApplied)
+	assert.Equal(t, 0, walletOverflow)
+	afterFirst := getSubscriptionResetSub(t, sub.Id)
+	assert.Equal(t, int64(950), afterFirst.AmountUsed)
+	var reloadedUser User
+	require.NoError(t, DB.First(&reloadedUser, user.Id).Error)
+	assert.Equal(t, 300, reloadedUser.Quota)
+
+	// 2. Tail overshoot (delta=500 > 50 remaining): drains remaining 50 from subscription and charges 450 to wallet (-150 debt).
+	subApplied, walletOverflow, err = SettleUserSubscriptionDelta(sub.Id, user.Id, 500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(50), subApplied)
+	assert.Equal(t, 450, walletOverflow)
+	afterSecond := getSubscriptionResetSub(t, sub.Id)
+	assert.Equal(t, int64(1000), afterSecond.AmountUsed)
+	require.NoError(t, DB.First(&reloadedUser, user.Id).Error)
+	assert.Equal(t, -150, reloadedUser.Quota)
+
+	// 3. Negative delta refunds back to subscription and clamps at 0.
+	subApplied, walletOverflow, err = SettleUserSubscriptionDelta(sub.Id, user.Id, -1200)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-1200), subApplied)
+	assert.Equal(t, 0, walletOverflow)
+	afterRefund := getSubscriptionResetSub(t, sub.Id)
+	assert.Equal(t, int64(0), afterRefund.AmountUsed)
+}

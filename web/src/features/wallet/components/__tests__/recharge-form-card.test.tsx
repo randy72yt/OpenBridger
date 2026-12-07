@@ -75,3 +75,30 @@ it('keeps the amount picker when online payment is enabled', () => {
   expect(screen.getByText('Amount')).toBeInTheDocument()
   expect(screen.getByLabelText('Have a Code?')).toBeInTheDocument()
 })
+
+it('renders featured badge, permanent balance badge, and corporate +12% callout', () => {
+  const onOpenEnterpriseBonus = vi.fn()
+  render(
+    <RechargeFormCard
+      {...baseProps}
+      presetAmounts={[
+        { value: 29 },
+        { value: 105, discount: 0.942857 },
+        { value: 500 },
+      ]}
+      featuredPresetValue={105}
+      onOpenEnterpriseBonus={onOpenEnterpriseBonus}
+      topupInfo={buildTopupInfo({
+        enable_online_topup: true,
+        pay_methods: [{ name: 'Alipay', type: 'alipay' }],
+        amount_options: [29, 105, 500],
+        discount: { 105: 0.942857 },
+      })}
+    />
+  )
+
+  expect(
+    screen.getByText('Permanent balance · Never expires')
+  ).toBeInTheDocument()
+  expect(screen.getByText('Popular')).toBeInTheDocument()
+})

@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/gin-gonic/gin"
@@ -107,6 +108,13 @@ func GetTopUpInfo(c *gin.Context) {
 		}
 	}
 
+	amountOptions := operation_setting.GetPaymentSetting().AmountOptions
+	amountDiscount := operation_setting.GetPaymentSetting().AmountDiscount
+	if middleware.GetVirtualAgentSite(c) != nil || system_setting.IsAgentSiteMode() || isWholesaleAgentOwner(c.GetInt("id")) {
+		amountOptions = []int{20, 50, 100, 200, 500, 1000}
+		amountDiscount = map[int]float64{}
+	}
+
 	data := gin.H{
 		"online_payment_enabled":           onlinePaymentEnabled,
 		"enable_online_topup":              isEpayTopUpEnabled(),
@@ -129,8 +137,8 @@ func GetTopUpInfo(c *gin.Context) {
 		"stripe_min_topup":        setting.StripeMinTopUp,
 		"waffo_min_topup":         setting.WaffoMinTopUp,
 		"waffo_pancake_min_topup": setting.WaffoPancakeMinTopUp,
-		"amount_options":          operation_setting.GetPaymentSetting().AmountOptions,
-		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
+		"amount_options":          amountOptions,
+		"discount":                amountDiscount,
 		"topup_link":              topUpLink,
 	}
 	common.ApiSuccess(c, data)
@@ -181,7 +189,26 @@ func normalizeTopupAmountUSDInt(amount int64) int64 {
 	return normalizeTopupAmountUSD(amount).Round(0).IntPart()
 }
 
+func isWholesaleAgentOwner(userId int) bool {
+	if userId <= 0 || model.DB == nil {
+		return false
+	}
+	site, err := model.GetAgentSiteByOwnerUserID(userId)
+	return err == nil && site != nil
+}
+
 func getPayMoney(amount int64, group string) float64 {
+	return getPayMoneyWithDiscount(amount, group, true)
+}
+
+func getPayMoneyForContext(c *gin.Context, amount int64, group string) float64 {
+	allowDiscount := middleware.GetVirtualAgentSite(c) == nil &&
+		!system_setting.IsAgentSiteMode() &&
+		!isWholesaleAgentOwner(c.GetInt("id"))
+	return getPayMoneyWithDiscount(amount, group, allowDiscount)
+}
+
+func getPayMoneyWithDiscount(amount int64, group string, allowPlatformDiscount bool) float64 {
 	dAmount := normalizeTopupAmountUSD(amount)
 	// 充值金额以“展示类型”为准：
 	// - USD: 前端传 amount 为美元金额；CNY: 前端传人民币金额（上方已换算）
@@ -200,9 +227,11 @@ func getPayMoney(amount int64, group string) float64 {
 	dPrice := decimal.NewFromFloat(operation_setting.Price)
 	// apply optional preset discount by the original request amount (if configured), default 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if allowPlatformDiscount {
+		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
 		}
 	}
 	dDiscount := decimal.NewFromFloat(discount)
@@ -395,7 +424,7 @@ func RequestEpay(c *gin.Context) {
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
 	payMoney, creditQuota, siteID, wholesaleRatio, blockedMsg := resolveVirtualSiteCheckout(
 		c,
-		getPayMoney(req.Amount, group),
+		getPayMoneyForContext(c, req.Amount, group),
 		baseCreditQuota,
 		isNonCNY,
 	)
@@ -624,7 +653,7 @@ func RequestAmount(c *gin.Context) {
 		return
 	}
 	isNonCNY := operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeCNY
-	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getPayMoney(req.Amount, group), 0, isNonCNY)
+	payMoney, _, _, _, blockedMsg := resolveVirtualSiteCheckout(c, getPayMoneyForContext(c, req.Amount, group), 0, isNonCNY)
 	if blockedMsg != "" {
 		c.JSON(http.StatusOK, gin.H{"message": "error", "data": blockedMsg})
 		return

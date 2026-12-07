@@ -156,6 +156,7 @@ func GetStatus(c *gin.Context) {
 		}
 		data["virtual_subsite"] = true
 		data["virtual_subsite_id"] = vsite.ID
+		data["checkin_enabled"] = false
 		data["agent_program"] = AgentProgramPublicSummary{Enabled: false}
 	}
 

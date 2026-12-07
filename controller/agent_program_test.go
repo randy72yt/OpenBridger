@@ -47,10 +47,16 @@ func setupAgentProgramTestDB(t *testing.T) *gorm.DB {
 			&model.AgentSiteLedger{},
 			&model.AffRebateLog{},
 			&model.AffWithdrawal{},
+			&model.SubscriptionPlan{},
+			&model.UserSubscription{},
+			&model.Checkin{},
 		))
 	}
 	model.InitColumnNames()
 	for _, tbl := range []any{
+		&model.Checkin{},
+		&model.UserSubscription{},
+		&model.SubscriptionPlan{},
 		&model.AgentSiteLedger{},
 		&model.AgentSite{},
 		&model.Redemption{},
@@ -936,4 +942,150 @@ func TestVirtualSiteOrderSnapshotAndSuspendedSettlement(t *testing.T) {
 	moved, err := model.SettleAgentSiteProfit(owner.Id, "wallet")
 	require.NoError(t, err)
 	assert.Equal(t, frozen.ProfitQuotaBalance, moved)
+}
+
+func TestPaidUnlockCheckinAndSubsiteSubscriptionIsolation(t *testing.T) {
+	db := setupAgentProgramTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	prevCheckin := *operation_setting.GetCheckinSetting()
+	prevDiscounts := operation_setting.GetPaymentSetting().AmountDiscount
+	prevOptions := operation_setting.GetPaymentSetting().AmountOptions
+	prevCompliance := operation_setting.GetPaymentSetting().ComplianceConfirmed
+	prevTerms := operation_setting.GetPaymentSetting().ComplianceTermsVersion
+	t.Cleanup(func() {
+		*operation_setting.GetCheckinSetting() = prevCheckin
+		operation_setting.GetPaymentSetting().AmountDiscount = prevDiscounts
+		operation_setting.GetPaymentSetting().AmountOptions = prevOptions
+		operation_setting.GetPaymentSetting().ComplianceConfirmed = prevCompliance
+		operation_setting.GetPaymentSetting().ComplianceTermsVersion = prevTerms
+	})
+
+	operation_setting.GetCheckinSetting().Enabled = true
+	operation_setting.GetCheckinSetting().RequirePaid = true
+	operation_setting.GetCheckinSetting().MinQuota = 5000
+	operation_setting.GetCheckinSetting().MaxQuota = 5000
+	operation_setting.GetPaymentSetting().ComplianceConfirmed = true
+	operation_setting.GetPaymentSetting().ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	operation_setting.GetPaymentSetting().AmountOptions = []int{29, 105, 215, 500}
+	operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{105: 0.942857}
+
+	owner := &model.User{
+		Username:    "iso_owner",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AffCode:     "isoo01",
+		AuthVersion: 1,
+	}
+	freeUser := &model.User{
+		Username:    "free_newbie",
+		Password:    "hashed-password-placeholder",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Group:       "default",
+		AffCode:     "free01",
+		AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(owner).Error)
+	require.NoError(t, db.Create(freeUser).Error)
+
+	site := &model.AgentSite{
+		OwnerUserID:        owner.Id,
+		PlanCode:           model.AgentPlanPro198,
+		Status:             model.AgentSiteStatusActive,
+		SiteName:           "Partner Cloud",
+		SubdomainSlug:      "partnercloud",
+		WholesaleRatio:     0.80,
+		RetailMarkupRatio:  1.20,
+		SupportOnlineTopup: true,
+	}
+	require.NoError(t, db.Create(site).Error)
+	model.InvalidateAgentSiteHostCache()
+
+	plan := &model.SubscriptionPlan{
+		Title:            "新人首充破冰包",
+		PriceAmount:      9.9,
+		Currency:         "CNY",
+		DurationUnit:     model.SubscriptionDurationDay,
+		DurationValue:    7,
+		Enabled:          true,
+		TotalAmount:      1388889,
+		QuotaResetPeriod: model.SubscriptionResetNever,
+	}
+	require.NoError(t, db.Create(plan).Error)
+
+	var currentUserID int
+	r := gin.New()
+	r.Use(middleware.ResolveVirtualAgentSite())
+	r.Use(func(c *gin.Context) {
+		c.Set("id", currentUserID)
+		c.Next()
+	})
+	r.GET("/api/subscription/plans", GetSubscriptionPlans)
+	r.GET("/api/user/topup/info", GetTopUpInfo)
+	r.GET("/api/user/checkin", GetCheckinStatus)
+	r.POST("/api/user/checkin", DoCheckin)
+
+	// 1. Main site shows active subscription plans and platform discounted presets; virtual sub-site hides plans and strips platform discounts.
+	currentUserID = freeUser.Id
+	mainPlanReq := httptest.NewRequest(http.MethodGet, "/api/subscription/plans", nil)
+	mainPlanReq.Host = "openbridger.com"
+	mainPlanRec := httptest.NewRecorder()
+	r.ServeHTTP(mainPlanRec, mainPlanReq)
+	assert.Contains(t, mainPlanRec.Body.String(), "新人首充破冰包")
+
+	subPlanReq := httptest.NewRequest(http.MethodGet, "/api/subscription/plans", nil)
+	subPlanReq.Host = "partnercloud.partner.openbridger.com"
+	subPlanRec := httptest.NewRecorder()
+	r.ServeHTTP(subPlanRec, subPlanReq)
+	assert.NotContains(t, subPlanRec.Body.String(), "新人首充破冰包")
+	assert.Contains(t, subPlanRec.Body.String(), `"data":[]`)
+
+	subTopupReq := httptest.NewRequest(http.MethodGet, "/api/user/topup/info", nil)
+	subTopupReq.Host = "partnercloud.partner.openbridger.com"
+	subTopupRec := httptest.NewRecorder()
+	r.ServeHTTP(subTopupRec, subTopupReq)
+	assert.NotContains(t, subTopupRec.Body.String(), "0.942857")
+
+	// Partner site owner checking out on the main site also settles 1:1 without stacking retail top-up discounts.
+	currentUserID = owner.Id
+	ownerTopupReq := httptest.NewRequest(http.MethodGet, "/api/user/topup/info", nil)
+	ownerTopupReq.Host = "openbridger.com"
+	ownerTopupRec := httptest.NewRecorder()
+	r.ServeHTTP(ownerTopupRec, ownerTopupReq)
+	assert.NotContains(t, ownerTopupRec.Body.String(), "0.942857")
+	currentUserID = freeUser.Id
+
+	// 2. Unpaid user sees unlocked=false and is blocked with CHECKIN_REQUIRES_PAID.
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/user/checkin", nil)
+	statusReq.Host = "openbridger.com"
+	statusRec := httptest.NewRecorder()
+	r.ServeHTTP(statusRec, statusReq)
+	assert.Contains(t, statusRec.Body.String(), `"unlocked":false`)
+
+	checkinReq := httptest.NewRequest(http.MethodPost, "/api/user/checkin", nil)
+	checkinReq.Host = "openbridger.com"
+	checkinRec := httptest.NewRecorder()
+	r.ServeHTTP(checkinRec, checkinReq)
+	assert.Contains(t, checkinRec.Body.String(), `"CHECKIN_REQUIRES_PAID"`)
+
+	// 3. Completing a first top-up unlocks daily blind-box check-in permanently.
+	require.NoError(t, db.Create(&model.TopUp{
+		UserId:        freeUser.Id,
+		Amount:        10,
+		Money:         9.9,
+		TradeNo:       "STARTER_001",
+		PaymentMethod: "alipay",
+		Status:        common.TopUpStatusSuccess,
+	}).Error)
+
+	checkinReq2 := httptest.NewRequest(http.MethodPost, "/api/user/checkin", nil)
+	checkinReq2.Host = "openbridger.com"
+	checkinRec2 := httptest.NewRecorder()
+	r.ServeHTTP(checkinRec2, checkinReq2)
+	assert.Contains(t, checkinRec2.Body.String(), `"quota_awarded":5000`)
+	require.NoError(t, db.First(freeUser, freeUser.Id).Error)
+	assert.Equal(t, 5000, freeUser.Quota)
 }
