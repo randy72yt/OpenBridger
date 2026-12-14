@@ -226,7 +226,27 @@ describe('ops-hub authentication, CSRF, lockout, and alert engine', () => {
 })
 
 describe('WeCom delivery acknowledgments', () => {
-  const card = { title: 'Test', description: 'Test alert' }
+  const card = { title: 'Test', description: '<div class="gray">12:00</div><div class="normal">Test alert</div>' }
+
+  it('sends plain-text @all payload on webhook so Personal WeChat plugin renders full content', async () => {
+    const sentBodies: Array<Record<string, unknown>> = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      sentBodies.push(JSON.parse(String(init?.body || '{}')) as Record<string, unknown>)
+      return Response.json({ errcode: 0 })
+    })
+    try {
+      await expect(sendWeComCard(createTestEnv(), card)).resolves.toBeUndefined()
+      const sentBody = sentBodies[0]
+      expect(sentBody?.msgtype).toBe('text')
+      const textObj = sentBody?.text as { content?: string; mentioned_list?: string[] } | undefined
+      expect(textObj?.mentioned_list).toEqual(['@all'])
+      expect(textObj?.content).toContain('Test')
+      expect(textObj?.content).toContain('12:00\nTest alert')
+      expect(textObj?.content).not.toContain('<div')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 
   it.each([
     ['nonzero errcode', '{"errcode":93000}', /errcode=93000/],

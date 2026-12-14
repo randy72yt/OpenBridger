@@ -45,6 +45,16 @@ export interface WeComCardMessage {
   btntxt?: string
 }
 
+function formatPlainWeComText(card: WeComCardMessage, cardUrl: string): string {
+  const cleanDesc = card.description
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\/\s*div\s*>\s*<\s*div[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return `${card.title}\n━━━━━━━━━━━━━━\n${cleanDesc}\n\n👉 掌上总控：${cardUrl}`
+}
+
 export async function sendWeComCard(env: Env, card: WeComCardMessage): Promise<void> {
   const cardUrl = (card.url || env.DASHBOARD_PUBLIC_URL || env.OB_BASE_URL || 'https://openbridger.com').trim()
 
@@ -106,13 +116,16 @@ export async function sendWeComCard(env: Env, card: WeComCardMessage): Promise<v
 
   const webhook = (env.WECOM_WEBHOOK_URL || '').trim()
   if (webhook) {
+    // Use plain 'text' instead of 'markdown' because Personal WeChat's WeCom plugin
+    // rejects 'markdown' payloads with "暂不支持此消息类型".
     const resp = await fetch(webhook, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        msgtype: 'markdown',
-        markdown: {
-          content: `### ${card.title}\n${card.description}\n[打开掌上总控台](${cardUrl})`,
+        msgtype: 'text',
+        text: {
+          content: formatPlainWeComText(card, cardUrl).slice(0, 1900),
+          mentioned_list: ['@all'],
         },
       }),
       signal: AbortSignal.timeout(8000),

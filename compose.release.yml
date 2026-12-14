@@ -57,6 +57,7 @@ services:
       CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES: ${CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES:-1440}
       OPENBRIDGER_ONLINE_PAYMENT_ENABLED: ${OPENBRIDGER_ONLINE_PAYMENT_ENABLED:-true}
       ERROR_LOG_ENABLED: "true"
+      OPS_SNAPSHOT_TOKEN: ${OPS_SNAPSHOT_TOKEN:-}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3000/api/status | grep -q '\"success\":true'"]
       interval: 30s
