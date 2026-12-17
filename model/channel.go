@@ -1119,6 +1119,7 @@ func (channel *Channel) SaveUpstreamModelReview(settings dto.ChannelOtherSetting
 	}
 	// Preserve all other channel settings verbatim, including vendor extensions.
 	for key, value := range map[string]any{
+		"upstream_model_update_check_enabled":        settings.UpstreamModelUpdateCheckEnabled,
 		"upstream_model_update_last_check_time":      settings.UpstreamModelUpdateLastCheckTime,
 		"upstream_model_update_last_detected_models": settings.UpstreamModelUpdateLastDetectedModels,
 		"upstream_model_update_last_removed_models":  settings.UpstreamModelUpdateLastRemovedModels,

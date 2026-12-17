@@ -92,8 +92,10 @@ type OpsSnapshotData struct {
 	Today                   OpsPeriodKPI                 `json:"today"`
 	Last7d                  OpsPeriodKPI                 `json:"last_7d"`
 	DailyTrend7d            []OpsDailyTrendPoint         `json:"daily_trend_7d"`
-	Channels                OpsChannelsSummary           `json:"channels"`
-	Models                  perfmetrics.AdminPerfSummary `json:"models"`
+	Channels                 OpsChannelsSummary           `json:"channels"`
+	Models                   perfmetrics.AdminPerfSummary `json:"models"`
+	CostMarginSheet          *service.CostMarginSheet     `json:"cost_margin_sheet,omitempty"`
+	CatalogSyncEvents        []service.CatalogSyncEvent   `json:"catalog_sync_events"`
 }
 
 var (
@@ -374,8 +376,10 @@ func computeOpsSnapshot(now time.Time, tzOffsetMin int) (OpsSnapshotData, error)
 		},
 		Today:        convertSummaryToOpsKPI(todayDash.Summary, operation_setting.USDExchangeRate, usdExchangeRate),
 		Last7d:       convertSummaryToOpsKPI(last7dDash.Summary, operation_setting.USDExchangeRate, usdExchangeRate),
-		DailyTrend7d: trend7d,
-		Channels:     chSummary,
-		Models:       modelsPerf,
+		DailyTrend7d:      trend7d,
+		Channels:          chSummary,
+		Models:            modelsPerf,
+		CostMarginSheet:   service.GetCachedCostMarginSheet(),
+		CatalogSyncEvents: service.GetRecentCatalogGuardianEvents(),
 	}, nil
 }

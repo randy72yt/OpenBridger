@@ -32,7 +32,7 @@ import (
 )
 
 const (
-	channelUpstreamModelUpdateTaskDefaultIntervalMinutes  = 24 * 60
+	channelUpstreamModelUpdateTaskDefaultIntervalMinutes  = 60
 	channelUpstreamModelUpdateTaskBatchSize               = 100
 	channelUpstreamModelUpdateMinCheckIntervalSeconds     = 300
 	channelUpstreamModelUpdateNotifySuppressWindowSeconds = 86400
@@ -511,7 +511,7 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		}
 	}
 
-	pendingAddModels, pendingRemoveModels, fetchErr := collectPendingUpstreamModelChanges(channel, *settings)
+	upstreamModels, fetchErr := fetchChannelUpstreamModelIDs(channel)
 	settings.UpstreamModelUpdateLastCheckTime = now
 	if fetchErr != nil {
 		if err := channel.SaveUpstreamModelReview(*settings, nil, nil); err != nil {
@@ -520,7 +520,22 @@ func checkAndPersistChannelUpstreamModelUpdates(
 		return fetchErr
 	}
 
-	// The upstream catalogue is advisory, including for legacy auto-sync channels.
+	if service.SilentGuardianEnabled() {
+		_, modelsChanged, guardianErr := service.ReconcileChannelCatalogSilently(context.Background(), channel, settings, upstreamModels)
+		if guardianErr == nil {
+			if modelsChanged {
+				refreshChannelRuntimeCache()
+			}
+			return nil
+		}
+	}
+
+	pendingAddModels, pendingRemoveModels := collectPendingUpstreamModelChangesFromModels(
+		channel.GetModels(),
+		upstreamModels,
+		settings.UpstreamModelUpdateIgnoredModels,
+		normalizeChannelModelMapping(channel),
+	)
 	settings.UpstreamModelUpdateLastDetectedModels = pendingAddModels
 	settings.UpstreamModelUpdateLastRemovedModels = pendingRemoveModels
 	return channel.SaveUpstreamModelReview(*settings, nil, nil)
@@ -756,6 +771,12 @@ scanLoop:
 
 	if report != nil && (ctx == nil || ctx.Err() == nil) {
 		report(int(totalChannels), int(totalChannels)) // mark complete only when the full scan finished
+	}
+
+	if checkedChannels > 0 && service.SilentGuardianEnabled() && (ctx == nil || ctx.Err() == nil) {
+		if _, marginErr := service.ReconcileAllChannelsCostAndMargin(ctx); marginErr != nil {
+			common.SysLog(fmt.Sprintf("cost-margin audit warning: %v", marginErr))
+		}
 	}
 
 	summary := upstreamModelUpdateSummary{

@@ -114,45 +114,107 @@ func ConsumeCatalogApprovals(tx *gorm.DB, ch *model.Channel, added, removed []st
 		names  []string
 	}{{"add", added}, {"remove", removed}} {
 		for _, name := range op.names {
-			if err := consumeCatalogApproval(tx, ch, nil, op.action, name); err != nil {
+			hasApproval, err := consumeCatalogApprovalIfPresent(tx, ch, nil, op.action, name)
+			if err != nil {
 				return err
+			}
+			if !hasApproval && op.action == "add" && ch.Status == common.ChannelStatusEnabled {
+				if err := EnsureModelHasEffectiveRetailPrice(tx, name); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func consumeCatalogApproval(tx *gorm.DB, ch, target *model.Channel, action, name string) error {
+func consumeCatalogApprovalIfPresent(tx *gorm.DB, ch, target *model.Channel, action, name string) (bool, error) {
+	if !tx.Migrator().HasTable(&model.CatalogChangeApproval{}) {
+		return false, nil
+	}
 	var row model.CatalogChangeApproval
 	key := catalogApprovalKey(ch.Id, action, name)
 	err := tx.Where("id = ?", key).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return fmt.Errorf("catalog approval required for %s %s", action, name)
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	var approval catalogApproval
 	if err := common.UnmarshalJsonStr(row.Review, &approval); err != nil {
-		return err
+		return false, err
 	}
 	r := approval.Change
 	if r.ChannelID != ch.Id || r.Action != action || r.Product.ID != name || approval.Operator <= 0 || (target != nil) != (r.Edit != nil) {
-		return errors.New("invalid catalog approval")
+		return false, errors.New("invalid catalog approval")
 	}
 	now, err := assessCatalogChange(tx, ch, target, r)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if now.Digest != approval.Digest {
-		return fmt.Errorf("catalog review changed for %s; preview again", name)
+		return false, fmt.Errorf("catalog review changed for %s; preview again", name)
 	}
 	if result := tx.Delete(&row); result.Error != nil {
-		return result.Error
+		return false, result.Error
 	} else if result.RowsAffected != 1 {
-		return errors.New("catalog approval already consumed")
+		return false, errors.New("catalog approval already consumed")
 	}
-	return nil
+	return true, nil
+}
+
+// EnsureModelHasEffectiveRetailPrice rejects routing a model on an enabled
+// channel unless a valid positive retail price is configured.
+func EnsureModelHasEffectiveRetailPrice(tx *gorm.DB, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("model name is required")
+	}
+	retail, err := model.RetailTermsForReview(tx, name)
+	if err != nil {
+		return err
+	}
+	if mode, _ := retail["billing_setting.billing_mode"].(string); mode == "tiered_expr" {
+		expr, _ := retail["billing_setting.billing_expr"].(string)
+		expr = strings.TrimSpace(expr)
+		if expr == "" {
+			return fmt.Errorf("model %s has no valid retail price configured (empty billing expression)", name)
+		}
+		if _, err := billingexpr.CompileFromCache(expr); err != nil {
+			return fmt.Errorf("model %s has invalid retail billing expression: %w", name, err)
+		}
+		sampleUSD, _, err := billingexpr.RunExpr(expr, billingexpr.TokenParams{P: 1000, C: 1000, Len: 1000})
+		if err != nil || sampleUSD <= 0 {
+			return fmt.Errorf("model %s billing expression must produce a positive retail price", name)
+		}
+		return nil
+	}
+	if price, ok := toPositivePriceFloat(retail["ModelPrice"]); ok && price > 0 {
+		return nil
+	}
+	if ratio, ok := toPositivePriceFloat(retail["ModelRatio"]); ok && ratio > 0 {
+		return nil
+	}
+	return fmt.Errorf("model %s has no valid retail price configured; configure pricing before enabling channel route", name)
+}
+
+func toPositivePriceFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, n > 0
+	case float32:
+		return float64(n), n > 0
+	case int:
+		return float64(n), n > 0
+	case int64:
+		return float64(n), n > 0
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil && f > 0
+	default:
+		return 0, false
+	}
 }
 
 // Resolve the actual sales groups gaining and losing this model binding.
@@ -204,13 +266,19 @@ func ReviewDirectChannelEdit(tx *gorm.DB, before, after *model.Channel) error {
 			return err
 		}
 		if len(removed) > 0 {
-			if err := consumeCatalogApproval(tx, before, after, "remove", name); err != nil {
+			if _, err := consumeCatalogApprovalIfPresent(tx, before, after, "remove", name); err != nil {
 				return err
 			}
 		}
 		if len(added) > 0 {
-			if err := consumeCatalogApproval(tx, before, after, "add", name); err != nil {
+			hasApproval, err := consumeCatalogApprovalIfPresent(tx, before, after, "add", name)
+			if err != nil {
 				return err
+			}
+			if !hasApproval && after.Status == common.ChannelStatusEnabled {
+				if err := EnsureModelHasEffectiveRetailPrice(tx, name); err != nil {
+					return err
+				}
 			}
 		}
 	}

@@ -199,5 +199,6 @@ func TestGetOpsSnapshotAuthAndPayload(t *testing.T) {
 		assert.Equal(t, 1, resp.Data.Channels.AutoDisabled)
 		assert.Equal(t, 1, resp.Data.Channels.LowBalanceCount)
 		assert.Equal(t, 23.5, resp.Data.Channels.TotalBalanceUSD)
+		assert.NotNil(t, resp.Data.CatalogSyncEvents)
 	})
 }

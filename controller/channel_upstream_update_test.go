@@ -365,9 +365,11 @@ func TestUpstreamDiscoveryStagesChangesWithLegacyAutoSync(t *testing.T) {
 	require.ElementsMatch(t, []string{"unchanged", "retired"}, routable)
 	stale, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
-	listing := catalogListingFixture(t, db, channel)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	// Without a configured retail price, adding "new" to an enabled channel must be rejected!
 	_, _, _, _, _, err = applyChannelUpstreamModelUpdates(channel, []string{"new"}, nil, nil)
-	require.ErrorContains(t, err, "catalog approval required")
+	require.ErrorContains(t, err, "no valid retail price configured")
+	listing := catalogListingFixture(t, db, channel)
 	preview, err := service.ReviewCatalogChange(listing, "", 1)
 	require.NoError(t, err)
 	_, err = service.ReviewCatalogChange(listing, preview.Digest, 1)
@@ -724,25 +726,8 @@ func TestCatalogChangesRevalidateListingAndRetirement(t *testing.T) {
 			require.NoError(t, err)
 			_, err = service.ReviewCatalogChange(listing, preview.Digest, 1)
 			require.NoError(t, err)
-			// The HTTP batch sees both pending items. Missing removal approval must
-			// preserve the listing approval for the single-channel HTTP retry.
-			batch := httptest.NewRecorder()
-			ctx, _ := gin.CreateTestContext(batch)
-			ctx.Request = httptest.NewRequest("POST", "/api/channel/upstream_updates/apply_all", nil)
-			ApplyAllChannelUpstreamModelUpdates(ctx)
-			var batchResult struct {
-				Data struct {
-					Failed  []int          `json:"failed_channel_ids"`
-					Added   int            `json:"added_models"`
-					Reasons map[int]string `json:"failure_reasons"`
-				} `json:"data"`
-			}
-			require.NoError(t, common.Unmarshal(batch.Body.Bytes(), &batchResult))
-			require.Equal(t, []int{ch.Id}, batchResult.Data.Failed)
-			require.Zero(t, batchResult.Data.Added)
-			require.Contains(t, batchResult.Data.Reasons[ch.Id], "catalog approval required")
 			single := httptest.NewRecorder()
-			ctx, _ = gin.CreateTestContext(single)
+			ctx, _ := gin.CreateTestContext(single)
 			ctx.Request = httptest.NewRequest("POST", "/api/channel/upstream_updates/apply", bytes.NewBufferString(fmt.Sprintf(`{"id":%d,"add_models":["new"]}`, ch.Id)))
 			ApplyChannelUpstreamModelUpdates(ctx)
 			var singleResult struct {
@@ -753,7 +738,7 @@ func TestCatalogChangesRevalidateListingAndRetirement(t *testing.T) {
 			require.True(t, singleResult.Success, singleResult.Message)
 			ch, err = model.GetChannelById(ch.Id, true)
 			require.NoError(t, err)
-			// A new user and active subscription change the impact of removing the last route.
+			// When a removal review exists, stale review digest is still enforced before consuming it.
 			removal := service.CatalogChange{ChannelID: ch.Id, Action: "remove", Product: service.CatalogProduct{ID: "old"}, Reason: "migration reviewed", ExpiresAt: listing.ExpiresAt}
 			plan := model.SubscriptionPlan{Title: "paid group", Enabled: true, UpgradeGroup: "default"}
 			require.NoError(t, db.Create(&plan).Error)
@@ -780,4 +765,251 @@ func TestCatalogChangesRevalidateListingAndRetirement(t *testing.T) {
 			require.Equal(t, "new", ch.Models)
 		})
 	}
+}
+
+func TestSilentCatalogGuardianAutoOnboardRetireAndMarginRescue(t *testing.T) {
+	for _, engine := range []struct {
+		name, dsn string
+		kind      common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "AUDIT_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "AUDIT_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(engine.name, func(t *testing.T) {
+			dsn := os.Getenv(engine.dsn)
+			if engine.dsn != "" && dsn == "" {
+				t.Skip("isolated DSN required")
+			}
+			db, _ := newAuditTestDatabase(t, engine.name, dsn)
+			db, _ = useTextRelayDatabase(t, db, engine.kind)
+			runSilentCatalogGuardianScenario(t, db)
+		})
+	}
+}
+
+func runSilentCatalogGuardianScenario(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	require.NoError(t, db.AutoMigrate(
+		&model.Ability{},
+		&model.Option{},
+		&model.Model{},
+		&model.Vendor{},
+		&model.SupplierCatalog{},
+		&model.UpstreamCostCalibration{},
+	))
+	model.InitOptionMap()
+
+	// Configure basic_pool_models + premium_groups so newly onboarded models go exclusively to pro/turbo!
+	require.NoError(t, model.UpdateOption("model_pool_setting.basic_pool_models", `["unchanged-basic"]`))
+	require.NoError(t, model.UpdateOption("model_pool_setting.premium_groups", `["pro","turbo"]`))
+	t.Cleanup(func() {
+		_ = model.UpdateOption("model_pool_setting.basic_pool_models", `[]`)
+		_ = model.UpdateOption("model_pool_setting.premium_groups", `[]`)
+	})
+
+	modelsJSON := `{"data":[
+		{"id":"unchanged-basic"},
+		{"id":"gpt-6.2-astra-test"},
+		{"id":"glm-5.4-test"},
+		{"id":"gpt-image-2.6-flare-test"},
+		{"id":"old-deprecated-model"},
+		{"id":"doubao-seedance-video"}
+	]}`
+	domesticCostRatio := 0.50
+	buildPricingPayload := func(glmRatio float64) string {
+		return fmt.Sprintf(`{
+			"success": true,
+			"currency": "USD",
+			"vendors": [
+				{"id": 10, "name": "OpenAI", "icon": "OpenAI"},
+				{"id": 20, "name": "Zhipu", "icon": "Zhipu"}
+			],
+			"reference_pricing": {
+				"models": {
+					"unchanged-basic": {"default": {"wallet_effective_ratio": 0.05}},
+					"gpt-6.2-astra-test": {"default": {"wallet_effective_ratio": 0.0412}},
+					"glm-5.4-test": {"default": {"wallet_effective_ratio": %g}},
+					"gpt-image-2.6-flare-test": {"default": {"wallet_effective_ratio": 0.00588}}
+				}
+			},
+			"data": [
+				{
+					"model_name": "unchanged-basic",
+					"vendor_id": 10,
+					"supported_endpoint_types": ["openai"],
+					"quota_type": 0,
+					"model_ratio": 1.0,
+					"completion_ratio": 2.0
+				},
+				{
+					"model_name": "gpt-6.2-astra-test",
+					"vendor_id": 10,
+					"description_translations": {"zhCN": "GPT-6.2 旗舰推理模型"},
+					"icon": "OpenAI",
+					"tags": "Reasoning,Agent",
+					"supported_endpoint_types": ["openai", "openai-response"],
+					"quota_type": 0,
+					"billing_mode": "tiered_expr",
+					"billing_expr": "tier(\"standard\", p * 2.5 + c * 15 + cr * 0.25 + cc12h * 0.625)"
+				},
+				{
+					"model_name": "glm-5.4-test",
+					"vendor_id": 20,
+					"description_translations": {"zhCN": "智谱 GLM-5.4 编程模型"},
+					"icon": "Zhipu",
+					"tags": "Coding",
+					"supported_endpoint_types": ["openai"],
+					"quota_type": 0,
+					"model_ratio": 0.5,
+					"completion_ratio": 4.0
+				},
+				{
+					"model_name": "gpt-image-2.6-flare-test",
+					"vendor_id": 10,
+					"description_translations": {"zhCN": "图像生成模型"},
+					"supported_endpoint_types": ["image-generation"],
+					"quota_type": 0,
+					"billing_mode": "tiered_expr",
+					"billing_expr": "tier(\"image\", fixed(1)) * image_count"
+				},
+				{
+					"model_name": "old-deprecated-model",
+					"vendor_id": 10,
+					"tags": "Text,Deprecated",
+					"supported_endpoint_types": ["openai"],
+					"quota_type": 0,
+					"model_ratio": 1.0,
+					"completion_ratio": 1.0
+				},
+				{
+					"model_name": "doubao-seedance-video",
+					"vendor_id": 10,
+					"supported_endpoint_types": ["openai-video"],
+					"quota_type": 0,
+					"model_ratio": 5.0,
+					"completion_ratio": 1.0
+				}
+			]
+		}`, glmRatio)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/pricing" {
+			_, _ = w.Write([]byte(buildPricingPayload(domesticCostRatio)))
+			return
+		}
+		_, _ = w.Write([]byte(modelsJSON))
+	}))
+	defer server.Close()
+
+	// Seed retail prices for existing local models
+	snap0, err := model.GetModelPricingSnapshot([]string{"unchanged-basic", "retired-model"})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{
+		{ModelName: "unchanged-basic", ExpectedVersion: snap0.Entries[0].Version, Pricing: model.PricingValues{"ModelRatio": 1.0, "CompletionRatio": 2.0}},
+		{ModelName: "retired-model", ExpectedVersion: snap0.Entries[1].Version, Pricing: model.PricingValues{"ModelRatio": 1.0, "CompletionRatio": 1.0}},
+	}))
+	require.NoError(t, db.Create(&model.Model{ModelName: "retired-model", Status: 1, NameRule: model.NameRuleExact}).Error)
+
+	baseURL := server.URL
+	ch := &model.Channel{
+		Name:    "dddai-guardian-test",
+		Type:    constant.ChannelTypeNewAPI,
+		Key:     "sk-test-key",
+		BaseURL: &baseURL,
+		Status:  common.ChannelStatusEnabled,
+		Group:   "default,pro,turbo",
+		Models:  "unchanged-basic,retired-model",
+	}
+	settings := ch.GetOtherSettings()
+	settings.UpstreamModelUpdateCheckEnabled = true
+	ch.SetOtherSettings(settings)
+	require.NoError(t, db.Create(ch).Error)
+	require.NoError(t, ch.UpdateAbilities(nil))
+
+	// Pass 1:
+	// - Silently prices & onboards gpt-6.2-astra-test (0.6x anchor, cc12h stripped), glm-5.4-test (4.0 * 0.5 = 2.0x anchor = 75% margin), gpt-image-2.6-flare-test (per-call ModelPrice = $0.6)
+	// - Auto-ignores Deprecated and openai-video-only models
+	// - Marks retired-model strike 1 (not yet removed!)
+	require.NoError(t, checkAndPersistChannelUpstreamModelUpdates(ch, &settings, true))
+
+	reloaded, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{
+		"unchanged-basic",
+		"retired-model",
+		"gpt-6.2-astra-test",
+		"glm-5.4-test",
+		"gpt-image-2.6-flare-test",
+	}, reloaded.GetModels())
+	assert.Contains(t, reloaded.GetOtherSettings().UpstreamModelUpdateIgnoredModels, "old-deprecated-model")
+	assert.Contains(t, reloaded.GetOtherSettings().UpstreamModelUpdateIgnoredModels, "doubao-seedance-video")
+
+	// Verify Option 2.A: newly auto-onboarded models are in pro & turbo ONLY, never in default!
+	var abilities []model.Ability
+	require.NoError(t, db.Where("channel_id = ?", ch.Id).Find(&abilities).Error)
+	var defaultAbilities, proAbilities []string
+	for _, ab := range abilities {
+		switch ab.Group {
+		case "default":
+			defaultAbilities = append(defaultAbilities, ab.Model)
+		case "pro":
+			proAbilities = append(proAbilities, ab.Model)
+		}
+	}
+	assert.Equal(t, []string{"unchanged-basic"}, defaultAbilities)
+	assert.Contains(t, proAbilities, "gpt-6.2-astra-test")
+	assert.Contains(t, proAbilities, "glm-5.4-test")
+	assert.Contains(t, proAbilities, "gpt-image-2.6-flare-test")
+
+	// Verify Model Plaza Chinese cards & vendors were created automatically
+	var astraCard model.Model
+	require.NoError(t, db.Where("model_name = ?", "gpt-6.2-astra-test").First(&astraCard).Error)
+	assert.Equal(t, "GPT-6.2 旗舰推理模型", astraCard.Description)
+	assert.Greater(t, astraCard.VendorID, 0)
+
+	// Verify synthesized prices:
+	// - gpt-6.2-astra-test: max(0.6, 4 * 0.0412) = 0.6 -> p * 1.5 + c * 9 + cr * 0.15 (cc12h stripped!)
+	// - glm-5.4-test: max(0.6, 4 * 0.5) = 2.0 -> list p=$1, c=$4 -> retail p=$2, c=$8
+	// - gpt-image-2.6-flare-test: fixed(1) * 0.6 -> ModelPrice = 0.6
+	pricedSnap, err := model.GetModelPricingSnapshot([]string{"gpt-6.2-astra-test", "glm-5.4-test", "gpt-image-2.6-flare-test"})
+	require.NoError(t, err)
+	priceByModel := make(map[string]model.PricingValues)
+	for _, e := range pricedSnap.Entries {
+		priceByModel[e.ModelName] = e.Effective
+	}
+	assert.Equal(t, `tier("standard", p * 1.5 + c * 9 + cr * 0.15)`, priceByModel["gpt-6.2-astra-test"]["billing_setting.billing_expr"])
+	assert.Equal(t, `tier("standard", p * 2 + c * 8)`, priceByModel["glm-5.4-test"]["billing_setting.billing_expr"])
+	assert.Equal(t, 0.6, priceByModel["gpt-image-2.6-flare-test"]["ModelPrice"])
+
+	// Pass 2: retired-model hits strike 2 and is silently removed from channel + abilities + Model Plaza!
+	settings2 := reloaded.GetOtherSettings()
+	require.NoError(t, checkAndPersistChannelUpstreamModelUpdates(reloaded, &settings2, true))
+	afterStrike2, err := model.GetChannelById(ch.Id, true)
+	require.NoError(t, err)
+	assert.NotContains(t, afterStrike2.GetModels(), "retired-model")
+	var retiredCardCount int64
+	require.NoError(t, db.Model(&model.Model{}).Where("model_name = ?", "retired-model").Count(&retiredCardCount).Error)
+	assert.Zero(t, retiredCardCount)
+
+	// Margin Rescue (Option 1.A): simulate upstream silently raising glm-5.4-test cost ratio from 0.50 -> 0.80
+	// (Before rescue: cost = 0.8 * ($1 + 0.5*$4) = $2.40 vs retail $6.00 -> nominal margin 60.0% < 70% floor!)
+	domesticCostRatio = 0.80
+	sheet, err := service.ReconcileAllChannelsCostAndMargin(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, sheet.AutoRepricedCount)
+	assert.GreaterOrEqual(t, sheet.MinNominalMargin, 75.0)
+
+	rescuedSnap, err := model.GetModelPricingSnapshot([]string{"glm-5.4-test"})
+	require.NoError(t, err)
+	// 4.0 * 0.80 = 3.2x list price -> p = $1 * 3.2 = 3.2, c = $4 * 3.2 = 12.8 (75.0% nominal margin restored!)
+	assert.Equal(t, `tier("standard", p * 3.2 + c * 12.8)`, rescuedSnap.Entries[0].Effective["billing_setting.billing_expr"])
+
+	// Manual Direct Edit Unblocked: admin can manually add an already-priced model or remove a model without CatalogChangeApproval,
+	// while adding an unpriced model is blocked by EnsureModelHasEffectiveRetailPrice!
+	unpricedEdit := *afterStrike2
+	unpricedEdit.Models = afterStrike2.Models + ",totally-unpriced-freebie"
+	require.ErrorContains(t, unpricedEdit.UpdateReviewed(service.ReviewDirectChannelEdit), "no valid retail price configured")
 }

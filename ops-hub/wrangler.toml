@@ -17,12 +17,15 @@ crons = ["*/2 * * * *", "0 1 * * *"]
 
 [vars]
 OB_BASE_URL = "https://openbridger.com"
-NETGO_OPS_URL = "https://ops.netgo.cc/api/netgo-ops/snapshot"
+NETGO_OPS_URL = "https://panel.netgo.cc/api/netgo-ops/snapshot"
 DASHBOARD_PUBLIC_URL = "https://hub.openbridger.com"
 WECOM_TO_USER = "@all"
 MODEL_ALERT_THRESHOLD = "85"
 MIN_MODEL_SAMPLES = "5"
 ALERT_COOLDOWN_SECONDS = "3600"
+UPSTREAM_NOTICE_SOURCES = "[{\"name\":\"dddai\",\"base_url\":\"https://api.dddai.dev\"}]"
+NOTICE_CHECK_INTERVAL_SECONDS = "3600"
+NOTICE_AI_MODEL = "deepseek-chat"
 
 # 3. Secrets (NEVER commit secrets here; set via `npx wrangler secret put <NAME>`):
 #    - DASHBOARD_PASSPHRASE     (>= 16 chars, used to sign into the mobile PWA)

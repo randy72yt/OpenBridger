@@ -117,6 +117,16 @@ func SyncPricingOffersFromChannels(ctx context.Context, channelIDs []int) (Prici
 			}
 		}
 		sort.Ints(channelIDs)
+		if len(channelIDs) == 0 {
+			var autoSyncChannels []model.Channel
+			if err := model.DB.Select("id, settings").Where("status = ?", common.ChannelStatusEnabled).Order("id asc").Find(&autoSyncChannels).Error; err == nil {
+				for i := range autoSyncChannels {
+					if autoSyncChannels[i].GetOtherSettings().UpstreamModelUpdateCheckEnabled {
+						channelIDs = append(channelIDs, autoSyncChannels[i].Id)
+					}
+				}
+			}
+		}
 	} else {
 		channelIDs = lo.Uniq(channelIDs)
 	}

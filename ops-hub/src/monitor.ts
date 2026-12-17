@@ -3,11 +3,19 @@ import type {
   CombinedHubPayload,
   Env,
   NetGoSnapshot,
+  ObCatalogSyncEvent,
   ObSnapshot,
+  UpstreamNoticeRecord,
 } from './types'
+import {
+  consumePendingP1Notices,
+  getRecentNotices,
+  runUpstreamNoticePass,
+} from './notices'
 import { isWeComConfigured, sendWeComCard } from './wecom'
 
 const RECENT_EVENTS_KEY = 'alerts:recent_events'
+const SEEN_CATALOG_EVENTS_KEY = 'alerts:seen_catalog_event_ids'
 const STATE_PREFIX = 'alerts:state:'
 const MAX_RECENT_EVENTS = 30
 
@@ -116,10 +124,11 @@ async function appendRecentEvent(env: Env, ev: AlertEventRecord): Promise<void> 
 }
 
 export async function collectCombinedHubPayload(env: Env): Promise<CombinedHubPayload> {
-  const [openbridger, netgo, recent_events] = await Promise.all([
+  const [openbridger, netgo, recent_events, recent_notices] = await Promise.all([
     fetchOpenBridger(env),
     fetchNetGo(env),
     getRecentEvents(env),
+    getRecentNotices(env),
   ])
   return {
     fetched_at: Math.floor(Date.now() / 1000),
@@ -127,6 +136,7 @@ export async function collectCombinedHubPayload(env: Env): Promise<CombinedHubPa
     openbridger,
     netgo,
     recent_events,
+    recent_notices,
   }
 }
 
@@ -251,6 +261,8 @@ export async function runHealthAndAlertPass(env: Env): Promise<CombinedHubPayloa
         nowSec,
         cooldownSec
       )
+
+      await notifyNewCatalogSyncEvents(env, ob.catalog_sync_events || [], nowSec)
     }
   }
 
@@ -316,10 +328,125 @@ export async function runHealthAndAlertPass(env: Env): Promise<CombinedHubPayloa
     }
   }
 
+  // 3. Upstream channel announcements & exchange-rate monitoring (hourly throttled via KV)
+  const noticeRes = await runUpstreamNoticePass(env, nowSec, false)
+  for (const p0 of noticeRes.p0Alerts) {
+    const title = `🚨 [OB P0 上游动态] ${p0.channel} - ${p0.summary}`
+    const modelsLine =
+      p0.affected_models.length > 0 ? `<div class="normal">涉及模型：${p0.affected_models.join(', ')}</div>` : ''
+    const timeLine = p0.effective_time ? `<div class="normal">生效时间：${p0.effective_time}</div>` : ''
+    await appendRecentEvent(env, {
+      ts: nowSec,
+      level: 'critical',
+      title,
+      summary: `${p0.event_type} ｜ ${p0.action_suggestion}`,
+    })
+    if (isWeComConfigured(env)) {
+      await sendWeComCard(env, {
+        title,
+        description: [
+          `<div class="gray">${formatBeijingTime(nowSec)} 北京时间 · 类型 ${p0.event_type}</div>`,
+          `<div class="highlight">${p0.summary}</div>`,
+          modelsLine,
+          timeLine,
+          `<div class="normal">建议：${p0.action_suggestion}</div>`,
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      })
+    }
+  }
+
   return payload
 }
 
-export function buildDailyBriefingCard(payload: CombinedHubPayload): { title: string; description: string } {
+async function notifyNewCatalogSyncEvents(
+  env: Env,
+  events: ObCatalogSyncEvent[],
+  nowSec: number
+): Promise<void> {
+  if (!events || events.length === 0) return
+  const seenRaw = await env.OPS_STATE.get(SEEN_CATALOG_EVENTS_KEY)
+  if (!seenRaw) {
+    // First-run baseline so historical events do not flood WeChat
+    await env.OPS_STATE.put(SEEN_CATALOG_EVENTS_KEY, JSON.stringify(events.map((e) => e.id).slice(0, 60)))
+    return
+  }
+  let seenList: string[] = []
+  try {
+    const parsed = JSON.parse(seenRaw)
+    if (Array.isArray(parsed)) seenList = parsed
+  } catch {
+    // ignore
+  }
+  const seenSet = new Set(seenList)
+  const fresh = events.filter((e) => e.id && !seenSet.has(e.id))
+  if (fresh.length === 0) return
+
+  for (const e of fresh) {
+    seenSet.add(e.id)
+  }
+  await env.OPS_STATE.put(SEEN_CATALOG_EVENTS_KEY, JSON.stringify(Array.from(seenSet).slice(-80)))
+
+  const added = fresh.filter((e) => e.action === 'auto_added')
+  const removed = fresh.filter((e) => e.action === 'auto_removed')
+  const repriced = fresh.filter((e) => e.action === 'auto_repriced')
+  const skipped = fresh.filter((e) => e.action === 'compile_skipped')
+
+  const lines: string[] = [`<div class="gray">${formatBeijingTime(nowSec)} 北京时间 · 后台静默同步完成</div>`]
+  if (repriced.length > 0) {
+    lines.push(
+      `<div class="highlight">🛡️ 毛利红线自动调价 (${repriced.length})：${repriced
+        .slice(0, 4)
+        .map((e) => `${e.model_name} (${e.detail})`)
+        .join('；')}</div>`
+    )
+  }
+  if (added.length > 0) {
+    lines.push(
+      `<div class="normal">✨ 静默上架至 Pro/Turbo (${added.length})：${added
+        .slice(0, 8)
+        .map((e) => e.model_name)
+        .join(', ')}</div>`
+    )
+  }
+  if (removed.length > 0) {
+    lines.push(
+      `<div class="normal">🧹 下线退役模型 (${removed.length})：${removed
+        .slice(0, 8)
+        .map((e) => e.model_name)
+        .join(', ')}</div>`
+    )
+  }
+  if (skipped.length > 0) {
+    lines.push(
+      `<div class="highlight">⚠️ 表达式不兼容已跳过 (${skipped.length})：${skipped
+        .slice(0, 4)
+        .map((e) => e.model_name)
+        .join(', ')}</div>`
+    )
+  }
+
+  const title =
+    repriced.length > 0
+      ? `🛡️ OB 自动调价兜底与目录同步 (${fresh.length} 项)`
+      : `🔄 OB 静默同步上游模型 (+${added.length} / -${removed.length})`
+
+  await appendRecentEvent(env, {
+    ts: nowSec,
+    level: repriced.length > 0 || skipped.length > 0 ? 'warning' : 'info',
+    title,
+    summary: `上架 ${added.length} · 下架 ${removed.length} · 自动调价 ${repriced.length} · 跳过 ${skipped.length}`,
+  })
+  if (isWeComConfigured(env)) {
+    await sendWeComCard(env, { title, description: lines.join('\n') })
+  }
+}
+
+export function buildDailyBriefingCard(
+  payload: CombinedHubPayload,
+  p1Notices: UpstreamNoticeRecord[] = []
+): { title: string; description: string } {
   const lines: string[] = [`<div class="gray">${formatBeijingTime(payload.fetched_at)} 实时汇总</div>`]
 
   const ob = payload.openbridger.data
@@ -330,6 +457,19 @@ export function buildDailyBriefingCard(payload: CombinedHubPayload): { title: st
       `<div class="normal">🟠 OpenBridger：今日营收 ¥${fmtMoney(ob.today.cash_revenue_cny)}（${ob.today.paid_order_count}单）｜消耗 ¥${fmtMoney(ob.today.consumption_cny)}｜毛利 ¥${fmtMoney(ob.today.estimated_gross_profit_cny)}</div>`,
       `<div class="normal">   7日营收 ¥${fmtMoney(ob.last_7d.cash_revenue_cny)}｜模型健康 ${healthyModels}/${models.length}｜渠道余额 $${fmtMoney(ob.channels.total_balance_usd)}</div>`
     )
+    if (ob.cost_margin_sheet && ob.cost_margin_sheet.priced_models > 0) {
+      const sheet = ob.cost_margin_sheet
+      lines.push(
+        `<div class="normal">   成本核算：在售 ${sheet.priced_models} 款｜平均名义毛利 ${sheet.avg_nominal_margin_pct.toFixed(1)}%｜最低 ${sheet.min_margin_model} (${sheet.min_nominal_margin_pct.toFixed(1)}%)</div>`
+      )
+    }
+    if (p1Notices.length > 0) {
+      const p1Txt = p1Notices
+        .slice(0, 3)
+        .map((n) => `[${n.channel}] ${n.summary}`)
+        .join('；')
+      lines.push(`<div class="normal">📢 上游 P1 动态 (${p1Notices.length})：${p1Txt}</div>`)
+    }
   } else {
     lines.push(`<div class="highlight">🟠 OpenBridger：暂未连接 (${payload.openbridger.error || '未配置'})</div>`)
   }
@@ -355,7 +495,8 @@ export async function sendDailyBriefing(env: Env): Promise<void> {
   if (!isWeComConfigured(env)) {
     throw new Error('企业微信尚未配置密钥')
   }
-  const card = buildDailyBriefingCard(payload)
+  const p1Notices = await consumePendingP1Notices(env)
+  const card = buildDailyBriefingCard(payload, p1Notices)
   await sendWeComCard(env, card)
   await appendRecentEvent(env, {
     ts: payload.fetched_at,

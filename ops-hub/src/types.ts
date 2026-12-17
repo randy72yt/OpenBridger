@@ -21,6 +21,59 @@ export interface Env {
   MODEL_ALERT_THRESHOLD?: string
   MIN_MODEL_SAMPLES?: string
   ALERT_COOLDOWN_SECONDS?: string
+  UPSTREAM_NOTICE_SOURCES?: string
+  NOTICE_CHECK_INTERVAL_SECONDS?: string
+  NOTICE_AI_BASE_URL?: string
+  NOTICE_AI_API_KEY?: string
+  NOTICE_AI_MODEL?: string
+}
+
+export interface ObCatalogSyncEvent {
+  id: string
+  ts: number
+  channel_id: number
+  action: 'auto_added' | 'auto_removed' | 'auto_repriced' | 'compile_skipped' | string
+  model_name: string
+  detail: string
+}
+
+export interface ObCostMarginRow {
+  model_name: string
+  channel_id: number
+  billing_mode: string
+  cost_ratio: number
+  cost_source: string
+  std_cost_usd: number
+  std_retail_usd: number
+  nominal_margin_pct: number
+  floor_cash_margin: number
+  auto_repriced?: boolean
+}
+
+export interface ObCostMarginSheet {
+  generated_at: number
+  total_active_models: number
+  priced_models: number
+  min_nominal_margin_pct: number
+  min_margin_model: string
+  avg_nominal_margin_pct: number
+  below_75_count: number
+  auto_repriced_count: number
+  lowest_margin_rows: ObCostMarginRow[]
+}
+
+export interface UpstreamNoticeRecord {
+  id: string
+  ts: number
+  channel: string
+  event_type: 'pricing' | 'maintenance' | 'model_change' | 'promo' | 'other'
+  severity: 'P0' | 'P1' | 'ignore'
+  affected_models: string[]
+  effective_time: string | null
+  summary: string
+  action_suggestion: string
+  raw_excerpt: string
+  ai_Fallback?: boolean
 }
 
 export interface ObPeriodKPI {
@@ -106,6 +159,8 @@ export interface ObSnapshot {
     probe_budget_quota: number
     generated_at: number
   }
+  cost_margin_sheet?: ObCostMarginSheet | null
+  catalog_sync_events?: ObCatalogSyncEvent[]
 }
 
 export interface NetGoNodeItem {
@@ -179,4 +234,5 @@ export interface CombinedHubPayload {
     data: NetGoSnapshot | null
   }
   recent_events: AlertEventRecord[]
+  recent_notices?: UpstreamNoticeRecord[]
 }

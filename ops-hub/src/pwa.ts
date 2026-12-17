@@ -415,6 +415,44 @@ export function renderAppHtml(authenticated: boolean, authConfigured: boolean): 
               root.appendChild(el('div', { className: 'card', text: 'OpenBridger 未连接：' + (d.openbridger.error || '') }));
               return;
             }
+            if (ob.cost_margin_sheet && ob.cost_margin_sheet.priced_models > 0) {
+              const s = ob.cost_margin_sheet;
+              const lowRows = (s.lowest_margin_rows || []).slice(0, 8).map(r => {
+                const cls = r.nominal_margin_pct >= 75 ? 'ok' : r.nominal_margin_pct >= 70 ? 'warn' : 'bad';
+                return el('div', { className: 'list-row' }, [
+                  el('div', { style: 'flex:1;min-width:0' }, [
+                    el('div', { className: 'row-title', text: r.model_name + (r.auto_repriced ? ' · 已自动上调' : '') }),
+                    el('div', { className: 'row-sub', text: '成本 $' + r.std_cost_usd.toFixed(4) + ' · 售价 $' + r.std_retail_usd.toFixed(4) + ' · 5折现金底线 ' + r.floor_cash_margin.toFixed(1) + '%' })
+                  ]),
+                  el('span', { className: 'pill ' + cls, text: r.nominal_margin_pct.toFixed(1) + '%' })
+                ]);
+              });
+              root.appendChild(el('section', { className: 'card' }, [
+                el('div', { className: 'card-head' }, [
+                  el('span', { text: '💰 成本毛利核算清单' }),
+                  el('span', { className: 'pill ' + (s.min_nominal_margin_pct >= 70 ? 'ok' : 'warn'), text: '均值 ' + s.avg_nominal_margin_pct.toFixed(1) + '%' })
+                ]),
+                el('div', { className: 'kpi-grid', style: 'margin-bottom:10px' }, [
+                  kpiBox('已核算在售模型', String(s.priced_models) + ' / ' + String(s.total_active_models), '名义毛利红线 70%'),
+                  kpiBox('最低名义毛利', s.min_nominal_margin_pct.toFixed(1) + '%', s.min_margin_model || '-')
+                ]),
+                ...lowRows
+              ]));
+            }
+
+            const syncEvents = (ob.catalog_sync_events || []).slice(0, 6);
+            if (syncEvents.length) {
+              root.appendChild(el('section', { className: 'card' }, [
+                el('div', { className: 'card-head', text: '🔄 近期静默上下架与自动调价' }),
+                ...syncEvents.map(ev => el('div', { className: 'list-row' }, [
+                  el('div', { style: 'flex:1;min-width:0' }, [
+                    el('div', { className: 'row-title', text: ev.model_name + ' (' + ev.action + ')' }),
+                    el('div', { className: 'row-sub', text: ev.detail })
+                  ])
+                ]))
+              ]));
+            }
+
             const list = [...(ob.models?.models || [])].sort((a, b) => {
               const sa = (a.real?.requests || 0) + (a.probe?.requests || 0);
               const sb = (b.real?.requests || 0) + (b.probe?.requests || 0);
@@ -551,8 +589,26 @@ export function renderAppHtml(authenticated: boolean, authConfigured: boolean): 
             root.appendChild(el('section', { className: 'card' }, [
               el('div', { className: 'card-head' }, [el('span', { text: '微信主动推送控制' }), statusPill]),
               el('div', { className: 'action-stack' }, [testBtn, briefBtn]),
-              el('div', { className: 'row-sub', text: '自动巡检：每 2 分钟检测 OB 宕机/模型掉线 & NetGo 节点离线/新工单；每天 09:00 自动推送经营早报。' })
+              el('div', { className: 'row-sub', text: '自动巡检：每 2 分钟检测 OB 宕机/模型掉线/静默同步动态 & NetGo 节点离线/新工单；每小时巡检上游公告与汇率；每天 09:00 推送经营早报。' })
             ]));
+
+            const notices = (d.recent_notices || []).slice(0, 10);
+            if (notices.length) {
+              root.appendChild(el('section', { className: 'card' }, [
+                el('div', { className: 'card-head', text: '📢 上游渠道公告监控归档' }),
+                ...notices.map(n => {
+                  const cls = n.severity === 'P0' ? 'bad' : n.severity === 'P1' ? 'warn' : 'blue';
+                  const t = new Date(n.ts * 1000).toLocaleString('zh-CN', { hour12: false });
+                  return el('div', { className: 'list-row' }, [
+                    el('div', { style: 'flex:1;min-width:0' }, [
+                      el('div', { className: 'row-title', text: '[' + n.channel + '] ' + n.summary }),
+                      el('div', { className: 'row-sub', text: n.event_type + ' · ' + n.action_suggestion + ' · ' + t })
+                    ]),
+                    el('span', { className: 'pill ' + cls, text: n.severity })
+                  ]);
+                })
+              ]));
+            }
 
             root.appendChild(el('section', { className: 'card' }, [
               el('div', { className: 'card-head', text: '最近告警与推送记录' }),
