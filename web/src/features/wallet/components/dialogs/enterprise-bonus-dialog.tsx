@@ -63,21 +63,17 @@ export function EnterpriseBonusDialog(props: EnterpriseBonusDialogProps) {
       </div>
 
       <div className='space-y-3 rounded-xl border p-3.5 text-sm'>
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <span className='text-muted-foreground text-xs'>
-            {t('Business WeChat')}
-          </span>
-          {contact.wechatId ? (
+        {contact.wechatId && (
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <span className='text-muted-foreground text-xs'>
+              {t('Business WeChat')}
+            </span>
             <div className='flex items-center gap-1.5 font-medium'>
               <span>{contact.wechatId}</span>
               <CopyButton value={contact.wechatId} />
             </div>
-          ) : (
-            <span className='text-muted-foreground text-xs'>
-              {t('To be announced')}
-            </span>
-          )}
-        </div>
+          </div>
+        )}
 
         {contact.email && (
           <div className='flex flex-wrap items-center justify-between gap-2'>

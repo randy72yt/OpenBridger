@@ -103,8 +103,8 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
     client.clear()
   })
 
-  it('renders default support@openbridger.com and QR placeholder when WeChat is unconfigured', async () => {
-    const { client } = renderAgentJoinWithStatus({
+  it('hides WeChat ID and QR placeholder when WeChat is unconfigured, and hides whole contact section when all contact fields are empty', async () => {
+    const { client, unmount } = renderAgentJoinWithStatus({
       docs_link: '/docs',
       server_address: 'https://openbridger.com',
     })
@@ -117,8 +117,11 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
       screen.getAllByText('support@openbridger.com').length
     ).toBeGreaterThanOrEqual(1)
     expect(
-      screen.getByTestId('partner-wechat-qr-placeholder')
-    ).toBeInTheDocument()
+      screen.queryByTestId('partner-wechat-qr-placeholder')
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByTestId('partner-wechat-qr')
+    ).not.toBeInTheDocument()
 
     for (const stepNum of ['01', '02', '03', '04']) {
       expect(screen.getByText(stepNum)).toBeInTheDocument()
@@ -129,6 +132,21 @@ describe('AgentJoinPage', { timeout: 15000 }, () => {
     ).not.toBeInTheDocument()
 
     client.clear()
+    unmount()
+
+    const { client: emptyClient } = renderAgentJoinWithStatus({
+      docs_link: '/docs',
+      server_address: 'https://openbridger.com',
+      contact_email: '',
+      contact_wechat_id: '',
+      contact_wechat_qrcode: '',
+    })
+
+    expect(
+      await screen.findByText('agentJoin.hero.badge')
+    ).toBeInTheDocument()
+    expect(document.getElementById('partner-contact')).not.toBeInTheDocument()
+    emptyClient.clear()
   })
 
   it('renders hot-configured WeChat ID and uploaded WeChat QR image from /api/status', async () => {

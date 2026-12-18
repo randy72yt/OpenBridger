@@ -26,7 +26,6 @@ import {
   Globe,
   Headset,
   Mail,
-  QrCode,
   Sliders,
   Zap,
 } from 'lucide-react'
@@ -149,6 +148,9 @@ export function AgentJoinPage() {
   const displaySiteName = systemName || DEFAULT_SYSTEM_NAME
   const contact = resolvePlatformContact(status)
   const hasQrCode = contact.wechatQrCode.length > 0
+  const hasAnyContact = Boolean(
+    contact.email || contact.wechatId || hasQrCode
+  )
   const isQrImage = isQrImageSource(contact.wechatQrCode)
   const program = resolveAgentProgramSummary(
     status as Record<string, unknown> | undefined
@@ -390,48 +392,54 @@ export function AgentJoinPage() {
           </ScrollReveal>
         </section>
 
-        {/* 4. Business Contact / WeChat QR Section */}
-        <section
-          id='partner-contact'
-          className='relative mx-auto max-w-5xl scroll-mt-24 px-4 pt-12 pb-20 sm:px-6 sm:pt-16 sm:pb-28 lg:px-8'
-        >
-          <ScrollReveal className='mx-auto max-w-2xl text-center'>
-            <span className='ob-chip-primary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-semibold'>
-              {t('agentJoin.contact.eyebrow')}
-            </span>
-            <h2 className='ob-serif-heading text-foreground mt-4 text-3xl font-bold tracking-tight sm:text-4xl'>
-              {t('agentJoin.contact.title')}
-            </h2>
-            <p className='text-muted-foreground mt-3 text-sm sm:text-base'>
-              {t('agentJoin.contact.subtitle')}
-            </p>
-          </ScrollReveal>
+        {/* 4. Business Contact / WeChat QR Section (hidden when unconfigured) */}
+        {hasAnyContact ? (
+          <section
+            id='partner-contact'
+            className='relative mx-auto max-w-5xl scroll-mt-24 px-4 pt-12 pb-20 sm:px-6 sm:pt-16 sm:pb-28 lg:px-8'
+          >
+            <ScrollReveal className='mx-auto max-w-2xl text-center'>
+              <span className='ob-chip-primary inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-xs font-semibold'>
+                {t('agentJoin.contact.eyebrow')}
+              </span>
+              <h2 className='ob-serif-heading text-foreground mt-4 text-3xl font-bold tracking-tight sm:text-4xl'>
+                {t('agentJoin.contact.title')}
+              </h2>
+              <p className='text-muted-foreground mt-3 text-sm sm:text-base'>
+                {t('agentJoin.contact.subtitle')}
+              </p>
+            </ScrollReveal>
 
-          <ScrollReveal delay={0.1} className='mt-10'>
-            <Card className='ob-card rounded-3xl py-0 shadow-[0_20px_50px_-24px_rgba(20,17,15,0.08)]'>
-              <CardContent className='grid grid-cols-1 items-center gap-8 p-8 sm:p-12 md:grid-cols-[1fr_auto]'>
-                {/* Left Column: Support Email + WeChat ID + Hours */}
-                <div className='space-y-5'>
-                  <div className='space-y-1.5'>
-                    <p className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
-                      {t('agentJoin.contact.cardLabel')}
-                    </p>
-                    <h3 className='text-foreground text-2xl font-bold tracking-tight sm:text-3xl'>
-                      {displaySiteName}
-                    </h3>
-                  </div>
+            <ScrollReveal delay={0.1} className='mt-10'>
+              <Card className='ob-card rounded-3xl py-0 shadow-[0_20px_50px_-24px_rgba(20,17,15,0.08)]'>
+                <CardContent
+                  className={
+                    hasQrCode
+                      ? 'grid grid-cols-1 items-center gap-8 p-8 sm:p-12 md:grid-cols-[1fr_auto]'
+                      : 'grid grid-cols-1 items-center gap-8 p-8 sm:p-12'
+                  }
+                >
+                  {/* Left Column: Support Email + WeChat ID + Hours */}
+                  <div className='space-y-5'>
+                    <div className='space-y-1.5'>
+                      <p className='text-muted-foreground text-xs font-semibold tracking-wider uppercase'>
+                        {t('agentJoin.contact.cardLabel')}
+                      </p>
+                      <h3 className='text-foreground text-2xl font-bold tracking-tight sm:text-3xl'>
+                        {displaySiteName}
+                      </h3>
+                    </div>
 
-                  <div className='space-y-3.5 pt-1 text-sm'>
-                    <div className='flex items-center gap-3'>
-                      <span className='ob-chip-primary flex size-9 shrink-0 items-center justify-center rounded-xl'>
-                        <Mail className='size-4' />
-                      </span>
-                      <div className='flex min-w-0 flex-wrap items-center gap-2'>
-                        <span className='text-muted-foreground'>
-                          {t('Contact email')}:
-                        </span>
-                        {contact.email ? (
-                          <>
+                    <div className='space-y-3.5 pt-1 text-sm'>
+                      {contact.email ? (
+                        <div className='flex items-center gap-3'>
+                          <span className='ob-chip-primary flex size-9 shrink-0 items-center justify-center rounded-xl'>
+                            <Mail className='size-4' />
+                          </span>
+                          <div className='flex min-w-0 flex-wrap items-center gap-2'>
+                            <span className='text-muted-foreground'>
+                              {t('Contact email')}:
+                            </span>
                             <a
                               href={`mailto:${contact.email}`}
                               className='text-foreground hover:text-primary ob-mono truncate font-medium underline-offset-4 hover:underline'
@@ -439,91 +447,72 @@ export function AgentJoinPage() {
                               {contact.email}
                             </a>
                             <CopyButton value={contact.email} />
-                          </>
-                        ) : (
-                          <span className='text-foreground font-medium'>
-                            {t('To be announced')}
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                          </div>
+                        </div>
+                      ) : null}
 
-                    <div className='flex items-center gap-3'>
-                      <span className='flex size-9 shrink-0 items-center justify-center rounded-xl bg-[#07C160]/12 text-[#07C160]'>
-                        <IconWeChat className='size-4.5' aria-hidden='true' />
-                      </span>
-                      <div className='flex min-w-0 flex-wrap items-center gap-2'>
-                        <span className='text-muted-foreground'>
-                          {t('agentJoin.contact.wechatLabel')}:
-                        </span>
-                        {contact.wechatId ? (
-                          <>
+                      {contact.wechatId ? (
+                        <div className='flex items-center gap-3'>
+                          <span className='flex size-9 shrink-0 items-center justify-center rounded-xl bg-[#07C160]/12 text-[#07C160]'>
+                            <IconWeChat
+                              className='size-4.5'
+                              aria-hidden='true'
+                            />
+                          </span>
+                          <div className='flex min-w-0 flex-wrap items-center gap-2'>
+                            <span className='text-muted-foreground'>
+                              {t('agentJoin.contact.wechatLabel')}:
+                            </span>
                             <span className='text-foreground ob-mono font-medium'>
                               {contact.wechatId}
                             </span>
                             <CopyButton value={contact.wechatId} />
-                          </>
-                        ) : (
-                          <span className='text-muted-foreground font-medium'>
-                            {t('agentJoin.contact.wechatScanHint')}
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                          </div>
+                        </div>
+                      ) : null}
 
-                    <div className='flex items-center gap-3'>
-                      <span className='flex size-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:text-amber-400'>
-                        <Clock className='size-4' />
-                      </span>
-                      <span className='text-foreground font-medium'>
-                        {t('agentJoin.contact.hours')}
-                      </span>
+                      <div className='flex items-center gap-3'>
+                        <span className='flex size-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/12 text-amber-600 dark:text-amber-400'>
+                          <Clock className='size-4' />
+                        </span>
+                        <span className='text-foreground font-medium'>
+                          {t('agentJoin.contact.hours')}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                {/* Right Column: Dedicated WeChat QR Code Card */}
-                <div className='flex flex-col items-center gap-2.5 justify-self-center md:justify-self-end'>
+                  {/* Right Column: Dedicated WeChat QR Code Card */}
                   {hasQrCode ? (
-                    <div
-                      className='rounded-2xl border border-black/[0.08] bg-white p-3.5 shadow-xs'
-                      data-testid='partner-wechat-qr'
-                    >
-                      {isQrImage ? (
-                        <img
-                          src={contact.wechatQrCode}
-                          alt={t('agentJoin.contact.scanWechatQr')}
-                          className='size-38 rounded-lg object-contain'
-                        />
-                      ) : (
-                        <QRCodeSVG
-                          value={contact.wechatQrCode}
-                          size={152}
-                          level='M'
-                        />
-                      )}
-                    </div>
-                  ) : (
-                    <div
-                      className='ob-section-warm flex size-44 flex-col items-center justify-center gap-2.5 rounded-2xl border border-dashed border-[var(--ob-line)] p-4 text-center'
-                      data-testid='partner-wechat-qr-placeholder'
-                    >
-                      <div className='ob-chip-primary flex size-10 items-center justify-center rounded-xl'>
-                        <QrCode className='size-5' />
+                    <div className='flex flex-col items-center gap-2.5 justify-self-center md:justify-self-end'>
+                      <div
+                        className='rounded-2xl border border-black/[0.08] bg-white p-3.5 shadow-xs'
+                        data-testid='partner-wechat-qr'
+                      >
+                        {isQrImage ? (
+                          <img
+                            src={contact.wechatQrCode}
+                            alt={t('agentJoin.contact.scanWechatQr')}
+                            className='size-38 rounded-lg object-contain'
+                          />
+                        ) : (
+                          <QRCodeSVG
+                            value={contact.wechatQrCode}
+                            size={152}
+                            level='M'
+                          />
+                        )}
                       </div>
-                      <span className='text-muted-foreground text-xs leading-relaxed'>
-                        {t('agentJoin.contact.qrPending')}
+                      <span className='text-muted-foreground text-xs font-medium'>
+                        {t('agentJoin.contact.scanWechatQr')}
                       </span>
                     </div>
-                  )}
-                  <span className='text-muted-foreground text-xs font-medium'>
-                    {t('agentJoin.contact.scanWechatQr')}
-                  </span>
-                </div>
-              </CardContent>
-            </Card>
-          </ScrollReveal>
-        </section>
+                  ) : null}
+                </CardContent>
+              </Card>
+            </ScrollReveal>
+          </section>
+        ) : null}
 
         <ApplicationDialog
           open={dialogOpen}

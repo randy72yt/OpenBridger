@@ -29,37 +29,33 @@ function PlatformContactContent(props: { status: SystemStatus | null }) {
   const { t } = useTranslation()
   const contact = resolvePlatformContact(props.status)
 
+  if (!contact.email && !contact.wechatId) {
+    return null
+  }
+
   return (
     <>
-      <span className='flex flex-wrap items-center gap-1.5 break-words'>
-        <span>{t('Contact email')}:</span>
-        {contact.email ? (
-          <>
-            <a
-              className='text-foreground hover:text-primary font-medium underline-offset-4 hover:underline'
-              href={`mailto:${contact.email}`}
-            >
-              {contact.email}
-            </a>
-            <CopyButton value={contact.email} />
-          </>
-        ) : (
-          <span>{t('To be announced')}</span>
-        )}
-      </span>
-      <span className='flex flex-wrap items-center gap-1.5 break-words'>
-        <span>{t('WeChat')}:</span>
-        {contact.wechatId ? (
-          <>
-            <span className='text-foreground font-medium'>
-              {contact.wechatId}
-            </span>
-            <CopyButton value={contact.wechatId} />
-          </>
-        ) : (
-          <span>{t('To be announced')}</span>
-        )}
-      </span>
+      {contact.email ? (
+        <span className='flex flex-wrap items-center gap-1.5 break-words'>
+          <span>{t('Contact email')}:</span>
+          <a
+            className='text-foreground hover:text-primary font-medium underline-offset-4 hover:underline'
+            href={`mailto:${contact.email}`}
+          >
+            {contact.email}
+          </a>
+          <CopyButton value={contact.email} />
+        </span>
+      ) : null}
+      {contact.wechatId ? (
+        <span className='flex flex-wrap items-center gap-1.5 break-words'>
+          <span>{t('WeChat')}:</span>
+          <span className='text-foreground font-medium'>
+            {contact.wechatId}
+          </span>
+          <CopyButton value={contact.wechatId} />
+        </span>
+      ) : null}
     </>
   )
 }
