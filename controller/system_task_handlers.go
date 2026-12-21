@@ -81,13 +81,9 @@ func (modelUpdateHandler) Enabled() bool {
 }
 
 func (modelUpdateHandler) Interval() time.Duration {
-	intervalMinutes := common.GetEnvOrDefault(
-		"CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES",
+	intervalMinutes := service.GetCatalogGuardianCheckIntervalMinutes(
 		channelUpstreamModelUpdateTaskDefaultIntervalMinutes,
 	)
-	if intervalMinutes < 1 {
-		intervalMinutes = channelUpstreamModelUpdateTaskDefaultIntervalMinutes
-	}
 	return time.Duration(intervalMinutes) * time.Minute
 }
 

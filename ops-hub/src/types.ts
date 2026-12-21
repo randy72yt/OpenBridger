@@ -230,6 +230,7 @@ export interface CombinedHubPayload {
   }
   netgo: {
     reachable: boolean
+    paused?: boolean
     error?: string
     data: NetGoSnapshot | null
   }

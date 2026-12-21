@@ -773,7 +773,7 @@ scanLoop:
 		report(int(totalChannels), int(totalChannels)) // mark complete only when the full scan finished
 	}
 
-	if checkedChannels > 0 && service.SilentGuardianEnabled() && (ctx == nil || ctx.Err() == nil) {
+	if (checkedChannels > 0 || totalChannels > 0) && service.SilentGuardianEnabled() && (ctx == nil || ctx.Err() == nil) {
 		if _, marginErr := service.ReconcileAllChannelsCostAndMargin(ctx); marginErr != nil {
 			common.SysLog(fmt.Sprintf("cost-margin audit warning: %v", marginErr))
 		}

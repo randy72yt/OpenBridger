@@ -23,17 +23,24 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
 const (
-	catalogGuardianEventsOptionKey  = "catalog_guardian.events"
-	catalogGuardianSheetOptionKey   = "catalog_guardian.cost_margin_sheet"
-	catalogGuardianStrikesOptionKey = "catalog_guardian.remove_strikes"
+	catalogGuardianEventsOptionKey        = "catalog_guardian.events"
+	catalogGuardianSheetOptionKey         = "catalog_guardian.cost_margin_sheet"
+	catalogGuardianStrikesOptionKey       = "catalog_guardian.remove_strikes"
+	catalogGuardianCheckIntervalOptionKey = "catalog_guardian.check_interval_minutes"
+	catalogGuardianCalibIntervalOptionKey = "catalog_guardian.calibration_interval_minutes"
 
 	maxCatalogGuardianEvents     = 30
 	catalogGuardianRemoveStrikes = 2
+
+	catalogGuardianMaxAutoCheckIntervalMinutes = 60
+	catalogGuardianMaxAutoCalibIntervalMinutes = 360
 
 	// Dual-anchor pricing parameters:
 	//   retail = max(0.6 * list_price, 4.0 * procurement_cost_ceiling)
@@ -118,9 +125,11 @@ type guardianUpstreamPricingPayload struct {
 	Vendors          []guardianUpstreamVendor     `json:"vendors"`
 	ReferencePricing struct {
 		Models map[string]map[string]struct {
-			WalletEffectiveRatio float64 `json:"wallet_effective_ratio"`
+			ResolvedBaseGroupRatio float64 `json:"resolved_base_group_ratio"`
+			WalletEffectiveRatio   float64 `json:"wallet_effective_ratio"`
 		} `json:"models"`
 	} `json:"reference_pricing"`
+	UpstreamFXMultiplier float64 `json:"-"`
 }
 
 type guardianUpstreamVendor struct {
@@ -159,6 +168,44 @@ var catalogGuardianMu sync.Mutex
 // price, onboard, retire, and audit-reprice models without manual intervention.
 func SilentGuardianEnabled() bool {
 	return common.GetEnvOrDefaultBool("CHANNEL_SILENT_CATALOG_SYNC_ENABLED", true)
+}
+
+// GetCatalogGuardianCheckIntervalMinutes resolves the periodic model-sync and
+// margin-audit interval. An explicit DB option overrides env vars; when silent
+// guardian is active, legacy multi-hour env values (e.g. 720m) are capped to
+// 60m so upstream price hikes cannot stay unguarded for 12 hours.
+func GetCatalogGuardianCheckIntervalMinutes(defaultMinutes int) int {
+	if raw := strings.TrimSpace(readGuardianOption(catalogGuardianCheckIntervalOptionKey)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 1 {
+			return parsed
+		}
+	}
+	interval := common.GetEnvOrDefault("CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES", defaultMinutes)
+	if interval < 1 {
+		interval = defaultMinutes
+	}
+	if SilentGuardianEnabled() && interval > catalogGuardianMaxAutoCheckIntervalMinutes {
+		interval = catalogGuardianMaxAutoCheckIntervalMinutes
+	}
+	return interval
+}
+
+// GetCatalogGuardianCalibrationIntervalMinutes resolves the real-ledger cost
+// calibration interval, capping legacy 12h/24h values to 6h under silent guardian.
+func GetCatalogGuardianCalibrationIntervalMinutes(defaultMinutes int) int {
+	if raw := strings.TrimSpace(readGuardianOption(catalogGuardianCalibIntervalOptionKey)); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 15 {
+			return parsed
+		}
+	}
+	interval := common.GetEnvOrDefault("PRICING_CALIBRATION_INTERVAL_MINUTES", defaultMinutes)
+	if interval < 15 {
+		interval = 15
+	}
+	if SilentGuardianEnabled() && interval > catalogGuardianMaxAutoCalibIntervalMinutes {
+		interval = catalogGuardianMaxAutoCalibIntervalMinutes
+	}
+	return interval
 }
 
 func FetchGuardianPricingCatalog(ctx context.Context, channel *model.Channel) (*guardianUpstreamPricingPayload, error) {
@@ -218,7 +265,60 @@ func FetchGuardianPricingCatalog(ctx context.Context, channel *model.Channel) (*
 	if key, _, keyErr := channel.GetNextEnabledKey(); keyErr == nil && strings.TrimSpace(key) != "" && model.DB != nil && model.DB.Migrator().HasTable(&model.SupplierCatalog{}) {
 		_ = model.PutSupplierCatalog(channel.Id, supplierKeyRef(strings.TrimSpace(key)), now+pricingOfferTTLSeconds(), json.RawMessage(raw))
 	}
+	if len(payload.ReferencePricing.Models) == 0 {
+		payload.UpstreamFXMultiplier = fetchUpstreamFXMultiplier(reqCtx, client, baseURL)
+	}
 	return &payload, nil
+}
+
+func fetchUpstreamFXMultiplier(ctx context.Context, client *http.Client, baseURL *url.URL) float64 {
+	if baseURL == nil || client == nil {
+		return 1.0
+	}
+	statusURL := &url.URL{
+		Scheme: baseURL.Scheme,
+		Host:   baseURL.Host,
+		Path:   strings.TrimRight(baseURL.Path, "/") + "/api/status",
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, statusURL.String(), nil)
+	if err != nil {
+		return 1.0
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 1.0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1.0
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return 1.0
+	}
+	var parsed struct {
+		Data struct {
+			USDExchangeRate float64 `json:"usd_exchange_rate"`
+			Price           float64 `json:"price"`
+		} `json:"data"`
+	}
+	if err := common.Unmarshal(raw, &parsed); err != nil {
+		return 1.0
+	}
+	upstreamFX := parsed.Data.USDExchangeRate
+	if upstreamFX <= 0 {
+		upstreamFX = parsed.Data.Price
+	}
+	localFX := operation_setting.USDExchangeRate
+	if localFX <= 0 {
+		localFX = 7.2
+	}
+	if upstreamFX > localFX && validPriceNumber(upstreamFX/localFX) {
+		return upstreamFX / localFX
+	}
+	return 1.0
 }
 
 func isDeprecatedTag(tags string) bool {
@@ -288,6 +388,10 @@ func resolveWorstCaseCostRatio(
 					source = "group_ratio:" + grp
 				}
 			}
+			if maxRatio > 0 && catalog.UpstreamFXMultiplier > 1.0 {
+				maxRatio *= catalog.UpstreamFXMultiplier
+				source += fmt.Sprintf("*fx(%.3f)", catalog.UpstreamFXMultiplier)
+			}
 		}
 	}
 
@@ -299,9 +403,50 @@ func resolveWorstCaseCostRatio(
 	}
 
 	if maxRatio <= 0 || !validPriceNumber(maxRatio) {
-		return 1.0, "fallback_1.0"
+		fallback := 1.0
+		src := "fallback_1.0"
+		if catalog != nil && catalog.UpstreamFXMultiplier > 1.0 {
+			fallback *= catalog.UpstreamFXMultiplier
+			src = fmt.Sprintf("fallback_1.0*fx(%.3f)", catalog.UpstreamFXMultiplier)
+		}
+		return fallback, src
 	}
 	return maxRatio, source
+}
+
+// resolveUpstreamListMultiplier extracts the effective official list multiplier
+// (< 1.0) when an upstream encodes per-call unit prices via fixed(1) * model_group_ratio.
+func resolveUpstreamListMultiplier(item guardianUpstreamPriceItem, catalog *guardianUpstreamPricingPayload) float64 {
+	if catalog == nil {
+		return 1.0
+	}
+	maxListRatio := 0.0
+	if refGroups, ok := catalog.ReferencePricing.Models[item.ModelName]; ok {
+		for grp, info := range refGroups {
+			if strings.EqualFold(grp, "free") {
+				continue
+			}
+			if info.ResolvedBaseGroupRatio > maxListRatio && validPriceNumber(info.ResolvedBaseGroupRatio) {
+				maxListRatio = info.ResolvedBaseGroupRatio
+			}
+		}
+	}
+	if maxListRatio <= 0 {
+		if byModel, ok := catalog.ModelGroupRatio[item.ModelName]; ok {
+			for grp, r := range byModel {
+				if strings.EqualFold(grp, "free") {
+					continue
+				}
+				if r > maxListRatio && validPriceNumber(r) {
+					maxListRatio = r
+				}
+			}
+		}
+	}
+	if maxListRatio > 0 && maxListRatio < 1.0 {
+		return maxListRatio
+	}
+	return 1.0
 }
 
 func roundPriceCoeff(v float64) float64 {
@@ -564,7 +709,8 @@ func ReconcileChannelCatalogSilently(
 			continue
 		}
 		costRatio, costSrc := resolveWorstCaseCostRatio(channel.Id, item, catalog, calibrations, now)
-		pricingValues, scale, priceErr := BuildDualAnchorRetailPricing(item, costRatio, guardianOfficialDiscountFloor)
+		listMult := resolveUpstreamListMultiplier(item, catalog)
+		pricingValues, scale, priceErr := BuildDualAnchorRetailPricing(item, costRatio, guardianOfficialDiscountFloor*listMult)
 		if priceErr != nil {
 			report.CompileSkipped = append(report.CompileSkipped, name)
 			events = append(events, CatalogSyncEvent{
@@ -724,12 +870,33 @@ func ReconcileAllChannelsCostAndMargin(ctx context.Context) (CostMarginSheet, er
 	if err := model.DB.Where("status = ?", common.ChannelStatusEnabled).Order("id asc").Find(&channels).Error; err != nil {
 		return sheet, err
 	}
+	type activeRoute struct {
+		Model     string `gorm:"column:model"`
+		ChannelId int    `gorm:"column:channel_id"`
+	}
+	var routes []activeRoute
+	if err := model.DB.Model(&model.Ability{}).
+		Distinct("model", "channel_id").
+		Where("enabled = ?", true).
+		Order("model asc, channel_id asc").
+		Find(&routes).Error; err != nil {
+		return sheet, err
+	}
+
+	routedChannelSet := make(map[int]bool, len(channels))
+	for _, r := range routes {
+		routedChannelSet[r.ChannelId] = true
+	}
+
+	// Audit ALL enabled channels that carry active routes, even if auto-model-sync
+	// was not toggled on for a backup/failover channel, so multi-channel failover
+	// always prices against the worst-case active procurement cost.
 	catalogs := make(map[int]*guardianUpstreamPricingPayload, len(channels))
 	itemsByChannel := make(map[int]map[string]guardianUpstreamPriceItem, len(channels))
 	channelByID := make(map[int]*model.Channel, len(channels))
 	for _, ch := range channels {
 		channelByID[ch.Id] = ch
-		if !ch.GetOtherSettings().UpstreamModelUpdateCheckEnabled {
+		if !routedChannelSet[ch.Id] && !ch.GetOtherSettings().UpstreamModelUpdateCheckEnabled {
 			continue
 		}
 		cat, err := FetchGuardianPricingCatalog(ctx, ch)
@@ -743,19 +910,6 @@ func ReconcileAllChannelsCostAndMargin(ctx context.Context) (CostMarginSheet, er
 			m[strings.TrimSpace(item.ModelName)] = item
 		}
 		itemsByChannel[ch.Id] = m
-	}
-
-	type activeRoute struct {
-		Model     string `gorm:"column:model"`
-		ChannelId int    `gorm:"column:channel_id"`
-	}
-	var routes []activeRoute
-	if err := model.DB.Model(&model.Ability{}).
-		Distinct("model", "channel_id").
-		Where("enabled = ?", true).
-		Order("model asc, channel_id asc").
-		Find(&routes).Error; err != nil {
-		return sheet, err
 	}
 
 	uniqueModels := make([]string, 0, len(routes))
@@ -810,34 +964,34 @@ func ReconcileAllChannelsCostAndMargin(ctx context.Context) (CostMarginSheet, er
 			continue
 		}
 		costRatio, costSrc := resolveWorstCaseCostRatio(ch.Id, item, catalogs[ch.Id], calibrations, now)
-		stdListUSD, perCall, costErr := computeBenchmarkListUSD(item)
-		if costErr != nil || stdListUSD <= 0 {
+		evalRes, evalErr := evaluateWorstModelMargin(item, costRatio, entry.Effective)
+		if evalErr != nil {
 			continue
 		}
-		stdCostUSD := stdListUSD * costRatio
-		stdRetailUSD, mode, retailErr := computeBenchmarkRetailUSD(entry.Effective, perCall)
-		if retailErr != nil || stdRetailUSD <= 0 {
-			continue
-		}
-		nominalMargin := ((stdRetailUSD - stdCostUSD) / stdRetailUSD) * 100.0
+		stdCostUSD := evalRes.stdCostUSD
+		stdRetailUSD := evalRes.stdRetailUSD
+		mode := evalRes.billingMode
+		nominalMargin := evalRes.worstMarginPct
+		worstScenario := evalRes.worstScenario
 		autoRepriced := false
 
 		if nominalMargin < guardianMinNominalMarginPct {
 			itemCopy := item
 			itemCopy.ModelName = r.Model
-			newPricing, _, buildErr := BuildDualAnchorRetailPricing(itemCopy, costRatio, 0)
+			listMult := resolveUpstreamListMultiplier(item, catalogs[ch.Id])
+			newPricing, _, buildErr := BuildDualAnchorRetailPricing(itemCopy, costRatio, guardianOfficialDiscountFloor*listMult)
 			if buildErr == nil && !repriceModelsSet(repriceChanges, r.Model) {
 				oldMargin := nominalMargin
 				oldRetail := stdRetailUSD
-				if newRetail, newMode, newErr := computeBenchmarkRetailUSD(newPricing, perCall); newErr == nil && newRetail > stdRetailUSD {
+				if newEval, newErr := evaluateWorstModelMargin(item, costRatio, newPricing); newErr == nil && newEval.worstMarginPct > nominalMargin+0.05 {
 					repriceChanges = append(repriceChanges, model.ModelPricingChange{
 						ModelName:       r.Model,
 						ExpectedVersion: entry.Version,
 						Pricing:         newPricing,
 					})
-					stdRetailUSD = newRetail
-					mode = newMode
-					nominalMargin = ((stdRetailUSD - stdCostUSD) / stdRetailUSD) * 100.0
+					stdRetailUSD = newEval.stdRetailUSD
+					mode = newEval.billingMode
+					nominalMargin = newEval.worstMarginPct
 					autoRepriced = true
 					repriceEvents = append(repriceEvents, CatalogSyncEvent{
 						ID:        fmt.Sprintf("%d-reprice-%s-%d", ch.Id, r.Model, now),
@@ -846,8 +1000,8 @@ func ReconcileAllChannelsCostAndMargin(ctx context.Context) (CostMarginSheet, er
 						Action:    "auto_repriced",
 						ModelName: r.Model,
 						Detail: fmt.Sprintf(
-							"上游成本上调触发毛利红线（原毛利 %.1f%% < %.0f%%，基准售价 $%.4f -> $%.4f），已自动上调至 4.0x 成本（毛利 %.1f%%）",
-							oldMargin, guardianMinNominalMarginPct, oldRetail, stdRetailUSD, nominalMargin,
+							"上游成本或阶梯触发毛利红线 [%s]（最差毛利 %.1f%% < %.0f%%，基准售价 $%.4f -> $%.4f），已自动重算至 >=4.0x 成本（毛利 %.1f%%）",
+							worstScenario, oldMargin, guardianMinNominalMarginPct, oldRetail, stdRetailUSD, nominalMargin,
 						),
 					})
 				}
@@ -910,74 +1064,258 @@ func ReconcileAllChannelsCostAndMargin(ctx context.Context) (CostMarginSheet, er
 		sheet.LowestMarginRows = rows[:limit]
 	}
 
+	pruneAutoRetiredFromBasicPool()
 	saveCostMarginSheet(sheet)
 	return sheet, nil
 }
 
-func computeBenchmarkListUSD(item guardianUpstreamPriceItem) (float64, bool, error) {
-	if item.QuotaType == 1 || isImageGenerationEndpointOnly(item) {
-		base := item.ModelPrice
-		if base <= 0 {
-			if sub := fixedNumberRe.FindStringSubmatch(item.BillingExpr); len(sub) == 2 {
-				base, _ = strconv.ParseFloat(sub[1], 64)
-			}
-		}
-		if base <= 0 && item.ModelRatio > 0 {
-			base = item.ModelRatio * 0.002
-		}
-		if base <= 0 {
-			return 0, true, errors.New("missing per-call price")
-		}
-		return base, true, nil
-	}
-	if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
-		cleaned := unsupportedCC12hRightRe.ReplaceAllString(strings.TrimSpace(item.BillingExpr), "")
-		cleaned = unsupportedCC12hLeftRe.ReplaceAllString(cleaned, "")
-		// Benchmark: 1M prompt tokens + 0.5M completion tokens at standard context length (10k).
-		// Note: RunExpr takes p and c as token counts directly and divides by 1e6 in quota conversion,
-		// so P: 1.0, C: 0.5 evaluates directly to USD for 1M prompt + 0.5M completion!
-		pPart, _, err1 := billingexpr.RunExpr(cleaned, billingexpr.TokenParams{P: 1.0, C: 0.5, Len: 10_000})
-		if err1 == nil && pPart > 0 && validPriceNumber(pPart) {
-			return pPart, false, nil
-		}
-	}
-	if item.ModelRatio <= 0 {
-		return 0, false, errors.New("missing model_ratio")
-	}
-	comp := item.CompletionRatio
-	if comp <= 0 {
-		comp = 1.0
-	}
-	pUSD := item.ModelRatio * 2.0
-	cUSD := pUSD * comp
-	return pUSD*1.0 + cUSD*0.5, false, nil
+type guardianMarginEval struct {
+	stdCostUSD     float64
+	stdRetailUSD   float64
+	billingMode    string
+	worstMarginPct float64
+	worstScenario  string
 }
 
-func computeBenchmarkRetailUSD(effective model.PricingValues, perCall bool) (float64, string, error) {
+type guardianTokenScenario struct {
+	name      string
+	rawP      float64
+	rawC      float64
+	cr        float64
+	cc        float64
+	cc1h      float64
+	ctxLen    float64
+	normScale float64 // scales single-request USD up to standard 1M P + 0.5M C display benchmark when > 0
+}
+
+var guardianTokenScenarios = []guardianTokenScenario{
+	{
+		name:      "standard_10k",
+		rawP:      10_000,
+		rawC:      5_000,
+		ctxLen:    10_000,
+		normScale: 100.0, // 100 * (10k P + 5k C) = 1M P + 0.5M C
+	},
+	{
+		name:   "long_ctx_300k",
+		rawP:   300_000,
+		rawC:   20_000,
+		ctxLen: 300_000,
+	},
+	{
+		name:   "cache_mix_50k",
+		rawP:   50_000,
+		rawC:   5_000,
+		cr:     20_000,
+		cc:     15_000,
+		cc1h:   5_000,
+		ctxLen: 50_000,
+	},
+}
+
+func evalNormalizedTokenExprUSD(rawExpr string, sc guardianTokenScenario) (float64, error) {
+	cleaned := unsupportedCC12hRightRe.ReplaceAllString(strings.TrimSpace(rawExpr), "")
+	cleaned = unsupportedCC12hLeftRe.ReplaceAllString(cleaned, "")
+	if cleaned == "" {
+		return 0, errors.New("empty expression")
+	}
+	used := billingexpr.UsedVars(cleaned)
+	textP := sc.rawP
+	if used["cr"] {
+		textP -= sc.cr
+	}
+	if used["cc"] {
+		textP -= sc.cc
+	}
+	if used["cc1h"] {
+		textP -= sc.cc1h
+	}
+	if textP < 0 {
+		textP = 0
+	}
+	out, _, err := billingexpr.RunExpr(cleaned, billingexpr.TokenParams{
+		P:    textP,
+		C:    sc.rawC,
+		CR:   sc.cr,
+		CC:   sc.cc,
+		CC1h: sc.cc1h,
+		Len:  sc.ctxLen,
+	})
+	if err != nil || out <= 0 || !validPriceNumber(out) {
+		return 0, errors.New("invalid expression output")
+	}
+	return out / 1_000_000.0, nil
+}
+
+func evalRatioScenarioUSD(modelRatio, compRatio float64, cacheRatio, createCacheRatio *float64, sc guardianTokenScenario) (float64, error) {
+	if modelRatio <= 0 || !validPriceNumber(modelRatio) {
+		return 0, errors.New("missing model_ratio")
+	}
+	if compRatio <= 0 || !validPriceNumber(compRatio) {
+		compRatio = 1.0
+	}
+	pUSD := modelRatio * 2.0
+	cUSD := pUSD * compRatio
+	textP := sc.rawP
+	total := 0.0
+	if cacheRatio != nil && *cacheRatio > 0 && sc.cr > 0 {
+		textP -= sc.cr
+		total += (sc.cr * pUSD * (*cacheRatio)) / 1_000_000.0
+	}
+	if createCacheRatio != nil && *createCacheRatio > 0 && (sc.cc+sc.cc1h) > 0 {
+		cacheWrite := sc.cc + sc.cc1h
+		textP -= cacheWrite
+		total += (cacheWrite * pUSD * (*createCacheRatio)) / 1_000_000.0
+	}
+	if textP < 0 {
+		textP = 0
+	}
+	total += (textP*pUSD + sc.rawC*cUSD) / 1_000_000.0
+	return total, nil
+}
+
+func evaluateWorstModelMargin(item guardianUpstreamPriceItem, costRatio float64, effective model.PricingValues) (guardianMarginEval, error) {
+	if costRatio <= 0 || !validPriceNumber(costRatio) {
+		costRatio = 1.0
+	}
+	perCall := item.QuotaType == 1 || isImageGenerationEndpointOnly(item)
 	mode, _ := effective["billing_setting.billing_mode"].(string)
-	if mode == billing_setting.BillingModeTieredExpr && !perCall {
-		expr, _ := effective["billing_setting.billing_expr"].(string)
-		val, _, err := billingexpr.RunExpr(strings.TrimSpace(expr), billingexpr.TokenParams{P: 1.0, C: 0.5, Len: 10_000})
-		if err != nil || val <= 0 || !validPriceNumber(val) {
-			return 0, mode, errors.New("invalid retail expression result")
+
+	if perCall {
+		baseCall := item.ModelPrice
+		if baseCall <= 0 {
+			if sub := fixedNumberRe.FindStringSubmatch(item.BillingExpr); len(sub) == 2 {
+				baseCall, _ = strconv.ParseFloat(sub[1], 64)
+			}
 		}
-		return val, mode, nil
-	}
-	if mp, ok := toPositivePriceFloat(effective["ModelPrice"]); ok && mp > 0 {
-		return mp, billing_setting.BillingModeRatio, nil
-	}
-	if mr, ok := toPositivePriceFloat(effective["ModelRatio"]); ok && mr > 0 {
-		if perCall {
-			return mr * 0.002, billing_setting.BillingModeRatio, nil
+		if baseCall <= 0 && item.ModelRatio > 0 {
+			baseCall = item.ModelRatio * 0.002
 		}
-		cr, okComp := toPositivePriceFloat(effective["CompletionRatio"])
-		if !okComp || cr <= 0 {
-			cr = 1.0
+		if baseCall <= 0 || !validPriceNumber(baseCall) {
+			return guardianMarginEval{}, errors.New("missing upstream per-call price")
 		}
-		pUSD := mr * 2.0
-		return pUSD*1.0 + (pUSD*cr)*0.5, billing_setting.BillingModeRatio, nil
+		costUSD := baseCall * costRatio
+
+		var retailUSD float64
+		scenario := "per_call"
+		if mp, ok := toPositivePriceFloat(effective["ModelPrice"]); ok && mp > 0 && mode != billing_setting.BillingModeTieredExpr {
+			retailUSD = mp
+			mode = billing_setting.BillingModeRatio
+		} else if mode == billing_setting.BillingModeTieredExpr {
+			expr, _ := effective["billing_setting.billing_expr"].(string)
+			if sub := fixedNumberRe.FindStringSubmatch(expr); len(sub) == 2 {
+				retailUSD, _ = strconv.ParseFloat(sub[1], 64)
+			} else {
+				// Token-priced retail expression on a per-call upstream model (mode mismatch):
+				// simulate 1 standard image generation call (200 prompt + 1300 image/output tokens).
+				used := billingexpr.UsedVars(strings.TrimSpace(expr))
+				cTok := 1300.0
+				imgOTok := 0.0
+				if used["img_o"] {
+					imgOTok = 1300.0
+					cTok = 0
+				}
+				if out, _, err := billingexpr.RunExpr(strings.TrimSpace(expr), billingexpr.TokenParams{
+					P:    200,
+					C:    cTok,
+					ImgO: imgOTok,
+					Len:  200,
+				}); err == nil && out > 0 && validPriceNumber(out) {
+					retailUSD = out / 1_000_000.0
+					scenario = "per_call_mode_mismatch"
+				}
+			}
+		} else if mr, ok := toPositivePriceFloat(effective["ModelRatio"]); ok && mr > 0 {
+			retailUSD = mr * 0.002
+			mode = billing_setting.BillingModeRatio
+		}
+		if retailUSD <= 0 || !validPriceNumber(retailUSD) {
+			return guardianMarginEval{}, errors.New("no retail price for per-call model")
+		}
+		margin := ((retailUSD - costUSD) / retailUSD) * 100.0
+		return guardianMarginEval{
+			stdCostUSD:     costUSD,
+			stdRetailUSD:   retailUSD,
+			billingMode:    mode,
+			worstMarginPct: margin,
+			worstScenario:  scenario,
+		}, nil
 	}
-	return 0, mode, errors.New("no retail price")
+
+	// Token-billed model: evaluate standard_10k, long_ctx_300k, and cache_mix_50k,
+	// taking the minimum margin across all scenarios so long-context or cache spikes
+	// cannot slip below the 70% floor undetected.
+	var res guardianMarginEval
+	hasAny := false
+	ccRatio := item.CreateCacheRatio
+	if ccRatio == nil {
+		ccRatio = item.CacheCreationRatio
+	}
+
+	var retCachePtr, retCreateCachePtr *float64
+	if cr, ok := toPositivePriceFloat(effective["CacheRatio"]); ok && cr > 0 {
+		retCachePtr = &cr
+	}
+	if ccr, ok := toPositivePriceFloat(effective["CreateCacheRatio"]); ok && ccr > 0 {
+		retCreateCachePtr = &ccr
+	}
+
+	for _, sc := range guardianTokenScenarios {
+		var listReqUSD float64
+		var listErr error
+		if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
+			listReqUSD, listErr = evalNormalizedTokenExprUSD(item.BillingExpr, sc)
+		} else {
+			listReqUSD, listErr = evalRatioScenarioUSD(item.ModelRatio, item.CompletionRatio, item.CacheRatio, ccRatio, sc)
+		}
+		if listErr != nil || listReqUSD <= 0 {
+			continue
+		}
+		costReqUSD := listReqUSD * costRatio
+
+		var retailReqUSD float64
+		var retailErr error
+		resolvedMode := mode
+		if mode == billing_setting.BillingModeTieredExpr {
+			expr, _ := effective["billing_setting.billing_expr"].(string)
+			retailReqUSD, retailErr = evalNormalizedTokenExprUSD(expr, sc)
+		} else if mp, ok := toPositivePriceFloat(effective["ModelPrice"]); ok && mp > 0 {
+			retailReqUSD = mp
+			resolvedMode = billing_setting.BillingModeRatio
+		} else if mr, ok := toPositivePriceFloat(effective["ModelRatio"]); ok && mr > 0 {
+			comp, _ := toPositivePriceFloat(effective["CompletionRatio"])
+			retailReqUSD, retailErr = evalRatioScenarioUSD(mr, comp, retCachePtr, retCreateCachePtr, sc)
+			resolvedMode = billing_setting.BillingModeRatio
+		} else {
+			retailErr = errors.New("no retail price")
+		}
+		if retailErr != nil || retailReqUSD <= 0 {
+			continue
+		}
+
+		margin := ((retailReqUSD - costReqUSD) / retailReqUSD) * 100.0
+		if sc.normScale > 0 {
+			res.stdCostUSD = costReqUSD * sc.normScale
+			res.stdRetailUSD = retailReqUSD * sc.normScale
+			res.billingMode = resolvedMode
+		}
+		if !hasAny || margin < res.worstMarginPct {
+			hasAny = true
+			res.worstMarginPct = margin
+			res.worstScenario = sc.name
+			if res.billingMode == "" {
+				res.billingMode = resolvedMode
+			}
+			if res.stdCostUSD <= 0 {
+				res.stdCostUSD = costReqUSD
+				res.stdRetailUSD = retailReqUSD
+			}
+		}
+	}
+	if !hasAny || res.stdRetailUSD <= 0 {
+		return guardianMarginEval{}, errors.New("unable to evaluate token model margin")
+	}
+	return res, nil
 }
 
 func upsertGuardianModelMetadata(items []guardianUpstreamPriceItem, vendorByID map[int]guardianUpstreamVendor) {
@@ -1057,16 +1395,74 @@ func upsertGuardianModelMetadata(items []guardianUpstreamPriceItem, vendorByID m
 }
 
 func retireUnroutedModelMetadata(removedModels []string) {
-	if model.DB == nil || len(removedModels) == 0 || !model.DB.Migrator().HasTable(&model.Model{}) {
+	if model.DB == nil || len(removedModels) == 0 {
 		return
 	}
+	unrouted := make([]string, 0, len(removedModels))
 	for _, name := range removedModels {
 		var remainingRoutes int64
 		if err := model.DB.Model(&model.Ability{}).Where("model = ? AND enabled = ?", name, true).Count(&remainingRoutes).Error; err == nil && remainingRoutes == 0 {
-			_ = model.DB.Where("model_name = ? AND name_rule = ?", name, model.NameRuleExact).Delete(&model.Model{}).Error
+			unrouted = append(unrouted, name)
+			if model.DB.Migrator().HasTable(&model.Model{}) {
+				_ = model.DB.Where("model_name = ? AND name_rule = ?", name, model.NameRuleExact).Delete(&model.Model{}).Error
+			}
 		}
 	}
+	if len(unrouted) > 0 {
+		removeModelsFromBasicPool(unrouted)
+	}
 	model.RefreshPricing()
+}
+
+func pruneAutoRetiredFromBasicPool() {
+	if model.DB == nil {
+		return
+	}
+	events := GetRecentCatalogGuardianEvents()
+	if len(events) == 0 {
+		return
+	}
+	retiredCandidates := make([]string, 0)
+	for _, ev := range events {
+		if ev.Action == "auto_removed" && strings.TrimSpace(ev.ModelName) != "" {
+			var remainingRoutes int64
+			if err := model.DB.Model(&model.Ability{}).Where("model = ? AND enabled = ?", ev.ModelName, true).Count(&remainingRoutes).Error; err == nil && remainingRoutes == 0 {
+				retiredCandidates = append(retiredCandidates, ev.ModelName)
+			}
+		}
+	}
+	if len(retiredCandidates) > 0 {
+		removeModelsFromBasicPool(retiredCandidates)
+	}
+}
+
+func removeModelsFromBasicPool(toRemove []string) {
+	if len(toRemove) == 0 {
+		return
+	}
+	pool := ratio_setting.GetModelPoolSetting()
+	if len(pool.BasicPoolModels) == 0 {
+		return
+	}
+	rmSet := make(map[string]bool, len(toRemove))
+	for _, m := range toRemove {
+		rmSet[strings.TrimSpace(m)] = true
+	}
+	filtered := make([]string, 0, len(pool.BasicPoolModels))
+	changed := false
+	for _, m := range pool.BasicPoolModels {
+		if rmSet[strings.TrimSpace(m)] {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	// Never empty basic_pool_models completely, since ModelPoolAllows disables gating if empty.
+	if changed && len(filtered) > 0 {
+		if raw, err := common.Marshal(filtered); err == nil {
+			_ = model.UpdateOption("model_pool_setting.basic_pool_models", string(raw))
+		}
+	}
 }
 
 func GetRecentCatalogGuardianEvents() []CatalogSyncEvent {

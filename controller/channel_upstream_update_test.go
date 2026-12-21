@@ -16,11 +16,13 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath string, auth *dto.AdvancedCustomRouteAuth) *model.Channel {
@@ -801,12 +803,22 @@ func runSilentCatalogGuardianScenario(t *testing.T, db *gorm.DB) {
 	model.InitOptionMap()
 
 	// Configure basic_pool_models + premium_groups so newly onboarded models go exclusively to pro/turbo!
-	require.NoError(t, model.UpdateOption("model_pool_setting.basic_pool_models", `["unchanged-basic"]`))
+	// Include retired-model in basic_pool_models to verify auto-pruning once retired.
+	require.NoError(t, model.UpdateOption("model_pool_setting.basic_pool_models", `["unchanged-basic","retired-model"]`))
 	require.NoError(t, model.UpdateOption("model_pool_setting.premium_groups", `["pro","turbo"]`))
+	require.NoError(t, model.UpdateOption("USDExchangeRate", "7.2"))
 	t.Cleanup(func() {
 		_ = model.UpdateOption("model_pool_setting.basic_pool_models", `[]`)
 		_ = model.UpdateOption("model_pool_setting.premium_groups", `[]`)
+		_ = model.UpdateOption("catalog_guardian.check_interval_minutes", ``)
+		_ = model.UpdateOption("USDExchangeRate", "7.3")
 	})
+
+	// Verify legacy 720m env var is capped to 60m (and 360m for calibration) without editing .env
+	t.Setenv("CHANNEL_UPSTREAM_MODEL_UPDATE_TASK_INTERVAL_MINUTES", "720")
+	t.Setenv("PRICING_CALIBRATION_INTERVAL_MINUTES", "720")
+	assert.Equal(t, 60, service.GetCatalogGuardianCheckIntervalMinutes(60))
+	assert.Equal(t, 360, service.GetCatalogGuardianCalibrationIntervalMinutes(1440))
 
 	modelsJSON := `{"data":[
 		{"id":"unchanged-basic"},
@@ -959,7 +971,7 @@ func runSilentCatalogGuardianScenario(t *testing.T, db *gorm.DB) {
 			proAbilities = append(proAbilities, ab.Model)
 		}
 	}
-	assert.Equal(t, []string{"unchanged-basic"}, defaultAbilities)
+	assert.ElementsMatch(t, []string{"unchanged-basic", "retired-model"}, defaultAbilities)
 	assert.Contains(t, proAbilities, "gpt-6.2-astra-test")
 	assert.Contains(t, proAbilities, "glm-5.4-test")
 	assert.Contains(t, proAbilities, "gpt-image-2.6-flare-test")
@@ -984,7 +996,7 @@ func runSilentCatalogGuardianScenario(t *testing.T, db *gorm.DB) {
 	assert.Equal(t, `tier("standard", p * 2 + c * 8)`, priceByModel["glm-5.4-test"]["billing_setting.billing_expr"])
 	assert.Equal(t, 0.6, priceByModel["gpt-image-2.6-flare-test"]["ModelPrice"])
 
-	// Pass 2: retired-model hits strike 2 and is silently removed from channel + abilities + Model Plaza!
+	// Pass 2: retired-model hits strike 2 and is silently removed from channel + abilities + Model Plaza + basic_pool_models!
 	settings2 := reloaded.GetOtherSettings()
 	require.NoError(t, checkAndPersistChannelUpstreamModelUpdates(reloaded, &settings2, true))
 	afterStrike2, err := model.GetChannelById(ch.Id, true)
@@ -993,19 +1005,130 @@ func runSilentCatalogGuardianScenario(t *testing.T, db *gorm.DB) {
 	var retiredCardCount int64
 	require.NoError(t, db.Model(&model.Model{}).Where("model_name = ?", "retired-model").Count(&retiredCardCount).Error)
 	assert.Zero(t, retiredCardCount)
+	var basicPoolOpt model.Option
+	require.NoError(t, db.Where(clause.Eq{Column: clause.Column{Name: "key"}, Value: "model_pool_setting.basic_pool_models"}).First(&basicPoolOpt).Error)
+	assert.NotContains(t, basicPoolOpt.Value, "retired-model")
+	assert.Contains(t, basicPoolOpt.Value, "unchanged-basic")
+	assert.Equal(t, []string{"unchanged-basic"}, ratio_setting.GetModelPoolSetting().BasicPoolModels)
 
-	// Margin Rescue (Option 1.A): simulate upstream silently raising glm-5.4-test cost ratio from 0.50 -> 0.80
-	// (Before rescue: cost = 0.8 * ($1 + 0.5*$4) = $2.40 vs retail $6.00 -> nominal margin 60.0% < 70% floor!)
+	// Margin Rescue (Option 1.A) + Multi-Scenario (>200k long context, per-call/token mismatch, and backup channel FX hike):
+	// 1) Simulate upstream raising glm-5.4-test cost ratio from 0.50 -> 0.80
+	// 2) Add a second enabled backup channel (with UpstreamModelUpdateCheckEnabled=false!) exposing:
+	//    - claude-longctx-test (75% margin at 10k, but underpriced at 300k long context)
+	//    - gemini-flash-img-mismatch (upstream fixed(1) * 0.15 list / 0.02206 cost, but OB mistakenly configured as token expr p*0.3+c*1.8)
+	//    - fx-hiked-model on a non-reference_pricing backup channel whose /api/status reports usd_exchange_rate = 10.8 (1.5x OB's 7.2)
 	domesticCostRatio = 0.80
+
+	backupPricingJSON := `{
+		"success": true,
+		"currency": "USD",
+		"group_ratio": {"default": 1.0},
+		"data": [
+			{
+				"model_name": "fx-hiked-model",
+				"supported_endpoint_types": ["openai"],
+				"enable_groups": ["default"],
+				"quota_type": 0,
+				"model_ratio": 1.0,
+				"completion_ratio": 1.0
+			},
+			{
+				"model_name": "claude-longctx-test",
+				"supported_endpoint_types": ["anthropic"],
+				"enable_groups": ["default"],
+				"quota_type": 0,
+				"billing_mode": "tiered_expr",
+				"billing_expr": "len <= 200000 ? tier(\"std\", p * 1 + c * 5) : tier(\"long\", p * 3 + c * 15)"
+			},
+			{
+				"model_name": "gemini-flash-img-mismatch",
+				"supported_endpoint_types": ["gemini", "openai"],
+				"enable_groups": ["default"],
+				"quota_type": 0,
+				"billing_mode": "tiered_expr",
+				"billing_expr": "tier(\"image\", fixed(0.15)) * image_count"
+			}
+		]
+	}`
+	backupServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/status" {
+			// 10.8 / 7.2 = 1.5x FX cost multiplier!
+			_, _ = w.Write([]byte(`{"success":true,"data":{"usd_exchange_rate":10.8}}`))
+			return
+		}
+		_, _ = w.Write([]byte(backupPricingJSON))
+	}))
+	defer backupServer.Close()
+
+	// Seed intentionally flawed OB retail prices for those 3 models:
+	// - fx-hiked-model: 4.0x nominal ($8/$8 -> ModelRatio=4.0), which would be 75% without FX hike, but with 1.5x FX cost ($3) is only 62.5% < 70%!
+	// - claude-longctx-test: 83% margin at 10k (p*6+c*30 vs cost 1.5*(p*1+c*5)), but flat across >200k so at 300k cost is 1.5*(p*3+c*15)=p*4.5+c*22.5 -> margin 25% < 70%!
+	// - gemini-flash-img-mismatch: upstream per-call cost 1.5 * $0.15 = $0.225/call, while OB has token expr p*0.3+c*1.8 ($0.0024/call -> negative margin!)
+	snapExtra, err := model.GetModelPricingSnapshot([]string{"fx-hiked-model", "claude-longctx-test", "gemini-flash-img-mismatch"})
+	require.NoError(t, err)
+	require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{
+		{
+			ModelName:       "fx-hiked-model",
+			ExpectedVersion: snapExtra.Entries[0].Version,
+			Pricing:         model.PricingValues{"ModelRatio": 4.0, "CompletionRatio": 1.0},
+		},
+		{
+			ModelName:       "claude-longctx-test",
+			ExpectedVersion: snapExtra.Entries[1].Version,
+			Pricing: model.PricingValues{
+				"billing_setting.billing_mode": "tiered_expr",
+				"billing_setting.billing_expr": `tier("flat", p * 6 + c * 30)`,
+			},
+		},
+		{
+			ModelName:       "gemini-flash-img-mismatch",
+			ExpectedVersion: snapExtra.Entries[2].Version,
+			Pricing: model.PricingValues{
+				"billing_setting.billing_mode": "tiered_expr",
+				"billing_setting.billing_expr": `tier("standard", p * 0.3 + c * 1.8)`,
+			},
+		},
+	}))
+
+	backupURL := backupServer.URL
+	backupCh := &model.Channel{
+		Name:    "backup-upstream-no-autosync",
+		Type:    constant.ChannelTypeNewAPI,
+		Key:     "sk-backup-key",
+		BaseURL: &backupURL,
+		Status:  common.ChannelStatusEnabled,
+		Group:   "pro",
+		Models:  "fx-hiked-model,claude-longctx-test,gemini-flash-img-mismatch",
+	}
+	// Deliberately leave UpstreamModelUpdateCheckEnabled = false on backup channel!
+	require.NoError(t, db.Create(backupCh).Error)
+	require.NoError(t, backupCh.UpdateAbilities(nil))
+
 	sheet, err := service.ReconcileAllChannelsCostAndMargin(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, 1, sheet.AutoRepricedCount)
+	assert.Equal(t, 4, sheet.AutoRepricedCount)
 	assert.GreaterOrEqual(t, sheet.MinNominalMargin, 75.0)
 
-	rescuedSnap, err := model.GetModelPricingSnapshot([]string{"glm-5.4-test"})
+	rescuedSnap, err := model.GetModelPricingSnapshot([]string{
+		"glm-5.4-test",
+		"fx-hiked-model",
+		"claude-longctx-test",
+		"gemini-flash-img-mismatch",
+	})
 	require.NoError(t, err)
-	// 4.0 * 0.80 = 3.2x list price -> p = $1 * 3.2 = 3.2, c = $4 * 3.2 = 12.8 (75.0% nominal margin restored!)
-	assert.Equal(t, `tier("standard", p * 3.2 + c * 12.8)`, rescuedSnap.Entries[0].Effective["billing_setting.billing_expr"])
+	rescuedByModel := make(map[string]model.PricingValues)
+	for _, e := range rescuedSnap.Entries {
+		rescuedByModel[e.ModelName] = e.Effective
+	}
+	// 1) glm-5.4-test: 4.0 * 0.80 = 3.2x list price -> p = $1 * 3.2 = 3.2, c = $4 * 3.2 = 12.8
+	assert.Equal(t, `tier("standard", p * 3.2 + c * 12.8)`, rescuedByModel["glm-5.4-test"]["billing_setting.billing_expr"])
+	// 2) fx-hiked-model: 4.0 * 1.5 (FX) = 6.0x list ($2/1M -> $12/1M)
+	assert.Equal(t, `tier("standard", p * 12 + c * 12)`, rescuedByModel["fx-hiked-model"]["billing_setting.billing_expr"])
+	// 3) claude-longctx-test: >200k tier now properly scaled by 4.0 * 1.5 = 6.0x (p*18 + c*90)
+	assert.Contains(t, rescuedByModel["claude-longctx-test"]["billing_setting.billing_expr"], `tier("long", p * 18 + c * 90)`)
+	// 4) gemini-flash-img-mismatch: converted from bleeding token expr to per-call ModelPrice = 0.15 * 6.0 = $0.9
+	assert.Equal(t, 0.9, rescuedByModel["gemini-flash-img-mismatch"]["ModelPrice"])
 
 	// Manual Direct Edit Unblocked: admin can manually add an already-priced model or remove a model without CatalogChangeApproval,
 	// while adding an unpriced model is blocked by EnsureModelHasEffectiveRetailPrice!

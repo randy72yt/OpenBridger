@@ -71,11 +71,14 @@ async function fetchOpenBridger(env: Env): Promise<{ reachable: boolean; error?:
   }
 }
 
-async function fetchNetGo(env: Env): Promise<{ reachable: boolean; error?: string; data: NetGoSnapshot | null }> {
+async function fetchNetGo(env: Env): Promise<{ reachable: boolean; paused?: boolean; error?: string; data: NetGoSnapshot | null }> {
   const url = (env.NETGO_OPS_URL || '').trim()
+  if (!url) {
+    return { reachable: false, paused: true, error: '已暂停巡检', data: null }
+  }
   const token = (env.NETGO_OPS_TOKEN || '').trim()
-  if (!url || !token) {
-    return { reachable: false, error: '未配置 NETGO_OPS_URL / NETGO_OPS_TOKEN', data: null }
+  if (!token) {
+    return { reachable: false, error: '未配置 NETGO_OPS_TOKEN', data: null }
   }
 
   try {
@@ -266,8 +269,14 @@ export async function runHealthAndAlertPass(env: Env): Promise<CombinedHubPayloa
     }
   }
 
-  // 2. NetGo host, nodes & tickets (only evaluate if NETGO_OPS_TOKEN is set)
-  if ((env.NETGO_OPS_TOKEN || '').trim() && (env.NETGO_OPS_URL || '').trim()) {
+  // 2. NetGo host, nodes & tickets (paused cleanly when NETGO_OPS_URL is empty)
+  if (!(env.NETGO_OPS_URL || '').trim()) {
+    await Promise.all([
+      env.OPS_STATE.delete('alerts:state:ng_service'),
+      env.OPS_STATE.delete('alerts:state:ng_host'),
+      env.OPS_STATE.delete('alerts:state:ng_nodes'),
+    ])
+  } else if ((env.NETGO_OPS_TOKEN || '').trim()) {
     const ngReachBad = !payload.netgo.reachable || payload.netgo.data?.db_ok === false
     await evaluateStatefulCheck(
       env,
@@ -480,12 +489,12 @@ export function buildDailyBriefingCard(
       `<div class="normal">🔵 NetGo：今日营收 ¥${fmtMoney(ng.today.cash_revenue_cny)}（${ng.today.paid_order_count}单）｜7日 ¥${fmtMoney(ng.last_7d.cash_revenue_cny)}</div>`,
       `<div class="normal">   有效订阅 ${ng.users.active_subscribers}人｜节点在线 ${ng.nodes_summary.online_visible}/${ng.nodes_summary.visible}｜待回工单 ${ng.tickets.pending_reply_tickets}</div>`
     )
-  } else {
+  } else if (!payload.netgo.paused) {
     lines.push(`<div class="highlight">🔵 NetGo：暂未连接 (${payload.netgo.error || '未配置'})</div>`)
   }
 
   return {
-    title: '📊 OB + NetGo 掌上经营与状态简报',
+    title: payload.netgo.paused ? '📊 OpenBridger 掌上经营与状态简报' : '📊 OB + NetGo 掌上经营与状态简报',
     description: lines.join('\n'),
   }
 }

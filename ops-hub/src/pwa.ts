@@ -345,13 +345,15 @@ export function renderAppHtml(authenticated: boolean, authConfigured: boolean): 
 
             const pills = [
               el('span', { className: 'pill ' + (d.openbridger.reachable && ob?.db_healthy ? 'ok' : 'bad'), text: d.openbridger.reachable ? 'OB 在线' : 'OB 异常' }),
-              el('span', { className: 'pill ' + (d.netgo.reachable && ng?.host?.overall === 'healthy' ? 'ok' : 'bad'), text: d.netgo.reachable ? 'NetGo 正常' : 'NetGo 异常' }),
-              el('span', { className: 'pill blue', text: '7日合计 ' + money(total7d) })
             ];
+            if (!d.netgo.paused) {
+              pills.push(el('span', { className: 'pill ' + (d.netgo.reachable && ng?.host?.overall === 'healthy' ? 'ok' : 'bad'), text: d.netgo.reachable ? 'NetGo 正常' : 'NetGo 异常' }));
+            }
+            pills.push(el('span', { className: 'pill blue', text: '7日合计 ' + money(total7d) }));
 
             root.appendChild(el('section', { className: 'hero-card' }, [
               el('div', { className: 'hero-label' }, [
-                el('span', { text: '双平台今日现金总收入（北京时间）' })
+                el('span', { text: d.netgo.paused ? 'OpenBridger 今日现金总收入（北京时间）' : '双平台今日现金总收入（北京时间）' })
               ]),
               el('div', { className: 'hero-val', text: money(totalToday) }),
               el('div', { className: 'pills' }, pills)
@@ -401,7 +403,7 @@ export function renderAppHtml(authenticated: boolean, authConfigured: boolean): 
                   kpiBox('待处理工单', String(ng.tickets.pending_reply_tickets), '总开启工单 ' + ng.tickets.open_tickets)
                 ])
               ]));
-            } else {
+            } else if (!d.netgo.paused) {
               root.appendChild(el('section', { className: 'card' }, [
                 el('div', { className: 'card-head', text: '🔵 NetGo 暂未连接' }),
                 el('div', { className: 'row-sub', text: d.netgo.error || '请检查 NETGO_OPS_TOKEN' })
@@ -495,7 +497,7 @@ export function renderAppHtml(authenticated: boolean, authConfigured: boolean): 
           function renderNodes(root, d) {
             const ng = d.netgo.data;
             if (!ng) {
-              root.appendChild(el('div', { className: 'card', text: 'NetGo 未连接：' + (d.netgo.error || '') }));
+              root.appendChild(el('div', { className: 'card', text: d.netgo.paused ? 'NetGo 巡检已暂停（当前专注 OpenBridger 运营）' : 'NetGo 未连接：' + (d.netgo.error || '') }));
               return;
             }
             const nodeRows = (ng.nodes || []).map(n => {

@@ -509,6 +509,16 @@ describe('Upstream notice monitor, AI triage, fail-open fallback, and catalog sy
       expect(wecomMessages).toHaveLength(1)
       expect(wecomMessages[0]).toContain('glm-5.4')
       expect(wecomMessages[0]).toContain('gpt-6.4')
+
+      // When NETGO_OPS_URL is emptied (paused), NetGo is not polled, stale ng_service error state is cleared, and daily briefing omits NetGo warnings
+      await env.OPS_STATE.put('alerts:state:ng_service', JSON.stringify({ active: true, last_sent_at: 1700000000 }))
+      const pausedEnv: Env = { ...env, NETGO_OPS_URL: '' }
+      const pausedPayload = await runHealthAndAlertPass(pausedEnv)
+      expect(pausedPayload.netgo.paused).toBe(true)
+      expect(await env.OPS_STATE.get('alerts:state:ng_service')).toBeNull()
+      const obOnlyBriefing = buildDailyBriefingCard(pausedPayload)
+      expect(obOnlyBriefing.title).toBe('📊 OpenBridger 掌上经营与状态简报')
+      expect(obOnlyBriefing.description).not.toContain('NetGo')
     } finally {
       fetchSpy.mockRestore()
     }

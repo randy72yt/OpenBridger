@@ -17,7 +17,8 @@ crons = ["*/2 * * * *", "0 1 * * *"]
 
 [vars]
 OB_BASE_URL = "https://openbridger.com"
-NETGO_OPS_URL = "https://panel.netgo.cc/api/netgo-ops/snapshot"
+# Paused while focusing on OpenBridger; restore "https://panel.netgo.cc/api/netgo-ops/snapshot" when NetGo DNS/TLS is ready.
+NETGO_OPS_URL = ""
 DASHBOARD_PUBLIC_URL = "https://hub.openbridger.com"
 WECOM_TO_USER = "@all"
 MODEL_ALERT_THRESHOLD = "85"

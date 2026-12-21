@@ -1150,10 +1150,7 @@ func (pricingCalibrationHandler) Enabled() bool {
 	return strings.EqualFold(os.Getenv("PRICING_CONTROL_ENABLED"), "true") && pricingCalibrationEnabled()
 }
 func (pricingCalibrationHandler) Interval() time.Duration {
-	minutes := common.GetEnvOrDefault("PRICING_CALIBRATION_INTERVAL_MINUTES", 1440)
-	if minutes < 15 {
-		minutes = 15
-	}
+	minutes := GetCatalogGuardianCalibrationIntervalMinutes(1440)
 	return time.Duration(minutes) * time.Minute
 }
 func (pricingCalibrationHandler) NewPayload() any { return map[string]any{"scheduled": true} }
