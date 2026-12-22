@@ -269,6 +269,8 @@ func sameSupplierQuotes(left, right string) bool {
 func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, channel int, since, until int64) error {
 	// Never advance the checkpoint for a truncated, ambiguous, or failed window.
 	seen := map[int64]bool{}
+	var firstPageIDs []int64
+	var oldestCreatedAt int64
 	for page := 1; client.requests < pricingCalibrationWindowRequestBudget; page++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -281,6 +283,7 @@ func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, c
 			return nil
 		}
 		data := make([]upstreamUsageLogRecord, 0, len(rows))
+		pageIDs := make([]int64, 0, len(rows))
 		overlap := false
 		for _, row := range rows {
 			if row.Type != 0 && row.Type != model.LogTypeConsume {
@@ -292,6 +295,10 @@ func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, c
 			if row.ID <= 0 || row.CreatedAt <= 0 || row.OriginalQuota == "" {
 				return errors.New("provider line lacks an id, time or precise amount")
 			}
+			pageIDs = append(pageIDs, row.ID)
+			if page == 1 && (oldestCreatedAt == 0 || row.CreatedAt < oldestCreatedAt) {
+				oldestCreatedAt = row.CreatedAt
+			}
 			if seen[row.ID] {
 				overlap = true
 			}
@@ -299,6 +306,18 @@ func importSupplierWindow(ctx context.Context, client *upstreamUsageLogClient, c
 			if row.CreatedAt >= since && row.CreatedAt <= until {
 				data = append(data, row)
 			}
+		}
+		if page == 2 && len(pageIDs) > 0 && slices.Equal(pageIDs, firstPageIDs) {
+			// Unpaginated /api/log/token feeds ignore ?p=2 and return the identical
+			// newest-first list. Accept the single snapshot only when it either
+			// extends before `since` or is smaller than one page (not truncated).
+			if oldestCreatedAt < since || len(firstPageIDs) < pricingCalibrationPageSize {
+				return nil
+			}
+			return errors.New("unpaginated supplier feed may be truncated before window start")
+		}
+		if page == 1 {
+			firstPageIDs = pageIDs
 		}
 		if err := storeSupplierUsage(channel, data); err != nil {
 			return err

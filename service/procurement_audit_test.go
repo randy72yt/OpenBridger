@@ -796,6 +796,70 @@ func TestReadSupplierCatalogIgnoresPricingVersionChurnAndSanitizesCC12h(t *testi
 	assert.InDelta(t, 0.00045, est.USD.InexactFloat64(), 1e-9)
 }
 
+func TestImportSupplierWindowUnpaginatedTokenFeed(t *testing.T) {
+	const channel = 98201
+	var mode atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var items []map[string]any
+		switch mode.Load() {
+		case 0:
+			// Short unpaginated array (< pricingCalibrationPageSize) repeated on every ?p=
+			items = []map[string]any{
+				{"id": 1, "type": 2, "request_id": "unpag-1", "created_at": 110, "model_name": "claude-haiku-4-5", "prompt_tokens": 10, "completion_tokens": 2, "quota": 5, "other": `{"cache_tokens":0}`},
+				{"id": 2, "type": 2, "request_id": "unpag-2", "created_at": 105, "model_name": "claude-haiku-4-5", "prompt_tokens": 8, "completion_tokens": 1, "quota": 4, "other": `{"cache_tokens":0}`},
+			}
+		case 1:
+			// Full cap (>= pricingCalibrationPageSize) all inside window -> must reject as potentially truncated
+			for i := 1; i <= pricingCalibrationPageSize; i++ {
+				items = append(items, map[string]any{
+					"id": i, "type": 2, "request_id": fmt.Sprintf("trunc-%d", i), "created_at": 110,
+					"model_name": "claude-haiku-4-5", "prompt_tokens": 10, "completion_tokens": 1, "quota": 2, "other": `{"cache_tokens":0}`,
+				})
+			}
+		case 2:
+			// Full cap (>= pricingCalibrationPageSize) extending before `since` -> complete window, must succeed
+			for i := 1; i <= pricingCalibrationPageSize; i++ {
+				ts := int64(110)
+				if i == pricingCalibrationPageSize {
+					ts = 80 // older than since=100
+				}
+				items = append(items, map[string]any{
+					"id": i, "type": 2, "request_id": fmt.Sprintf("full-%d", i), "created_at": ts,
+					"model_name": "claude-haiku-4-5", "prompt_tokens": 10, "completion_tokens": 1, "quota": 2, "other": `{"cache_tokens":0}`,
+				})
+			}
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"success": true, "data": items}))
+	}))
+	defer server.Close()
+
+	ctx := context.Background()
+	base := "http://api.dddai.dev"
+	ch := &model.Channel{Id: channel, Key: "unpag-fixture", BaseURL: &base}
+	makeClient := func() *upstreamUsageLogClient {
+		client, err := newUpstreamUsageLogClient(ctx, ch)
+		require.NoError(t, err)
+		dialer := net.Dialer{}
+		client.client = &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, server.Listener.Addr().String())
+			},
+		}}
+		return client
+	}
+
+	require.NoError(t, importSupplierWindow(ctx, makeClient(), channel, 100, 120))
+	var count int64
+	require.NoError(t, model.DB.Model(&model.SupplierCharge{}).Where("channel_id = ?", channel).Count(&count).Error)
+	assert.EqualValues(t, 2, count)
+
+	mode.Store(1)
+	require.ErrorContains(t, importSupplierWindow(ctx, makeClient(), channel, 100, 120), "truncated")
+
+	mode.Store(2)
+	require.NoError(t, importSupplierWindow(ctx, makeClient(), channel, 100, 120))
+}
+
 func TestSupplierSettlementReimportAndCalibration(t *testing.T) {
 	const channel = 98154
 	key := supplierKeyRef("fixture")
