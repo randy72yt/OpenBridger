@@ -444,6 +444,13 @@ func (payload *upstreamPricingResponse) ratioFor(modelName, group string) (upstr
 			scopedRatio, hasScoped = ratio, true
 		}
 	}
+	if !hasScoped {
+		if resolved := payload.resolvedGroups(modelName); len(resolved) > 0 {
+			if term, exists := resolved[group]; exists && term.Resolved != nil && *term.Resolved > 0 && validPriceNumber(*term.Resolved) {
+				scopedRatio, hasScoped = *term.Resolved, true
+			}
+		}
+	}
 	switch {
 	case hasScoped && hasTop:
 		return upstreamRatioChoice{
@@ -683,18 +690,19 @@ func normalizedUpstreamTokenCosts(item upstreamPriceItem) (float64, float64, flo
 		return 0, 0, 0, errors.New("unknown supplier billing mode")
 	}
 	if item.BillingMode == billing_setting.BillingModeTieredExpr {
-		if strings.TrimSpace(item.BillingExpr) == "" {
+		expr := sanitizeUpstreamTokenExpr(item.BillingExpr)
+		if expr == "" {
 			return 0, 0, 0, errors.New("tiered pricing expression is empty")
 		}
-		input, _, err := billingexpr.RunExpr(item.BillingExpr, billingexpr.TokenParams{P: 1, Len: 1})
+		input, _, err := billingexpr.RunExpr(expr, billingexpr.TokenParams{P: 1, Len: 1})
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("input price expression failed: %w", err)
 		}
-		output, _, err := billingexpr.RunExpr(item.BillingExpr, billingexpr.TokenParams{C: 1})
+		output, _, err := billingexpr.RunExpr(expr, billingexpr.TokenParams{C: 1})
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("output price expression failed: %w", err)
 		}
-		cache, _, err := billingexpr.RunExpr(item.BillingExpr, billingexpr.TokenParams{CR: 1, Len: 1})
+		cache, _, err := billingexpr.RunExpr(expr, billingexpr.TokenParams{CR: 1, Len: 1})
 		if err != nil {
 			return 0, 0, 0, fmt.Errorf("cache price expression failed: %w", err)
 		}

@@ -74,6 +74,16 @@ var (
 	fixedNumberRe    = regexp.MustCompile(`fixed\s*\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)`)
 )
 
+func sanitizeUpstreamTokenExpr(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" || !strings.Contains(cleaned, "cc12h") {
+		return cleaned
+	}
+	cleaned = unsupportedCC12hRightRe.ReplaceAllString(cleaned, "")
+	cleaned = unsupportedCC12hLeftRe.ReplaceAllString(cleaned, "")
+	return strings.TrimSpace(cleaned)
+}
+
 type CatalogSyncEvent struct {
 	ID        string `json:"id"`
 	Timestamp int64  `json:"ts"`
@@ -592,9 +602,7 @@ func BuildDualAnchorRetailPricing(item guardianUpstreamPriceItem, costRatio floa
 	// Case 2: Token-priced tiered_expr or ratio converted to self-contained tiered_expr
 	var expr string
 	if item.BillingMode == billing_setting.BillingModeTieredExpr && strings.TrimSpace(item.BillingExpr) != "" {
-		cleaned := strings.TrimSpace(item.BillingExpr)
-		cleaned = unsupportedCC12hRightRe.ReplaceAllString(cleaned, "")
-		cleaned = unsupportedCC12hLeftRe.ReplaceAllString(cleaned, "")
+		cleaned := sanitizeUpstreamTokenExpr(item.BillingExpr)
 		expr = scaleTierCallArgs(cleaned, scale)
 	} else {
 		if item.ModelRatio <= 0 {
@@ -1114,8 +1122,7 @@ var guardianTokenScenarios = []guardianTokenScenario{
 }
 
 func evalNormalizedTokenExprUSD(rawExpr string, sc guardianTokenScenario) (float64, error) {
-	cleaned := unsupportedCC12hRightRe.ReplaceAllString(strings.TrimSpace(rawExpr), "")
-	cleaned = unsupportedCC12hLeftRe.ReplaceAllString(cleaned, "")
+	cleaned := sanitizeUpstreamTokenExpr(rawExpr)
 	if cleaned == "" {
 		return 0, errors.New("empty expression")
 	}

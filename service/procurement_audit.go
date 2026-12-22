@@ -465,7 +465,7 @@ func (v CatalogObservation) supportsZeroCacheProjection(line SupplierReconciliat
 	price := v.Prices[0]
 	switch price.BillingMode {
 	case "tiered_expr":
-		return !billingexpr.UsedVars(price.BillingExpr)["cr"]
+		return !billingexpr.UsedVars(sanitizeUpstreamTokenExpr(price.BillingExpr))["cr"]
 	case "", "ratio":
 		return price.CacheRatio != nil && *price.CacheRatio == 1
 	default:
@@ -475,6 +475,20 @@ func (v CatalogObservation) supportsZeroCacheProjection(line SupplierReconciliat
 
 func (v CatalogObservation) termsDigest() (string, error) {
 	terms, err := common.Marshal([]any{v.Prices, v.Currency, v.GroupRatio, v.ModelGroupRatio, v.ResolvedGroupPricing, v.MediaPricing, v.AutoGroups})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(terms)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (v CatalogObservation) versionlessTermsDigest() (string, error) {
+	prices := make([]upstreamPriceItem, len(v.Prices))
+	copy(prices, v.Prices)
+	for i := range prices {
+		prices[i].PricingVersion = ""
+	}
+	terms, err := common.Marshal([]any{prices, v.Currency, v.GroupRatio, v.ModelGroupRatio, v.ResolvedGroupPricing, v.MediaPricing, v.AutoGroups})
 	if err != nil {
 		return "", err
 	}
@@ -512,7 +526,11 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 			return out, err
 		}
 		sort.Strings(out.Prices[0].EnableGroups)
-		out.Digest, err = out.termsDigest()
+		versionedDigest, err := out.termsDigest()
+		if err != nil {
+			return out, err
+		}
+		out.Digest, err = out.versionlessTermsDigest()
 		if err != nil {
 			return out, err
 		}
@@ -521,7 +539,7 @@ func readSupplierCatalog(db *gorm.DB, channel int, key, upstreamModel string) (C
 		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return out, err
 		}
-		if err == nil && (scope.CatalogDigest == out.Digest || scope.CatalogDigest == legacyDigest) && scope.ExpiresAt > common.GetTimestamp() {
+		if err == nil && (scope.CatalogDigest == out.Digest || scope.CatalogDigest == versionedDigest || scope.CatalogDigest == legacyDigest) && scope.ExpiresAt > common.GetTimestamp() {
 			if err := common.UnmarshalJsonStr(scope.GroupsJSON, &out.VerifiedGroups); err != nil {
 				return out, err
 			}
@@ -748,19 +766,20 @@ func EstimateSupplierText(view CatalogObservation, usage *dto.Usage, claude bool
 	var base float64
 	switch item.BillingMode {
 	case "tiered_expr":
-		if item.BillingExpr == "" {
+		expr := sanitizeUpstreamTokenExpr(item.BillingExpr)
+		if expr == "" {
 			return out
 		}
 		// Request-specific rules need a captured request snapshot.
-		if request == nil && (strings.Contains(item.BillingExpr, "param") || strings.Contains(item.BillingExpr, "header") || strings.Contains(item.BillingExpr, "u(")) {
+		if request == nil && (strings.Contains(expr, "param") || strings.Contains(expr, "header") || strings.Contains(expr, "u(")) {
 			return out
 		}
 		var input billingexpr.RequestInput
 		if request != nil {
 			input = *request
 		}
-		params := BuildTieredTokenParams(usage, claude, billingexpr.UsedVars(item.BillingExpr))
-		v, trace, err := billingexpr.RunExprWithRequest(item.BillingExpr, params, input)
+		params := BuildTieredTokenParams(usage, claude, billingexpr.UsedVars(expr))
+		v, trace, err := billingexpr.RunExprWithRequest(expr, params, input)
 		if err != nil || !validPriceNumber(v) {
 			return out
 		}

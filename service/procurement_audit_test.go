@@ -736,6 +736,66 @@ func TestReadSupplierCatalogUsesReferencePricingModels(t *testing.T) {
 	assert.InDelta(t, 0.0005, est.USD.InexactFloat64(), 1e-9)
 }
 
+func TestReadSupplierCatalogIgnoresPricingVersionChurnAndSanitizesCC12h(t *testing.T) {
+	const channelID = 98200
+	keyRef := supplierKeyRef("dddai-gpt-key")
+	now := common.GetTimestamp()
+	makeCatalog := func(pricingVersion string) string {
+		return fmt.Sprintf(`{
+			"success": true,
+			"group_ratio": {"economy": 1},
+			"reference_pricing": {
+				"models": {
+					"gpt-6-sol": {
+						"economy": {"base_group_ratio": 1, "model_group_ratio": 0.15, "resolved_base_group_ratio": 0.15}
+					}
+				}
+			},
+			"data": [{
+				"model_name": "gpt-6-sol",
+				"quota_type": 0,
+				"billing_mode": "tiered_expr",
+				"billing_expr": "len <= 272000 ? tier(\"0_272k\", p * 2 + cr * 0.2 + cc * 2.5 + cc12h * 5 + c * 10) : tier(\"272k_plus\", p * 4 + cr * 0.4 + cc * 5 + cc12h * 10 + c * 15)",
+				"pricing_version": %q,
+				"enable_groups": ["economy"]
+			}]
+		}`, pricingVersion)
+	}
+
+	require.NoError(t, model.PutSupplierCatalog(channelID, keyRef, now+7200, json.RawMessage(makeCatalog("v1-hash"))))
+	v1, err := ReadSupplierCatalog(channelID, keyRef, "gpt-6-sol")
+	require.NoError(t, err)
+
+	inCost, outCost, crCost, err := normalizedUpstreamTokenCosts(v1.Prices[0])
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, inCost)
+	assert.Equal(t, 10.0, outCost)
+	assert.Equal(t, 0.2, crCost)
+
+	require.NoError(t, ReviewSupplierScope(SupplierScopeReview{
+		ChannelID:     channelID,
+		KeyRef:        keyRef,
+		UpstreamModel: "gpt-6-sol",
+		CatalogDigest: v1.Digest,
+		Evidence:      "ob-economy fixed key",
+		ExpiresAt:     now + 3600,
+		Groups:        []SupplierGroupTerm{{Group: "economy", Basis: "resolved_base_group_ratio"}},
+	}, 1))
+
+	// Upstream drops or rotates pricing_version without changing rates -> scope stays verified
+	require.NoError(t, model.PutSupplierCatalog(channelID, keyRef, now+7200, json.RawMessage(makeCatalog(""))))
+	v2, err := ReadSupplierCatalog(channelID, keyRef, "gpt-6-sol")
+	require.NoError(t, err)
+	assert.Equal(t, v1.Digest, v2.Digest)
+	assert.Equal(t, "verified", v2.Status)
+
+	est := EstimateSupplierText(v2, &dto.Usage{PromptTokens: 1000, CompletionTokens: 100}, false, nil)
+	assert.Equal(t, "estimated", est.Status)
+	require.NotNil(t, est.USD)
+	// Base: (1000 * $2 + 100 * $10) / 1M = $0.003; discounted by 0.15x = $0.00045
+	assert.InDelta(t, 0.00045, est.USD.InexactFloat64(), 1e-9)
+}
+
 func TestSupplierSettlementReimportAndCalibration(t *testing.T) {
 	const channel = 98154
 	key := supplierKeyRef("fixture")

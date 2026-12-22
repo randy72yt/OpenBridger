@@ -489,7 +489,7 @@ func (v *PurchaseScenario) textCostBound(view CatalogObservation, invoice model.
 	var raw float64
 	switch item.BillingMode {
 	case "tiered_expr":
-		raw, ok = billingexpr.TextCostUpperBound(item.BillingExpr, v.MaxBilledInputTokens, v.MaxBilledOutputTokens)
+		raw, ok = billingexpr.TextCostUpperBound(sanitizeUpstreamTokenExpr(item.BillingExpr), v.MaxBilledInputTokens, v.MaxBilledOutputTokens)
 		if !ok {
 			return nil
 		}

@@ -455,7 +455,7 @@ func reviewListingTerms(tx *gorm.DB, ch *model.Channel, r CatalogChange, out *Ca
 	item := view.Prices[0]
 	switch {
 	case item.BillingMode == "tiered_expr":
-		if _, err := billingexpr.CompileFromCache(item.BillingExpr); err != nil {
+		if _, err := billingexpr.CompileFromCache(sanitizeUpstreamTokenExpr(item.BillingExpr)); err != nil {
 			return nil, fmt.Errorf("invalid supplier expression: %w", err)
 		}
 	case item.QuotaType == 0 && item.ModelRatio > 0, item.QuotaType == 1 && item.ModelPrice > 0:
