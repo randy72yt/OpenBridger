@@ -318,7 +318,7 @@ export function SubscriptionPlansCard({
     );
     // One row of up to four equal-height plans on wide screens.
     return (
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 pt-3 sm:grid-cols-2 xl:grid-cols-4">
         {gridPlans.map((p, index) => {
           const plan = p?.plan;
           if (!plan) return null;

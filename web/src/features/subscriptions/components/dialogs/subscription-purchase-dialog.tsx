@@ -436,7 +436,7 @@ export function SubscriptionPurchaseDialog(props: Props) {
                   onClick={handlePayEpay}
                   disabled={paying || !selectedEpayMethod || limitReached}
                 >
-                  {t('Pay')}
+                  {t('Pay Now')}
                 </Button>
               </div>
             )}
