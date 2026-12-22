@@ -55,8 +55,12 @@ type supplierMediaTerms struct {
 	Image bool `json:"image"`
 	Video bool `json:"video"`
 }
+type upstreamReferencePricing struct {
+	Models map[string]map[string]supplierResolvedGroup `json:"models,omitempty"`
+}
 type upstreamPricingResponse struct {
 	ResolvedGroupPricing map[string]map[string]supplierResolvedGroup `json:"model_group_pricing,omitempty"`
+	ReferencePricing     *upstreamReferencePricing                   `json:"reference_pricing,omitempty"`
 	MediaPricing         map[string]map[string]supplierMediaTerms    `json:"media_model_pricing,omitempty"`
 	Currency             string                                      `json:"currency,omitempty"`
 	Success              bool                                        `json:"success"`
@@ -66,6 +70,16 @@ type upstreamPricingResponse struct {
 	ModelGroupRatio      map[string]map[string]float64               `json:"model_group_ratio"`
 	AutoGroups           []string                                    `json:"auto_groups"`
 	Data                 []upstreamPriceItem                         `json:"data"`
+}
+
+func (r *upstreamPricingResponse) resolvedGroups(modelName string) map[string]supplierResolvedGroup {
+	if len(r.ResolvedGroupPricing[modelName]) > 0 {
+		return r.ResolvedGroupPricing[modelName]
+	}
+	if r.ReferencePricing != nil {
+		return r.ReferencePricing.Models[modelName]
+	}
+	return nil
 }
 
 type upstreamPriceItem struct {

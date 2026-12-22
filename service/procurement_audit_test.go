@@ -671,6 +671,71 @@ func TestSupplierModelGroupOverridesGenericRate(t *testing.T) {
 	assert.Equal(t, override, value)
 }
 
+func TestReadSupplierCatalogUsesReferencePricingModels(t *testing.T) {
+	const channelID = 98199
+	keyRef := supplierKeyRef("dddai-economy-key")
+	now := common.GetTimestamp()
+	raw := `{
+		"success": true,
+		"group_ratio": {"economy": 1, "default": 1, "premium": 1},
+		"reference_pricing": {
+			"models": {
+				"claude-haiku-4-5": {
+					"economy": {"base_group_ratio": 1, "model_group_ratio": 0.25, "resolved_base_group_ratio": 0.25},
+					"premium": {"base_group_ratio": 1, "model_group_ratio": 1.2, "resolved_base_group_ratio": 1.2}
+				}
+			}
+		},
+		"data": [{
+			"model_name": "claude-haiku-4-5",
+			"quota_type": 0,
+			"model_ratio": 0.5,
+			"completion_ratio": 5,
+			"cache_ratio": 0.1,
+			"cache_creation_ratio": 2,
+			"enable_groups": ["economy", "premium"]
+		}]
+	}`
+	require.NoError(t, model.PutSupplierCatalog(channelID, keyRef, now+7200, json.RawMessage(raw)))
+
+	view, err := ReadSupplierCatalog(channelID, keyRef, "claude-haiku-4-5")
+	require.NoError(t, err)
+	require.NotNil(t, view.ResolvedGroupPricing["economy"].Resolved)
+	assert.Equal(t, 0.25, *view.ResolvedGroupPricing["economy"].Resolved)
+
+	// Top-level group_ratio=1 must be rejected when resolved_base_group_ratio=0.25 differs
+	err = ReviewSupplierScope(SupplierScopeReview{
+		ChannelID:     channelID,
+		KeyRef:        keyRef,
+		UpstreamModel: "claude-haiku-4-5",
+		CatalogDigest: view.Digest,
+		Evidence:      "ob-economy fixed key",
+		ExpiresAt:     now + 3600,
+		Groups:        []SupplierGroupTerm{{Group: "economy", Basis: "group_ratio"}},
+	}, 1)
+	require.Error(t, err)
+
+	require.NoError(t, ReviewSupplierScope(SupplierScopeReview{
+		ChannelID:     channelID,
+		KeyRef:        keyRef,
+		UpstreamModel: "claude-haiku-4-5",
+		CatalogDigest: view.Digest,
+		Evidence:      "ob-economy fixed key",
+		ExpiresAt:     now + 3600,
+		Groups:        []SupplierGroupTerm{{Group: "economy", Basis: "resolved_base_group_ratio"}},
+	}, 1))
+
+	verified, err := ReadSupplierCatalog(channelID, keyRef, "claude-haiku-4-5")
+	require.NoError(t, err)
+	assert.Equal(t, "verified", verified.Status)
+
+	est := EstimateSupplierText(verified, &dto.Usage{PromptTokens: 1000, CompletionTokens: 200}, false, nil)
+	assert.Equal(t, "estimated", est.Status)
+	require.NotNil(t, est.USD)
+	// Base: (1000 * $1 + 200 * $5) / 1M = $0.002; discounted by 0.25x = $0.0005
+	assert.InDelta(t, 0.0005, est.USD.InexactFloat64(), 1e-9)
+}
+
 func TestSupplierSettlementReimportAndCalibration(t *testing.T) {
 	const channel = 98154
 	key := supplierKeyRef("fixture")
