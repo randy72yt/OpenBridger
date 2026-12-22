@@ -26,12 +26,16 @@ func BuildTieredTokenParams(usage *dto.Usage, isClaudeUsageSemantic bool, usedVa
 	p := float64(usage.PromptTokens)
 	c := float64(usage.CompletionTokens)
 	cr := float64(usage.PromptTokensDetails.CachedTokens)
-	cc5m := float64(usage.PromptTokensDetails.CacheCreationTokensTotal())
+	ccTotal := usage.PromptTokensDetails.CacheCreationTokensTotal()
+	cc5m := float64(ccTotal)
 	cc1h := float64(0)
 
-	if usage.UsageSemantic == "anthropic" {
+	if usage.UsageSemantic == "anthropic" && (usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0) {
 		cc1h = float64(usage.ClaudeCacheCreation1hTokens)
 		cc5m = float64(usage.ClaudeCacheCreation5mTokens)
+		if remaining := ccTotal - usage.ClaudeCacheCreation5mTokens - usage.ClaudeCacheCreation1hTokens; remaining > 0 {
+			cc5m += float64(remaining)
+		}
 	}
 
 	img := float64(usage.PromptTokensDetails.ImageTokens)

@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
+import { useActiveSubscriptionQuota } from '@/features/subscriptions/hooks/use-active-subscription-quota'
 import { useStatus } from '@/hooks/use-status'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -38,8 +39,15 @@ export function ApiKeys() {
   const isPartnerSubsite = Boolean(
     statusRecord?.virtual_subsite || statusRecord?.agent_site_mode
   )
+  const { activeSubscriptionQuota, isLoading: isSubscriptionLoading } =
+    useActiveSubscriptionQuota(Boolean(user) && Boolean(status) && !isPartnerSubsite)
+  const effectiveRemainQuota =
+    Math.max(0, Number(user?.quota ?? 0)) + activeSubscriptionQuota
   const hasZeroQuota =
-    Boolean(user) && Boolean(status) && Number(user?.quota ?? 0) <= 0
+    Boolean(user) &&
+    Boolean(status) &&
+    !isSubscriptionLoading &&
+    effectiveRemainQuota <= 0
 
   return (
     <ApiKeysProvider>

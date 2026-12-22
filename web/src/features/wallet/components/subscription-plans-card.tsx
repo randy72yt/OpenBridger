@@ -767,7 +767,11 @@ export function SubscriptionPlansCard({
               <Link to="/pricing" className="text-primary text-sm underline">
                 {t("View model prices")}
               </Link>
-              <Link to="/usage-logs" className="text-primary ml-4 text-sm underline">
+              <Link
+                to="/usage-logs/$section"
+                params={{ section: "common" }}
+                className="text-primary ml-4 text-sm underline"
+              >
                 {t("Usage Logs")}
               </Link>
             </div>

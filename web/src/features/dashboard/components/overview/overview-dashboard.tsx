@@ -52,6 +52,7 @@ import { Button } from '@/components/ui/button'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
+import { useActiveSubscriptionQuota } from '@/features/subscriptions/hooks/use-active-subscription-quota'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels } from '@/lib/api'
@@ -485,6 +486,11 @@ export function OverviewDashboard() {
   const remainQuota = Number(user?.quota ?? 0)
   const usedQuota = Number(user?.used_quota ?? 0)
   const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  const { activeSubscriptionQuota, isLoading: isSubscriptionLoading } =
+    useActiveSubscriptionQuota(
+      Boolean(user) && Boolean(status) && !isPartnerSubsite
+    )
+  const effectiveRemainQuota = Math.max(0, remainQuota) + activeSubscriptionQuota
 
   const apiKeysQuery = useQuery({
     queryKey: ['dashboard', 'overview', 'api-keys'],
@@ -523,7 +529,7 @@ export function OverviewDashboard() {
         description: t('Keep enough balance before production traffic'),
         to: '/wallet',
         icon: CreditCard,
-        completed: remainQuota > 0 || usedQuota > 0,
+        completed: effectiveRemainQuota > 0 || usedQuota > 0,
       },
       {
         title: t('Send a request'),
@@ -533,7 +539,7 @@ export function OverviewDashboard() {
         completed: requestCount > 0,
       },
     ],
-    [preferredKey, remainQuota, requestCount, t, usedQuota]
+    [effectiveRemainQuota, preferredKey, requestCount, t, usedQuota]
   )
 
   const quickActions = useMemo<QuickAction[]>(
@@ -792,7 +798,10 @@ export function OverviewDashboard() {
             </CardStaggerContainer>
           )}
 
-          {Boolean(user) && Boolean(status) && remainQuota <= 0 && (
+          {Boolean(user) &&
+            Boolean(status) &&
+            !isSubscriptionLoading &&
+            effectiveRemainQuota <= 0 && (
             <div
               role='region'
               aria-label={t('Account balance activation')}
@@ -840,8 +849,8 @@ export function OverviewDashboard() {
 
           {Boolean(user) &&
             Boolean(status) &&
-            remainQuota > 0 &&
-            remainQuota < LOW_QUOTA_NUDGE_THRESHOLD && (
+            effectiveRemainQuota > 0 &&
+            effectiveRemainQuota < LOW_QUOTA_NUDGE_THRESHOLD && (
               <div
                 role='region'
                 aria-label={t('Low balance reminder')}

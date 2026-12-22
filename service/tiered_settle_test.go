@@ -770,6 +770,95 @@ func TestBuildTieredTokenParams_Claude_WithCache(t *testing.T) {
 	}
 }
 
+func TestBuildTieredTokenParams_AnthropicCacheCreationFallback(t *testing.T) {
+	usedVars := map[string]bool{"cr": true, "cc": true, "cc1h": true}
+	tests := []struct {
+		name     string
+		usage    *dto.Usage
+		wantCC   float64
+		wantCC1h float64
+		wantLen  float64
+	}{
+		{
+			name: "unsplit cache_creation_input_tokens falls back to cc",
+			usage: &dto.Usage{
+				PromptTokens:     0,
+				CompletionTokens: 1,
+				UsageSemantic:    "anthropic",
+				PromptTokensDetails: dto.InputTokenDetails{
+					CachedTokens:         8376,
+					CachedCreationTokens: 1480,
+				},
+			},
+			wantCC:   1480,
+			wantCC1h: 0,
+			wantLen:  9856,
+		},
+		{
+			name: "explicit 5m and 1h split preserved",
+			usage: &dto.Usage{
+				PromptTokens:     100,
+				CompletionTokens: 10,
+				UsageSemantic:    "anthropic",
+				PromptTokensDetails: dto.InputTokenDetails{
+					CachedTokens:         200,
+					CachedCreationTokens: 30,
+				},
+				ClaudeCacheCreation5mTokens: 10,
+				ClaudeCacheCreation1hTokens: 20,
+			},
+			wantCC:   10,
+			wantCC1h: 20,
+			wantLen:  330,
+		},
+		{
+			name: "partial split adds unallocated remainder to cc",
+			usage: &dto.Usage{
+				PromptTokens:     100,
+				CompletionTokens: 10,
+				UsageSemantic:    "anthropic",
+				PromptTokensDetails: dto.InputTokenDetails{
+					CachedCreationTokens: 50,
+				},
+				ClaudeCacheCreation5mTokens: 10,
+				ClaudeCacheCreation1hTokens: 20,
+			},
+			wantCC:   30,
+			wantCC1h: 20,
+			wantLen:  150,
+		},
+		{
+			name: "1h only split keeps cc at zero",
+			usage: &dto.Usage{
+				PromptTokens:     100,
+				CompletionTokens: 10,
+				UsageSemantic:    "anthropic",
+				PromptTokensDetails: dto.InputTokenDetails{
+					CachedCreationTokens: 20,
+				},
+				ClaudeCacheCreation1hTokens: 20,
+			},
+			wantCC:   0,
+			wantCC1h: 20,
+			wantLen:  120,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params := BuildTieredTokenParams(tc.usage, true, usedVars)
+			assert.Equal(t, tc.wantCC, params.CC)
+			assert.Equal(t, tc.wantCC1h, params.CC1h)
+			assert.Equal(t, tc.wantLen, params.Len)
+		})
+	}
+
+	// End-to-end expression quota check matching prod claude-haiku-4-5 pricing
+	haikuExpr := `tier("standard", p * 1.058824 + c * 5.294118 + cr * 0.105882 + cc * 2.117647)`
+	gotQuota := tieredQuota(haikuExpr, tests[0].usage, true, 1.0)
+	require.InDelta(t, 2013.14, gotQuota, 0.5)
+}
+
 func TestBuildTieredTokenParams_GPT_AudioOutput(t *testing.T) {
 	usage := &dto.Usage{
 		PromptTokens:     1000,

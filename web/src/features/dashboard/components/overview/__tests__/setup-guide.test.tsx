@@ -37,6 +37,9 @@ const storageKey = 'dashboard_overview_setup_guide_expanded'
 let client: QueryClient
 let keyLookupError: Error | null
 let statusFixtureOverride: Record<string, unknown>
+let activeSubscriptionsFixture: Array<{
+  subscription: { amount_total: number; amount_used: number; status: string }
+}>
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -54,6 +57,7 @@ beforeEach(() => {
   })
   keyLookupError = null
   statusFixtureOverride = {}
+  activeSubscriptionsFixture = []
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     switch (url) {
       case '/api/token/?p=1&size=10':
@@ -82,6 +86,17 @@ beforeEach(() => {
         return { data: { success: true, data: ['gpt-4o-mini'] } }
       case '/api/data/self':
         return { data: { success: true, data: [] } }
+      case '/api/subscription/self':
+        return {
+          data: {
+            success: true,
+            data: {
+              billing_preference: 'subscription_first',
+              subscriptions: activeSubscriptionsFixture,
+              all_subscriptions: activeSubscriptionsFixture,
+            },
+          },
+        }
       default:
         throw new Error(`Unexpected dashboard request: ${url}`)
     }
@@ -273,5 +288,33 @@ describe('overview setup guide', () => {
       'Your available API balance is 0 — activate credits to start routing requests'
     )
     expect(subsiteBanner).not.toHaveTextContent('¥9.9')
+  })
+
+  it('hides zero-balance banner when user has active subscription quota', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'sub-user',
+      role: 1,
+      quota: 0,
+      used_quota: 0,
+      request_count: 0,
+    })
+    activeSubscriptionsFixture = [
+      {
+        subscription: {
+          amount_total: 1388889,
+          amount_used: 1018,
+          status: 'active',
+        },
+      },
+    ]
+
+    await renderOverview()
+    await waitFor(() => {
+      expect(screen.queryByText('Balance depleted')).not.toBeInTheDocument()
+    })
+    expect(
+      screen.queryByRole('region', { name: 'Account balance activation' })
+    ).not.toBeInTheDocument()
   })
 })
