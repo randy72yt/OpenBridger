@@ -33,8 +33,13 @@ description: >-
    - 检查 2026-11 三库兼容修复的 5 处列变更（4× char→varchar + subscription_plans.enabled 去 default）是否已由新镜像的 AutoMigrate 完成。
    - **PASS 才算发版完成**；FAIL 时看 `obctl logs app 200 | grep -i migrate` 排查 AutoMigrate 报错，未解决前不得执行后续步骤，必要时 `obctl rollback`。
    - 该命令 FAIL 退出非零，可直接串进自动化。全绿后此项从发版清单移除（约 2026-12 之后可删）。
-7. **外网验证**：本机 curl 三域名（openbridger.com / api.openbridger.com / docs.openbridger.com）均 200；`docker inspect repo-openbridger-1` 确认镜像 tag 与 healthy。
-8. **回滚**（异常时）：`ssh ob-prod '/srv/openbridger/obctl rollback'`。
+7. **外网与日志验证**：本机 curl 三域名（`openbridger.com` / `api.openbridger.com/api/status` / `docs.openbridger.com`）`GET` 及 `/api/status` `HEAD` 均 200；`docker inspect repo-openbridger-1` 确认镜像 tag 与 healthy；`obctl logs app 60` 确认启动与近况无异常报错。
+8. **当次整理干净（必做，禁止留尾巴）**：
+   - **代码远端同步**：将已上线提交 `git push origin main`（当前仓库 push 不触发镜像构建 CI），确保远端与线上镜像一致。
+   - **镜像与临时文件收敛**：生产机 `openbridger:*` 旧镜像清理至只留最近 **3** 个；清理本机中间构建 tag 与 `scratch/`、`/tmp` 临时文件。
+   - **异地备份闭环**：将步骤 4 的最新冻结备份 `rsync -aL` 拉回 Mac `~/backups/openbridger/`（`latest-mysql.sql.gz` 与 `latest-config.tar.gz`）。
+   - **关联变更闭环**：若涉及渠道/策略切换，当次同步迁完 `model_price_policies`、`upstream_model_offers`、渠道自动同步开关与黑名单、`SupplierScope` 核验及上游旧 Key 停用，不留半截状态。
+9. **回滚**（异常时）：`ssh ob-prod '/srv/openbridger/obctl rollback'`。
 
 ## 备选：CI 构建（仅 Mac 不可用时，手动触发）
 

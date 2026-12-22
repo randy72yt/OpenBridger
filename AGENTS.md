@@ -4,6 +4,11 @@ DO NOT send optional commentary
 
 Terminology: use the original technical term for operations (SSH 登录服务器 / `ssh ob-prod`、checkin、login、rollback 等)，不要自造比喻说法（例如不要用「登机」指登录服务器）。
 
+Zero-residue completion & deployment discipline（每次收尾/发版不留尾巴）：
+- 完成功能、迁移或发版时，不要把顺手可闭环的关联配置、已知边角瑕疵或清理动作留作「后续待办」隐患，必须在当次一并整理干净再交付。
+- 切换或退役线上渠道/配置时，当次同步迁移关联的 `model_price_policies`、`upstream_model_offers`、模型自动同步开关与屏蔽黑名单、各分组容灾兜底路由、`SupplierScope` 核验以及上游退役 Key 停用/新 Key 预算封顶；线上测试产生的临时账号/订单/日志测完立即归零并回读确认。
+- 每次 `ob-prod` 发版完成后，当次一并执行收尾清扫：已上线代码 `git push` 远端留存、生产机 `openbridger:*` 镜像收敛至最近 3 个、清理本机中间构建镜像与 `scratch/` 临时文件、将最新冻结备份同步回本机 `~/backups/openbridger/`，并核查容器启动日志无残留报错。
+
 ## Overview
 
 This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI providers (OpenAI, Claude, Gemini, Azure, AWS Bedrock, etc.) behind a unified API, with user management, billing, rate limiting, and an admin dashboard.
